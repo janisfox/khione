@@ -1,0 +1,80 @@
+local ui = require("@neyuki/ui")
+local math = require("@neyuki/math")
+
+local win = ui.open({
+    title = "Dev Khione",
+    resizable = true,
+})
+
+local cube = {
+    size = {
+        X = 255,
+        Y = 255,
+        Z = 255
+    },
+    rotation = {
+        X = 0,
+        Y = 0,
+        Z = 0
+    }
+}
+
+task.spawn(function()
+    while task.wait(.1) do
+        cube.rotation.X += 5
+    end
+end)
+
+ui.run(function(events: {Event}, dt: number)
+    for _, event in events do
+        if (event.kind == "keydown" and event.key == "escape") then
+            win:close()
+            return
+        end
+    end
+
+    win:clear("#0f0f0f")
+
+    local bg = "#ffffff"
+    local border = "#8f8f8f"
+
+    local sx, sy = win.size()
+    local cx, cy = sx/2, sy/2
+
+    local csx2, csy2 = cube.size.X/2, cube.size.Y/2
+
+    do
+        local theta = math.rad(cube.rotation.X)
+        local r = csx2 * math.sqrt(2)
+
+        local hidden, minDepth = nil, math.huge
+        for k = 0, 3 do
+            local d = math.cos(theta + math.pi/4 + k * math.pi/2)
+            if d < minDepth then
+                hidden, minDepth = k, d
+            end
+        end
+
+        for k = 0, 3 do
+            if k ~= hidden then
+                local x = cx + r * math.sin(theta + math.pi/4 + k * math.pi/2)
+                win:line(x, cy - csy2, x, cy + csy2, border)
+            end
+        end
+    end
+
+    -- y lines (top & bottom)
+    do
+        local theta = math.rad(cube.rotation.X)
+        local r = csx2 * math.sqrt(2)
+        local phi = theta + math.pi/4
+
+        local halfW = r * math.max(math.abs(math.sin(phi)), math.abs(math.cos(phi)))
+
+        local yTop, yBot = cy - csy2, cy + csy2
+        win:line(cx - halfW, yTop, cx + halfW, yTop, border)
+        win:line(cx - halfW, yBot, cx + halfW, yBot, border)
+    end
+
+    win:present()
+end)
