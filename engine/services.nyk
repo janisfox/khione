@@ -1,0 +1,199 @@
+--!importall
+-- The parts of the engine a script talks to, rather than places in the
+-- world. Both are ordinary Instances parented to the DataModel, so
+-- `game:GetService("RunService")` is a child lookup, not a mechanism.
+
+local Instance = require("@pkg/janis/khione/engine/instance")
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+
+local checks = Instance.checks
+
+-- Once per frame:
+--
+--   PreRender(dt)   move things -- the last chance to change the world
+--                   before it is measured for drawing
+--   the renderer draws
+--   Heartbeat(dt)   react to what happened
+--
+-- Two signals in that order because "change the world" and "respond to the
+-- world" want opposite sides of the draw. A script that moves the camera in
+-- Heartbeat is one frame behind forever, and the symptom looks like a
+-- smoothing bug rather than an ordering one.
+Instance.defineClass({
+    name = "RunService",
+    super = "Instance",
+    signals = { "PreRender", "Heartbeat" },
+
+    derived = {
+        FrameTime = {
+            get = function(self) return self._frameTime ?? 0 end
+        },
+
+        -- Averaged over half a second. A single frame's reciprocal jitters
+        -- by tens of frames at 60 fps and is unreadable on screen.
+        FPS = {
+            get = function(self) return self._fps ?? 0 end
+        }
+    },
+
+    methods = {
+        -- Called by the engine loop, not by scripts.
+        Step = function(self, dt: number)
+            self._frameTime = dt
+
+            local elapsed = (self._fpsElapsed ?? 0) + dt
+            local frames = (self._fpsFrames ?? 0) + 1
+            if elapsed >= 0.5 then
+                self._fps = frames / elapsed
+                elapsed, frames = 0, 0
+            end
+            self._fpsElapsed = elapsed
+            self._fpsFrames = frames
+        end
+    }
+})
+
+local BUTTON_NAMES = {
+    left = "MouseButton1",
+    right = "MouseButton2",
+    middle = "MouseButton3"
+}
+
+local function makeInput(kind: string, key: string?, position: any, delta: any, mods: {any}?)
+    return table.freeze({
+        UserInputType = kind,
+        KeyCode = key,
+        Position = position,
+        Delta = delta,
+        Mods = mods ?? {}
+    })
+end
+
+-- Turns the raw @nyk/ui event stream into signals and a queryable
+-- held-key set.
+--
+-- Both forms exist because they answer different questions. A signal
+-- answers "when did this happen" -- a jump, a shot, a menu opening. The set
+-- answers "is it down now", which is what continuous movement needs:
+-- integrating movement from keydown and keyup instead means tracking it
+-- yourself and losing a key every time the window loses focus.
+--
+-- Every signal passes (input, gameProcessedEvent), as in Roblox: the second
+-- is true when the GUI took the event -- a click on a button, the wheel over
+-- an Active frame -- so world controls can skip it.
+--
+-- UserInputType is "Keyboard", "MouseButton1".."MouseButton3",
+-- "MouseMovement" or "MouseWheel"; KeyCode is the key as @nyk/ui spells
+-- it ("w", "escape", "arrowleft") and nil for anything but Keyboard.
+Instance.defineClass({
+    name = "UserInputService",
+    super = "Instance",
+    signals = { "InputBegan", "InputEnded", "InputChanged" },
+
+    derived = {
+        MouseLocation = {
+            get = function(self) return self._mouse ?? Vector3.zero end
+        }
+    },
+
+    methods = {
+        IsKeyDown = function(self, key: string): boolean
+            checks.string(key, "IsKeyDown")
+            local down = self._down
+            return down != nil and down[key] == true
+        end,
+
+        IsMouseButtonDown = function(self, button: string): boolean
+            checks.string(button, "IsMouseButtonDown")
+            local down = self._buttons
+            return down != nil and down[button] == true
+        end,
+
+        GetKeysDown = function(self): {any}
+            local out = {}
+            if self._down != nil then
+                for key, held in self._down do
+                    if held then out[key] = true end
+                end
+            end
+            return out
+        end,
+
+        -- Called by the engine loop with one frame's worth of ui events.
+        -- `consumed` is the set of events the GUI took, keyed by event:
+        -- they are still reported, with gameProcessedEvent true, as Roblox
+        -- does, so a script can ignore a click that landed on a button.
+        Step = function(self, events: {any}, consumed: {any}?)
+            local processed = consumed ?? {}
+            local down = self._down
+            if down == nil then
+                down = {}
+                self._down = down
+            end
+            local buttons = self._buttons
+            if buttons == nil then
+                buttons = {}
+                self._buttons = buttons
+            end
+
+            for i = 1, #events do
+                local event = events[i]
+                local kind = event.kind
+
+                if kind == "keydown" then
+                    -- A held key repeats at the OS rate, and InputBegan
+                    -- means began: a script firing a shot per InputBegan
+                    -- should not fire thirty because the key was held.
+                    if not event["repeat"] then
+                        down[event.key] = true
+                        Instance.fire(self, "InputBegan", makeInput("Keyboard", event.key,
+                            self._mouse ?? Vector3.zero, Vector3.zero, event.mods),
+                            processed[event] == true)
+                    end
+
+                elseif kind == "keyup" then
+                    down[event.key] = nil
+                    Instance.fire(self, "InputEnded", makeInput("Keyboard", event.key,
+                        self._mouse ?? Vector3.zero, Vector3.zero, event.mods),
+                        processed[event] == true)
+
+                elseif kind == "mousemove" then
+                    local position = Vector3.new(event.x, event.y, 0)
+                    local previous = self._mouse ?? position
+                    self._mouse = position
+                    Instance.fire(self, "InputChanged",
+                        makeInput("MouseMovement", nil, position, position - previous),
+                        processed[event] == true)
+
+                elseif kind == "mousedown" or kind == "mouseup" then
+                    local name = BUTTON_NAMES[event.button] ?? "MouseButton1"
+                    local position = Vector3.new(event.x, event.y, 0)
+                    self._mouse = position
+                    local began = kind == "mousedown"
+                    buttons[name] = began and true or nil
+                    Instance.fire(self, began and "InputBegan" or "InputEnded",
+                        makeInput(name, nil, position, Vector3.zero),
+                        processed[event] == true)
+
+                elseif kind == "scroll" then
+                    Instance.fire(self, "InputChanged", makeInput("MouseWheel", nil,
+                        self._mouse ?? Vector3.zero, Vector3.new(event.dx, event.dy, 0)),
+                        processed[event] == true)
+
+                elseif kind == "blur" then
+                    -- The OS stops sending keyup once focus is lost, so a
+                    -- key released outside the window would stay "down" for
+                    -- good and the player would walk into a wall.
+                    for key, _ in down do
+                        Instance.fire(self, "InputEnded", makeInput("Keyboard", key,
+                            self._mouse ?? Vector3.zero, Vector3.zero), false)
+                    end
+                    self._down = {}
+                    self._buttons = {}
+                end
+            end
+        end
+    }
+})
+
+return table.freeze({})

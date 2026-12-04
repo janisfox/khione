@@ -1,0 +1,228 @@
+--!importall
+-- Checks for CFrame and Matrix4. Run with:
+--     neyuki run engine/_test_transform.nyk
+--
+-- Sign and handedness errors are the expensive bugs in a renderer, because
+-- they do not crash: the scene just renders inside out, or mirrored, or
+-- lit from the wrong side, and you cannot tell which of five files is
+-- lying. Pinning the conventions down here, in numbers, is what makes the
+-- renderer debuggable at all.
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+local CFrame = require("@pkg/janis/khione/engine/cframe")
+local Matrix4 = require("@pkg/janis/khione/engine/matrix4")
+
+local failures = 0
+local checks = 0
+
+function check(name: string, ok: boolean, detail: string?)
+    checks += 1
+    if ok then
+        print("  ok   " .. name)
+    else
+        failures += 1
+        print("  FAIL " .. name .. (detail != nil and ("  -> " .. detail) or ""))
+    end
+end
+
+function near(a: number, b: number, epsilon: number?): boolean
+    return math.abs(a - b) < (epsilon ?? 1e-9)
+end
+
+-- Applies a column-major 4x4 to (x, y, z, w) the way the GPU would, so the
+-- tests verify the exact layout the shader receives, not a convenient
+-- re-reading of it.
+function apply(m: {number}, x: number, y: number, z: number, w: number)
+    local function at(column: number, row: number): number
+        return column * 4 + row + 1
+    end
+    return
+    m[at(0, 0)] * x + m[at(1, 0)] * y + m[at(2, 0)] * z + m[at(3, 0)] * w,
+    m[at(0, 1)] * x + m[at(1, 1)] * y + m[at(2, 1)] * z + m[at(3, 1)] * w,
+    m[at(0, 2)] * x + m[at(1, 2)] * y + m[at(2, 2)] * z + m[at(3, 2)] * w,
+    m[at(0, 3)] * x + m[at(1, 3)] * y + m[at(2, 3)] * z + m[at(3, 3)] * w
+end
+
+print("CFrame basics")
+local identity = CFrame.identity
+check("identity leaves a point alone", identity * Vector3.new(1, 2, 3) == Vector3.new(1, 2, 3))
+check("identity look is -Z", identity.LookVector == -Vector3.zAxis, tostring(identity.LookVector))
+check("identity right is +X", identity.RightVector == Vector3.xAxis)
+check("identity up is +Y", identity.UpVector == Vector3.yAxis)
+check("is() accepts a CFrame", CFrame.is(identity))
+check("is() rejects a Vector3", not CFrame.is(Vector3.zero))
+check("frozen", not pcall(function() identity.X = 5 end))
+
+local at5 = CFrame.new(1, 2, 3)
+check("new(x,y,z) sets position", at5.Position == Vector3.new(1, 2, 3))
+check("new(Vector3) sets position", CFrame.new(Vector3.new(1, 2, 3)).Position == at5.Position)
+check("translation moves points", at5 * Vector3.new(1, 1, 1) == Vector3.new(2, 3, 4))
+
+print("CFrame rotation")
+local yaw90 = CFrame.fromAxisAngle(Vector3.yAxis, math.pi / 2)
+local euler90 = CFrame.fromEulerAnglesXYZ(0, math.pi / 2, 0)
+check("axis-angle and euler agree about yaw",
+    yaw90.LookVector:FuzzyEq(euler90.LookVector), tostring(yaw90.LookVector))
+check("yaw 90 turns -Z into -X", yaw90.LookVector:FuzzyEq(-Vector3.xAxis),
+    tostring(yaw90.LookVector))
+check("yaw 90 keeps up", yaw90.UpVector:FuzzyEq(Vector3.yAxis))
+check("rotation is orthonormal: right.up == 0",
+    near(yaw90.RightVector:Dot(yaw90.UpVector), 0, 1e-12))
+check("rotation is orthonormal: unit columns",
+    near(yaw90.RightVector.Magnitude, 1, 1e-12))
+check("rotation is right-handed",
+    yaw90.RightVector:Cross(yaw90.UpVector):FuzzyEq(-yaw90.LookVector))
+
+check("Rotation drops the position", (at5 * yaw90).Rotation.Position == Vector3.zero)
+
+print("CFrame inverse and composition")
+local frame = CFrame.new(3, -2, 7) * CFrame.fromEulerAnglesXYZ(0.3, -1.1, 0.7)
+local round = frame * frame:Inverse()
+check("cf * cf:Inverse() is identity",
+    near(round.X, 0, 1e-12) and near(round.Y, 0, 1e-12) and near(round.Z, 0, 1e-12)
+    and near(round.R00, 1, 1e-12) and near(round.R11, 1, 1e-12) and near(round.R22, 1, 1e-12),
+    tostring(round))
+local point = Vector3.new(2, 5, -1)
+check("PointToObjectSpace undoes PointToWorldSpace",
+    frame:PointToObjectSpace(frame:PointToWorldSpace(point)):FuzzyEq(point))
+check("VectorToWorldSpace ignores translation",
+    frame:VectorToWorldSpace(Vector3.yAxis):FuzzyEq(frame.UpVector))
+check("ToObjectSpace of itself is identity",
+    frame:ToObjectSpace(frame).Position:FuzzyEq(Vector3.zero))
+
+-- The distinction that trips everyone up at least once.
+local facing = CFrame.lookAt(Vector3.zero, -Vector3.xAxis)
+check("plus translates in WORLD space",
+    (facing + Vector3.new(0, 0, -1)).Position == Vector3.new(0, 0, -1))
+check("times translates along the frame OWN axes",
+    (facing * CFrame.new(0, 0, -1)).Position:FuzzyEq(-Vector3.xAxis),
+    tostring((facing * CFrame.new(0, 0, -1)).Position))
+
+print("CFrame.lookAt")
+local look = CFrame.lookAt(Vector3.new(0, 0, 10), Vector3.zero)
+check("looks toward the target", look.LookVector:FuzzyEq(-Vector3.zAxis), tostring(look.LookVector))
+check("keeps its position", look.Position == Vector3.new(0, 0, 10))
+local sideways = CFrame.lookAt(Vector3.zero, Vector3.xAxis)
+check("looking along +X", sideways.LookVector:FuzzyEq(Vector3.xAxis), tostring(sideways.LookVector))
+check("looking along +X keeps up", sideways.UpVector:FuzzyEq(Vector3.yAxis),
+    tostring(sideways.UpVector))
+local straightUp = CFrame.lookAt(Vector3.zero, Vector3.yAxis)
+check("looking straight up does not produce NaN",
+    straightUp.LookVector:FuzzyEq(Vector3.yAxis), tostring(straightUp.LookVector))
+check("looking straight up stays orthonormal",
+    near(straightUp.RightVector:Dot(straightUp.UpVector), 0, 1e-9))
+check("looking at your own feet does not produce NaN",
+    CFrame.lookAt(Vector3.zero, Vector3.zero).LookVector:FuzzyEq(-Vector3.zAxis))
+
+print("CFrame euler round trip")
+local rx, ry, rz = 0.4, -0.9, 1.2
+local built = CFrame.fromEulerAnglesXYZ(rx, ry, rz)
+local ox, oy, oz = built:ToEulerAnglesXYZ()
+check("euler round trip X", near(ox, rx, 1e-12), tostring(ox))
+check("euler round trip Y", near(oy, ry, 1e-12), tostring(oy))
+check("euler round trip Z", near(oz, rz, 1e-12), tostring(oz))
+local locked = CFrame.fromEulerAnglesXYZ(0.3, math.pi / 2, 0)
+local lx, ly, lz = locked:ToEulerAnglesXYZ()
+check("gimbal lock reports Z as 0 and survives", lz == 0 and near(ly, math.pi / 2, 1e-7),
+    string.format("%g %g %g", lx, ly, lz))
+
+print("CFrame lerp")
+local half = CFrame.identity:Lerp(CFrame.fromAxisAngle(Vector3.yAxis, math.pi / 2), 0.5)
+local expected = CFrame.fromAxisAngle(Vector3.yAxis, math.pi / 4)
+check("halfway through a 90 degree turn is 45 degrees",
+    half.LookVector:FuzzyEq(expected.LookVector, 1e-9), tostring(half.LookVector))
+check("lerp stays a true rotation (unit columns)",
+    near(half.RightVector.Magnitude, 1, 1e-12), tostring(half.RightVector.Magnitude))
+check("lerp stays a true rotation (perpendicular columns)",
+    near(half.RightVector:Dot(half.UpVector), 0, 1e-12))
+check("lerp moves the position too",
+    CFrame.new(0, 0, 0):Lerp(CFrame.new(10, 0, 0), 0.25).Position:FuzzyEq(Vector3.new(2.5, 0, 0)))
+-- Past 180 degrees the shortest arc goes the other way round.
+local wide = CFrame.identity:Lerp(CFrame.fromAxisAngle(Vector3.yAxis, math.pi * 1.5), 0.5)
+check("lerp takes the short way round a 270 degree turn",
+    wide.LookVector:FuzzyEq(CFrame.fromAxisAngle(Vector3.yAxis, -math.pi / 4).LookVector, 1e-9),
+    tostring(wide.LookVector))
+
+print("CFrame orthonormalize")
+-- Deliberately bent: up is not perpendicular to right.
+local bent = CFrame.fromMatrix(Vector3.zero,
+    Vector3.new(1, 0, 0), Vector3.new(0.3, 1, 0))
+local fixed = bent:Orthonormalize()
+check("orthonormalize makes the columns perpendicular",
+    near(fixed.RightVector:Dot(fixed.UpVector), 0, 1e-12))
+check("orthonormalize makes the columns unit length",
+    near(fixed.UpVector.Magnitude, 1, 1e-12))
+check("orthonormalize keeps the right vector", fixed.RightVector:FuzzyEq(Vector3.xAxis))
+
+print("Matrix4")
+local m = Matrix4.identity()
+check("identity is identity", select(1, apply(m, 7, 8, 9, 1)) == 7)
+check("multiply by identity changes nothing",
+    Matrix4.multiply(m, m)[1] == 1 and Matrix4.multiply(m, m)[6] == 1)
+
+local near_, far_ = 0.1, 100
+local projection = Matrix4.perspective(math.pi / 3, 16 / 9, near_, far_)
+local _, _, zNear, wNear = apply(projection, 0, 0, -near_, 1)
+check("near plane maps to depth 0", near(zNear / wNear, 0, 1e-9), tostring(zNear / wNear))
+local _, _, zFar, wFar = apply(projection, 0, 0, -far_, 1)
+check("far plane maps to depth 1", near(zFar / wFar, 1, 1e-9), tostring(zFar / wFar))
+local _, _, _, wMid = apply(projection, 0, 0, -10, 1)
+check("w is the view distance, so perspective divides", near(wMid, 10, 1e-12), tostring(wMid))
+local xEdge = select(1, apply(projection, 1, 0, -1, 1))
+local yEdge = select(2, apply(projection, 0, 1, -1, 1))
+check("the vertical field of view is the one asked for",
+    near(yEdge / 1, 1 / math.tan(math.pi / 6), 1e-12))
+check("aspect squeezes X, not Y", math.abs(xEdge) < math.abs(yEdge))
+
+print("Matrix4 model and view")
+local box = CFrame.new(10, 0, 0) * CFrame.fromAxisAngle(Vector3.yAxis, math.pi / 2)
+local model = Matrix4.fromTransform(box, 2, 2, 2)
+-- The renderer uploads a unit cube spanning -0.5..0.5, so its +X +Y +Z
+-- corner at a Size of 2 must land one unit out along each of the frame axes.
+local cx, cy, cz = apply(model, 0.5, 0.5, 0.5, 1)
+local corner = box * Vector3.new(1, 1, 1)
+check("model matrix agrees with the CFrame it came from",
+    near(cx, corner.X, 1e-12) and near(cy, corner.Y, 1e-12) and near(cz, corner.Z, 1e-12),
+    string.format("%g %g %g vs %s", cx, cy, cz, tostring(corner)))
+
+local view = Matrix4.view(box)
+local vx, vy, vz = apply(view, 3, 4, 5, 1)
+local byInverse = box:Inverse() * Vector3.new(3, 4, 5)
+check("view matrix is the CFrame inverse",
+    near(vx, byInverse.X, 1e-12) and near(vy, byInverse.Y, 1e-12) and near(vz, byInverse.Z, 1e-12),
+    string.format("%g %g %g vs %s", vx, vy, vz, tostring(byInverse)))
+check("a camera at the origin looking -Z has an identity view",
+    Matrix4.view(CFrame.identity)[1] == 1 and Matrix4.view(CFrame.identity)[16] == 1)
+
+print("Matrix4 normal matrix")
+-- A box squashed flat along Y. Its +X face normal must stay (1, 0, 0).
+local flat = Matrix4.normalFromTransform(CFrame.identity, 1, 0.1, 1)
+local nx, ny, nz = apply(flat, 1, 0, 0, 0)
+check("squashing does not tilt a side normal",
+    near(nx, 1, 1e-12) and near(ny, 0, 1e-12) and near(nz, 0, 1e-12),
+    string.format("%g %g %g", nx, ny, nz))
+-- And the naive approach does tilt it, which is what this guards against.
+local naive = Matrix4.fromTransform(CFrame.identity, 1, 0.1, 1)
+local sx, sy, sz = apply(naive, 0, 1, 0, 0)
+check("the model matrix would have shortened the up normal (why we need this)",
+    not near(sy, 1, 1e-6), string.format("%g %g %g", sx, sy, sz))
+check("the normal matrix keeps a rotated normal rotated",
+    near(select(1, apply(Matrix4.normalFromTransform(yaw90, 1, 1, 1), 0, 0, -1, 0)), -1, 1e-12))
+check("normal matrix survives a zero size without infinities",
+    select(1, apply(Matrix4.normalFromTransform(CFrame.identity, 0, 1, 1), 1, 0, 0, 0)) == 0)
+
+print("Matrix4 buffer layout")
+local bytes = buffer.create(64)
+Matrix4.write(bytes, 0, Matrix4.fromTransform(CFrame.new(1, 2, 3), 1, 1, 1))
+-- Column-major means the translation lands in the LAST column, which is
+-- bytes 48..59. If it ever shows up at 12, 28, 44 the matrix is transposed.
+check("translation sits in the fourth column",
+    near(buffer.readf32(bytes, 48), 1, 1e-6)
+    and near(buffer.readf32(bytes, 52), 2, 1e-6)
+    and near(buffer.readf32(bytes, 56), 3, 1e-6),
+    string.format("%g %g %g", buffer.readf32(bytes, 48), buffer.readf32(bytes, 52),
+        buffer.readf32(bytes, 56)))
+check("the bottom right entry is 1", near(buffer.readf32(bytes, 60), 1, 1e-6))
+
+print("")
+print(string.format("%d checks, %d failures", checks, failures))
+if failures > 0 then error("transform tests failed") end

@@ -1,0 +1,270 @@
+--!importall
+local khione = require("@pkg/janis/khione")
+local gpu = require("@pkg/nyk/gpu")
+local ui = require("@pkg/nyk/ui")
+-- `renderer = false` asks for a GPU window that Khione does not draw into:
+-- this file drives @nyk/gpu itself, and the built-in renderer opens a
+-- frame of its own every step, which would fight this one.
+local game = khione.new({
+    gpu = true,
+    renderer = false
+})
+if game == nil then return end
+local win = game.Window
+local device = gpu.device(win)
+if gpu.setVsync(win, false) then
+    print("this adapter can only present on the vertical blank")
+else
+    print("vsync off!")
+end
+
+-- functions or sum
+function at(column: number, row: number): number
+    return column * 4 + row + 1
+end
+
+function multiply(a: {number}, b: {number}): {number}
+    local out = {}
+    for column = 0, 3 do
+        for row = 0, 3 do
+            local sum = 0
+            for k = 0, 3 do
+                sum += a[at(k, row)] * b[at(column, k)]
+            end
+            out[at(column, row)] = sum
+        end
+    end
+    return out
+end
+
+function perspective(fovY: number, aspect: number, near: number, far: number): {number}
+    local h = 1 / math.tan(fovY / 2)
+    local range = far / (near - far)
+    return {
+        h / aspect, 0, 0, 0,
+        0, h, 0, 0,
+        0, 0, range, -1,
+        0, 0, range * near, 0
+    }
+end
+
+function translation(x: number, y: number, z: number): {number}
+    return { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1 }
+end
+
+function rotationX(angle: number): {number}
+    local c, s = math.cos(angle), math.sin(angle)
+    return { 1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, 0, 0, 0, 1 }
+end
+
+function rotationY(angle: number): {number}
+    local c, s = math.cos(angle), math.sin(angle)
+    return { c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1 }
+end
+
+function checkerCanvas(cells: number, pixels: number): any
+    local size = cells * pixels
+    local checker = ui.canvas(size, size)
+    for y = 0, cells - 1 do
+        for x = 0, cells - 1 do
+            local dark = (x + y) % 2 == 0
+            checker:fillRect(x * pixels, y * pixels, pixels, pixels,
+                dark and "#283c5a" or "#9ac2e8")
+        end
+    end
+    return checker
+end
+
+-- cube stuff
+local faces = {
+    { 1, -1, 1, 1, -1, -1, 1, 1, -1, 1, 1, 1 },
+    { -1, -1, -1, -1, -1, 1, -1, 1, 1, -1, 1, -1 },
+    { -1, 1, 1, 1, 1, 1, 1, 1, -1, -1, 1, -1 },
+    { -1, -1, -1, 1, -1, -1, 1, -1, 1, -1, -1, 1 },
+    { -1, -1, 1, 1, -1, 1, 1, 1, 1, -1, 1, 1 },
+    { 1, -1, -1, -1, -1, -1, -1, 1, -1, 1, 1, -1 }
+}
+
+local corners = { 0, 1, 1, 1, 1, 0, 0, 0 }
+
+local vertices = buffer.create(#faces * 4 * 20)
+local indices = buffer.create(#faces * 6 * 2)
+for f = 1, #faces do
+    local face = faces[f]
+    for corner = 0, 3 do
+        local offset = ((f - 1) * 4 + corner) * 20
+        buffer.writef32(vertices, offset, face[corner * 3 + 1])
+        buffer.writef32(vertices, offset + 4, face[corner * 3 + 2])
+        buffer.writef32(vertices, offset + 8, face[corner * 3 + 3])
+        buffer.writef32(vertices, offset + 12, corners[corner * 2 + 1])
+        buffer.writef32(vertices, offset + 16, corners[corner * 2 + 2])
+    end
+    local base = (f - 1) * 4
+    local order = { 0, 1, 2, 0, 2, 3 }
+    for i = 1, 6 do
+        buffer.writeu16(indices, ((f - 1) * 6 + i - 1) * 2, base + order[i])
+    end
+end
+
+-- stuff
+local shaderSource = [[
+struct Uniforms {
+    clip: mat4x4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+@group(0) @binding(1) var surface: texture_2d<f32>;
+@group(0) @binding(2) var surfaceSampler: sampler;
+
+struct Vertex {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vertex(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>) -> Vertex {
+    var out: Vertex;
+    out.clip = uniforms.clip * vec4<f32>(position, 1.0);
+    out.uv = uv;
+    return out;
+}
+
+@fragment
+fn fragment(in: Vertex) -> @location(0) vec4<f32> {
+    return textureSample(surface, surfaceSampler, in.uv);
+}
+]]
+
+local info = gpu.adapter()
+print("adapter: " .. info.name .. " (" .. info.backend .. ", " .. info.type .. ")")
+
+local texture = device:texture(checkerCanvas(8, 8))
+local sampler = device:sampler({ filter = "nearest" })
+local mesh = device:buffer(vertices, "vertex")
+local elements = device:buffer(indices, "index")
+local uniforms = device:buffer(64, "uniform")
+local pipeline = device:pipeline({
+    shader = device:shader(shaderSource),
+    vertex = { "vec3", "vec2" },
+    depth = true,
+    cull = "back"
+})
+
+-- fps overlay: text drawn on a ui canvas, uploaded as a texture, and drawn
+-- as a flat alpha-blended quad over the cube
+local hudShader = [[
+@group(0) @binding(0) var hud: texture_2d<f32>;
+@group(0) @binding(1) var hudSampler: sampler;
+
+struct Vertex {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vertex(@location(0) position: vec2<f32>, @location(1) uv: vec2<f32>) -> Vertex {
+    var out: Vertex;
+    out.clip = vec4<f32>(position, 0.0, 1.0);
+    out.uv = uv;
+    return out;
+}
+
+@fragment
+fn fragment(in: Vertex) -> @location(0) vec4<f32> {
+    return textureSample(hud, hudSampler, in.uv);
+}
+]]
+
+local PANEL_W, PANEL_H = 120, 32
+local panel = ui.canvas(PANEL_W, PANEL_H)
+local hudTexture = device:texture(panel)
+local hudSampler = device:sampler({ filter = "nearest" })
+local hudPipeline = device:pipeline({
+    shader = device:shader(hudShader),
+    vertex = { "vec2", "vec2" },
+    blend = "alpha"
+})
+local hudQuad = device:buffer(96, "vertex")
+local quadBytes = buffer.create(96)
+-- the frame stays indexed after the cube's :indices(), so the quad gets its own
+local hudIndexBytes = buffer.create(12)
+for k = 0, 5 do
+    buffer.writeu16(hudIndexBytes, k * 2, k)
+end
+local hudIndices = device:buffer(hudIndexBytes, "index")
+local placedW, placedH = 0, 0
+
+function drawPanel(fps: number)
+    panel:clear()
+    panel:fillRect(0, 0, PANEL_W, PANEL_H, "#101420cc", { radius = 6 })
+    panel:text(10, 7, string.format("%.0f fps", fps), { color = "#e8eef2", size = 15 })
+    hudTexture:update(panel)
+end
+
+-- clip-space quad 12px from the top left, rebuilt only when the window resizes
+function placePanel(w: number, h: number)
+    if placedW == w and placedH == h then return end
+    placedW, placedH = w, h
+    local x0, y0 = -1 + 2 * 12 / w, 1 - 2 * 12 / h
+    local x1, y1 = -1 + 2 * (12 + PANEL_W) / w, 1 - 2 * (12 + PANEL_H) / h
+    local points = {
+        x0, y0, 0, 0, x0, y1, 0, 1, x1, y1, 1, 1,
+        x0, y0, 0, 0, x1, y1, 1, 1, x1, y0, 1, 0
+    }
+    for k = 1, #points do
+        buffer.writef32(quadBytes, (k - 1) * 4, points[k])
+    end
+    hudQuad:write(quadBytes)
+end
+
+local matrix = buffer.create(64)
+local spin = 0
+local fps, since, counted = 0, 0, 0
+drawPanel(0)
+
+game:BindToFrame(function(events: {Event}, dt: number)
+    for _, event in events do
+        if (event.kind == "keydown" and event.key == "escape") then
+            win:close()
+            return
+        end
+    end
+
+    spin += dt
+    local w, h = win:size()
+    local clip = multiply(
+        perspective(math.pi / 3, w / h, 0.1, 100),
+        multiply(translation(0, 0, -4.5), multiply(rotationY(spin), rotationX(spin * 0.6))))
+    for i = 1, 16 do
+        buffer.writef32(matrix, (i - 1) * 4, clip[i])
+    end
+    uniforms:write(matrix)
+
+    -- average over half a second, and only redraw the text then
+    since += dt
+    counted += 1
+    if since >= 0.5 then
+        fps = counted / since
+        since, counted = 0, 0
+        drawPanel(fps)
+    end
+    placePanel(w, h)
+
+    device:frame({ clear = "#11131a" })
+        :pipeline(pipeline)
+        :bind(0, uniforms)
+        :bind(1, texture)
+        :bind(2, sampler)
+        :vertices(mesh)
+        :indices(elements, "u16")
+        :draw(#faces * 6)
+        -- switching pipelines clears the bindings, so bind again
+        :pipeline(hudPipeline)
+        :bind(0, hudTexture)
+        :bind(1, hudSampler)
+        :vertices(hudQuad)
+        :indices(hudIndices, "u16")
+        :draw(6)
+        :finish()
+    return true
+end)

@@ -1,0 +1,66 @@
+--!importall
+-- Runs every Khione test suite and reports. From the project root:
+--     neyuki run engine/_test_all.nyk
+--
+-- Each suite runs in its OWN PROCESS rather than being required into this
+-- one. Two reasons, both practical: the suites define classes, and
+-- Instance.defineClass refuses a name twice, so a class defined by one
+-- suite would collide with the next; and a suite that crashes the VM takes
+-- only itself down, so the rest still report.
+--
+-- `--render` adds the GPU suite, which needs a build with the `gpu` cargo
+-- feature. It is in by default and skips itself cleanly where there is no
+-- adapter.
+
+local SUITES = {
+    { name = "value types", file = "engine/_test_math.nyk" },
+    { name = "transforms", file = "engine/_test_transform.nyk" },
+    { name = "instances", file = "engine/_test_instance.nyk" },
+    { name = "renderer", file = "engine/_test_render.nyk" },
+    { name = "gui", file = "engine/_test_gui.nyk" }
+}
+
+local verbose = false
+for _, argument in os.args() do
+    if argument == "--verbose" or argument == "-v" then verbose = true end
+end
+
+local failed = 0
+local total = 0
+
+for _, suite in SUITES do
+    -- A list, not a string, so it runs without a shell and nothing needs
+    -- quoting for paths with spaces in them.
+    local result = os.run({ "neyuki", "run", suite.file })
+
+    -- The suites print a "N checks, M failures" line last. Pulled out for
+    -- the summary rather than re-counting, so the numbers here and the
+    -- numbers a suite prints can never disagree.
+    local checks, failures = string.match(result.stdout, "(%d+) checks, (%d+) failures")
+
+    if result.ok then
+        total += tonumber(checks ?? "0") ?? 0
+        print(string.format("  pass  %-14s %s checks", suite.name, checks ?? "?"))
+    elseif string.find(result.stdout, "skipped") != nil then
+        print(string.format("  skip  %-14s (no GPU on this machine)", suite.name))
+    else
+        failed += 1
+        total += tonumber(checks ?? "0") ?? 0
+        print(string.format("  FAIL  %-14s %s of %s checks failed",
+            suite.name, failures ?? "?", checks ?? "?"))
+        -- The failing suite output in full, since that is the only thing
+        -- anyone wants to see next.
+        print(result.stdout)
+        if result.stderr != "" then print(result.stderr) end
+    end
+
+    if verbose and result.ok then print(result.stdout) end
+end
+
+print("")
+if failed == 0 then
+    print(string.format("all suites passed, %d checks", total))
+else
+    print(string.format("%d suite(s) failed", failed))
+    os.exit(1)
+end

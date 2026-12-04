@@ -1,0 +1,136 @@
+--!importall
+-- An immutable RGB colour, each channel 0..1 and sRGB-encoded: 0.5 is the
+-- grey halfway up the swatch, not half the light.
+--
+-- Lighting multiplies light, and light is linear, so the shader decodes to
+-- linear, lights there, and encodes back. It has to do that by hand because
+-- @nyk/gpu configures the surface with the plain, non-sRGB format
+-- (src/vm/libs/gpu.rs:451-462), so no hardware conversion happens.
+
+local Color3 = {}
+local methods = {}
+
+local mt = {}
+mt.__kind = "Color3"
+
+local function new(r: number, g: number, b: number)
+    -- Frozen for the reason given in engine/vector3.nyk.
+    return table.freeze(setmetatable({ R = r, G = g, B = b }, mt))
+end
+
+function Color3.new(r: number?, g: number?, b: number?)
+    return new(r ?? 0, g ?? 0, b ?? 0)
+end
+
+function Color3.is(value: any): boolean
+    if type(value) != "table" then return false end
+    local meta = getmetatable(value)
+    return meta != nil and meta.__kind == "Color3"
+end
+
+function Color3.fromRGB(r: number?, g: number?, b: number?)
+    return new((r ?? 0) / 255, (g ?? 0) / 255, (b ?? 0) / 255)
+end
+
+-- "#rgb", "#rrggbb", or either without the leading hash.
+function Color3.fromHex(hex: string)
+    if type(hex) != "string" then error("Color3.fromHex expects a string") end
+
+    local digits = hex
+    if string.sub(digits, 1, 1) == "#" then
+        digits = string.sub(digits, 2)
+    end
+
+    if #digits == 3 then
+        -- Each digit doubled, so "#4af" is "#44aaff" and the channel spans
+        -- the full 0..255 range rather than only 0..15.
+        local r = tonumber(string.sub(digits, 1, 1), 16)
+        local g = tonumber(string.sub(digits, 2, 2), 16)
+        local b = tonumber(string.sub(digits, 3, 3), 16)
+        if r == nil or g == nil or b == nil then
+            error("Color3.fromHex: not a hex colour: " .. hex)
+        end
+        return new((r * 17) / 255, (g * 17) / 255, (b * 17) / 255)
+    end
+
+    if #digits == 6 then
+        local r = tonumber(string.sub(digits, 1, 2), 16)
+        local g = tonumber(string.sub(digits, 3, 4), 16)
+        local b = tonumber(string.sub(digits, 5, 6), 16)
+        if r == nil or g == nil or b == nil then
+            error("Color3.fromHex: not a hex colour: " .. hex)
+        end
+        return new(r / 255, g / 255, b / 255)
+    end
+
+    error("Color3.fromHex expects 3 or 6 hex digits, got " .. hex)
+end
+
+-- Hue 0..1 around the wheel. Step the hue to generate a spread of distinct
+-- colours.
+function Color3.fromHSV(h: number, s: number, v: number)
+    local sector = (h % 1) * 6
+    local index = math.floor(sector)
+    local fraction = sector - index
+
+    local p = v * (1 - s)
+    local q = v * (1 - s * fraction)
+    local t = v * (1 - s * (1 - fraction))
+
+    if index == 0 then return new(v, t, p) end
+    if index == 1 then return new(q, v, p) end
+    if index == 2 then return new(p, v, t) end
+    if index == 3 then return new(p, q, v) end
+    if index == 4 then return new(t, p, v) end
+    return new(v, p, q)
+end
+
+mt.__index = function(self, key: string)
+    return methods[key]
+end
+
+-- Colours add and scale, because two lights on one surface add. Subtraction
+-- and division have no meaning here, so they are left undefined rather than
+-- given a surprising one.
+mt.__add = function(a, b)
+    return new(a.R + b.R, a.G + b.G, a.B + b.B)
+end
+
+mt.__mul = function(a, b)
+    if type(a) == "number" then return new(a * b.R, a * b.G, a * b.B) end
+    if type(b) == "number" then return new(a.R * b, a.G * b, a.B * b) end
+    return new(a.R * b.R, a.G * b.G, a.B * b.B)
+end
+
+mt.__eq = function(a, b)
+    return a.R == b.R and a.G == b.G and a.B == b.B
+end
+
+mt.__tostring = function(a)
+    return string.format("%g, %g, %g", a.R, a.G, a.B)
+end
+
+function methods.Lerp(self, other, alpha: number)
+    return new(
+        self.R + (other.R - self.R) * alpha,
+        self.G + (other.G - self.G) * alpha,
+        self.B + (other.B - self.B) * alpha)
+end
+
+-- Clamped and rounded, so the result is a valid 6-digit code even after
+-- arithmetic pushed a channel out of range.
+function methods.ToHex(self): string
+    local function channel(value: number): number
+        return math.round(math.clamp(value, 0, 1) * 255)
+    end
+    return string.format("#%02x%02x%02x", channel(self.R), channel(self.G), channel(self.B))
+end
+
+function methods.Components(self): (number, number, number)
+    return self.R, self.G, self.B
+end
+
+Color3.black = new(0, 0, 0)
+Color3.white = new(1, 1, 1)
+
+return table.freeze(Color3)

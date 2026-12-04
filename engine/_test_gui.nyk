@@ -1,0 +1,629 @@
+--!importall
+-- GUI checks. Run with:
+--     neyuki run engine/_test_gui.nyk
+--
+-- The first half needs nothing: layout and mouse routing are plain Lua over
+-- the tree (engine/gui.nyk), so they are checked against numbers. The second
+-- half draws through a hidden GPU window and reads the pixels back, and
+-- skips itself where there is no adapter.
+
+local ui = require("@pkg/nyk/ui")
+local gpu = require("@pkg/nyk/gpu")
+
+local khione = require("@pkg/janis/khione/main")
+local Gui = require("@pkg/janis/khione/engine/gui")
+local Renderer = require("@pkg/janis/khione/engine/renderer")
+local GuiRenderer = require("@pkg/janis/khione/engine/guirenderer")
+
+local Instance = khione.Instance
+local Vector2 = khione.Vector2
+local UDim = khione.UDim
+local UDim2 = khione.UDim2
+local Color3 = khione.Color3
+
+local failures = 0
+local checks = 0
+
+function check(name: string, ok: boolean, detail: string?)
+    checks += 1
+    if ok then
+        print("  ok   " .. name)
+    else
+        failures += 1
+        print("  FAIL " .. name .. (detail != nil and ("  -> " .. detail) or ""))
+    end
+end
+
+function near(a: number, b: number, e: number?): boolean
+    return math.abs(a - b) <= (e ?? 1e-6)
+end
+
+function raises(fn: () -> ()): boolean
+    local ok = pcall(fn)
+    return not ok
+end
+
+print("Vector2")
+local a = Vector2.new(3, 4)
+check("magnitude", a.Magnitude == 5)
+check("unit", a.Unit:FuzzyEq(Vector2.new(0.6, 0.8)))
+check("zero has a zero unit, not NaN", Vector2.zero.Unit == Vector2.zero)
+check("add and scale", a + Vector2.one * 2 == Vector2.new(5, 6))
+check("is() rejects a Vector3", not Vector2.is(khione.Vector3.new(1, 2, 3)))
+check("frozen", raises(function() a.X = 9 end))
+
+print("UDim and UDim2")
+check("UDim resolves scale and offset", UDim.new(0.5, -10):Resolve(200) == 90)
+local u = UDim2.new(0.5, 10, 0.25, -4)
+local w, h = u:Resolve(400, 200)
+check("UDim2 resolves both axes", w == 210 and h == 46, tostring(w) .. ", " .. tostring(h))
+check("fromScale", UDim2.fromScale(1, 0.5) == UDim2.new(1, 0, 0.5, 0))
+check("fromOffset", UDim2.fromOffset(8, 9) == UDim2.new(0, 8, 0, 9))
+check("from two UDims", UDim2.new(UDim.new(1, 2), UDim.new(3, 4)) == UDim2.new(1, 2, 3, 4))
+check("Width and Height alias X and Y", u.Width == u.X and u.Height == u.Y)
+check("add", UDim2.new(0.1, 1, 0.2, 2) + UDim2.new(0.1, 1, 0.2, 2) == UDim2.new(0.2, 2, 0.4, 4))
+local half = UDim2.fromOffset(0, 0):Lerp(UDim2.new(1, 100, 1, 100), 0.5)
+check("lerp interpolates both parts", half == UDim2.new(0.5, 50, 0.5, 50), tostring(half))
+
+print("Classes and properties")
+local game = Instance.new("DataModel")
+local playerGui = game.PlayerGui
+check("the DataModel has a PlayerGui", playerGui != nil and playerGui.ClassName == "PlayerGui")
+check("GetService finds it", game:GetService("PlayerGui") == playerGui)
+
+local screen = Instance.new("ScreenGui", { Parent = playerGui })
+local frame = Instance.new("Frame", { Parent = screen })
+check("a Frame is a GuiObject", frame:IsA("GuiObject") and frame:IsA("GuiBase2d"))
+check("a Frame defaults to 100 x 100 px", frame.Size == UDim2.fromOffset(100, 100))
+check("a Frame is not Active", frame.Active == false)
+local button = Instance.new("TextButton")
+check("a TextButton is a GuiButton and Active", button:IsA("GuiButton") and button.Active)
+check("a TextButton says Button", button.Text == "Button")
+check("a TextLabel says Label", Instance.new("TextLabel").Text == "Label")
+check("Size rejects a Vector2", raises(function() frame.Size = Vector2.new(1, 1) end))
+check("AnchorPoint rejects a UDim2", raises(function() frame.AnchorPoint = UDim2.zero end))
+check("TextXAlignment rejects a typo",
+    raises(function() Instance.new("TextLabel").TextXAlignment = "Middle" end))
+check("BackgroundTransparency clamps",
+    (function() frame.BackgroundTransparency = 3; return frame.BackgroundTransparency end)() == 1)
+frame.BackgroundTransparency = 0
+check("ZIndex keeps the integer part",
+    (function() frame.ZIndex = 2.7; return frame.ZIndex end)() == 2)
+frame.ZIndex = 1
+check("Image accepts a path", (function() local l = Instance.new("ImageLabel"); l.Image = "x.png"; return l.Image end)() == "x.png")
+check("Image rejects a number", raises(function() Instance.new("ImageLabel").Image = 3 end))
+check("Font rejects a string", raises(function() Instance.new("TextLabel").Font = "Arial" end))
+check("Absolute* read zero before the first layout", frame.AbsoluteSize == Vector2.zero)
+local clone = button:Clone()
+check("a clone keeps the class and text", clone.ClassName == "TextButton" and clone.Text == "Button")
+
+print("Layout")
+frame.Position = UDim2.new(0.5, 0, 0.5, 0)
+frame.Size = UDim2.new(0, 200, 0.5, 0)
+frame.AnchorPoint = Vector2.new(0.5, 0.5)
+local entries = Gui.layout(playerGui, 800, 600)
+check("one entry per visible GuiObject", #entries == 1, tostring(#entries))
+check("AnchorPoint centres the box on Position",
+    frame.AbsolutePosition == Vector2.new(300, 150), tostring(frame.AbsolutePosition))
+check("Size mixes offset and scale", frame.AbsoluteSize == Vector2.new(200, 300),
+    tostring(frame.AbsoluteSize))
+check("a ScreenGui covers the window", screen.AbsoluteSize == Vector2.new(800, 600))
+
+local child = Instance.new("Frame", {
+    Position = UDim2.new(1, -10, 0, 10),
+    Size = UDim2.fromScale(0.5, 0.5),
+    AnchorPoint = Vector2.new(1, 0),
+    Parent = frame
+})
+Gui.layout(playerGui, 800, 600)
+check("a child is placed inside its parent",
+    child.AbsolutePosition == Vector2.new(390, 160) and child.AbsoluteSize == Vector2.new(100, 150),
+    tostring(child.AbsolutePosition) .. " / " .. tostring(child.AbsoluteSize))
+
+local padding = Instance.new("UIPadding", {
+    PaddingLeft = UDim.new(0, 20),
+    PaddingRight = UDim.new(0, 20),
+    PaddingTop = UDim.new(0.1, 0),
+    Parent = frame
+})
+Gui.layout(playerGui, 800, 600)
+-- Content box: x 320..480 (160 wide), y 180..450 (270 tall).
+check("UIPadding insets the content box",
+    child.AbsolutePosition == Vector2.new(390, 190) and child.AbsoluteSize == Vector2.new(80, 135),
+    tostring(child.AbsolutePosition) .. " / " .. tostring(child.AbsoluteSize))
+padding:Destroy()
+
+frame.Visible = false
+check("an invisible object and its subtree are not laid out", #Gui.layout(playerGui, 800, 600) == 0)
+frame.Visible = true
+screen.Enabled = false
+check("a disabled ScreenGui is not laid out", #Gui.layout(playerGui, 800, 600) == 0)
+screen.Enabled = true
+
+local folder = Instance.new("Folder", { Parent = frame })
+local inFolder = Instance.new("Frame", { Size = UDim2.fromScale(1, 1), Parent = folder })
+Gui.layout(playerGui, 800, 600)
+check("a Folder is looked through", inFolder.AbsoluteSize == frame.AbsoluteSize)
+folder:Destroy()
+
+print("Draw order")
+local back = Instance.new("Frame", { Name = "Back", ZIndex = 5, Parent = screen })
+local front = Instance.new("Frame", { Name = "Front", ZIndex = 1, Parent = screen })
+entries = Gui.layout(playerGui, 800, 600)
+local order = {}
+for i = 1, #entries do order[i] = entries[i].object.Name end
+local joined = table.concat(order, " ")
+check("siblings by ZIndex, ties in child order, parents before children",
+    joined == "Frame Frame Front Back", joined)
+local top = Instance.new("ScreenGui", { DisplayOrder = -1, Parent = playerGui })
+Instance.new("Frame", { Name = "Under", Parent = top })
+entries = Gui.layout(playerGui, 800, 600)
+check("a lower DisplayOrder draws first", entries[1].object.Name == "Under")
+top:Destroy()
+back:Destroy()
+front:Destroy()
+
+print("Rotation")
+child.Rotation = 0
+frame.Rotation = 90
+entries = Gui.layout(playerGui, 800, 600)
+local childEntry = nil
+for i = 1, #entries do if entries[i].object == child then childEntry = entries[i] end end
+-- The child's centre (440, 235) turns 90 degrees clockwise about the
+-- parent's centre (400, 300): +40 x becomes +40 y, -65 y becomes +65 x.
+local cx, cy = Gui.toScreen(childEntry, child.AbsolutePosition.X + 50, child.AbsolutePosition.Y + 75)
+check("a rotated parent turns its children about its centre",
+    near(cx, 465, 1e-6) and near(cy, 340, 1e-6), string.format("%g, %g", cx, cy))
+check("AbsoluteRotation includes the parent", near(child.AbsoluteRotation, 90))
+check("AbsolutePosition is before rotation, as in Roblox",
+    child.AbsolutePosition == Vector2.new(390, 160))
+frame.Rotation = 0
+
+print("Hit testing")
+Gui.layout(playerGui, 800, 600)
+local at = Gui.objectsAt(playerGui, 450, 200)
+check("objectsAt lists topmost first", at[1] == child and at[2] == frame, tostring(#at))
+check("nothing outside every box", #Gui.objectsAt(playerGui, 5, 5) == 0)
+frame.ClipsDescendants = true
+child.Position = UDim2.new(1, 50, 0, 10) -- now hangs off the right edge
+Gui.layout(playerGui, 800, 600)
+check("a clipped-away part of a child is not hit",
+    Gui.objectsAt(playerGui, 520, 200)[1] == nil)
+frame.ClipsDescendants = false
+Gui.layout(playerGui, 800, 600)
+check("without ClipsDescendants it is", Gui.objectsAt(playerGui, 520, 200)[1] == child)
+child:Destroy()
+
+print("Mouse routing")
+local clickScreen = Instance.new("ScreenGui", { Parent = playerGui })
+local btn = Instance.new("TextButton", {
+    Position = UDim2.fromOffset(10, 10),
+    Size = UDim2.fromOffset(100, 40),
+    Parent = clickScreen
+})
+local counts = { enter = 0, leave = 0, down = 0, up = 0, click = 0, activated = 0, frameEnter = 0 }
+btn.MouseEnter:Connect(function() counts.enter += 1 end)
+btn.MouseLeave:Connect(function() counts.leave += 1 end)
+btn.MouseButton1Down:Connect(function() counts.down += 1 end)
+btn.MouseButton1Up:Connect(function() counts.up += 1 end)
+btn.MouseButton1Click:Connect(function() counts.click += 1 end)
+btn.Activated:Connect(function(input, clicks)
+    counts.activated += 1
+    counts.lastType = input.UserInputType
+    counts.lastClicks = clicks
+end)
+frame.MouseEnter:Connect(function() counts.frameEnter += 1 end)
+Gui.layout(playerGui, 800, 600)
+
+local function send(...)
+    return Gui.input(playerGui, { ... })
+end
+
+local move = { kind = "mousemove", x = 50, y = 30 }
+local consumed = send(move)
+check("moving onto a button fires MouseEnter once", counts.enter == 1)
+check("a move over an Active object is consumed", consumed[move] == true)
+check("the button is hovered", Gui.buttonState(playerGui, btn) == "hover")
+send({ kind = "mousemove", x = 55, y = 31 })
+check("moving within it does not fire again", counts.enter == 1)
+
+local down = { kind = "mousedown", button = "left", x = 55, y = 31, clicks = 1 }
+local up = { kind = "mouseup", button = "left", x = 56, y = 31 }
+consumed = send(down)
+check("a press fires MouseButton1Down", counts.down == 1)
+check("and is consumed", consumed[down] == true)
+check("the button shows pressed", Gui.buttonState(playerGui, btn) == "pressed")
+consumed = send(up)
+check("a release on it fires Up, Click and Activated",
+    counts.up == 1 and counts.click == 1 and counts.activated == 1)
+check("Activated gets an input object and the click count",
+    counts.lastType == "MouseButton1" and counts.lastClicks == 1)
+check("the release is consumed", consumed[up] == true)
+
+-- Press on the button, drag off, release on the frame: no click.
+send({ kind = "mousedown", button = "left", x = 50, y = 30 })
+local offUp = { kind = "mouseup", button = "left", x = 400, y = 300 }
+consumed = send({ kind = "mousemove", x = 400, y = 300 }, offUp)
+check("dragging off cancels the click", counts.click == 1 and counts.activated == 1)
+check("leaving fires MouseLeave", counts.leave == 1)
+check("a non-Active frame still gets MouseEnter", counts.frameEnter >= 1)
+check("the release that ends a GUI press is still the GUI's", consumed[offUp] == true)
+
+local worldClick = { kind = "mousedown", button = "left", x = 400, y = 300 }
+consumed = send(worldClick)
+check("a click on a plain Frame is not consumed", consumed[worldClick] == nil)
+send({ kind = "mouseup", button = "left", x = 400, y = 300 })
+
+-- A button that moves under a still mouse is entered, with no mousemove.
+btn.Position = UDim2.fromOffset(350, 280)
+Gui.layout(playerGui, 800, 600)
+send()
+check("a button sliding under a still cursor is entered", counts.enter == 2)
+btn.Visible = false
+Gui.layout(playerGui, 800, 600)
+send()
+check("a button hidden under the cursor is left", counts.leave == 2)
+btn.Visible = true
+
+print("gameProcessedEvent")
+local input = game.UserInputService
+local seen = {}
+input.InputBegan:Connect(function(event, processed)
+    table.insert(seen, { event.UserInputType, processed })
+end)
+Gui.layout(playerGui, 800, 600)
+local onButton = { kind = "mousedown", button = "left", x = 360, y = 290 }
+local onWorld = { kind = "mousedown", button = "left", x = 780, y = 580 }
+local key = { kind = "keydown", key = "w" }
+local events = { onButton, onWorld, key }
+input:Step(events, Gui.input(playerGui, events))
+check("a click on a button reaches InputBegan as processed",
+    seen[1] != nil and seen[1][1] == "MouseButton1" and seen[1][2] == true)
+check("a click on the world is not processed", seen[2] != nil and seen[2][2] == false)
+check("a key is not processed", seen[3] != nil and seen[3][1] == "Keyboard" and seen[3][2] == false)
+Gui.input(playerGui, { { kind = "mouseup", button = "left", x = 360, y = 290 } })
+clickScreen:Destroy()
+screen:Destroy()
+
+print("UIListLayout")
+do
+    local lgame = Instance.new("DataModel")
+    local lgui = lgame.PlayerGui
+    local lscreen = Instance.new("ScreenGui", { Parent = lgui })
+    local panel = Instance.new("Frame", {
+        Position = UDim2.fromOffset(100, 50),
+        Size = UDim2.fromOffset(200, 300),
+        Parent = lscreen
+    })
+    local list = Instance.new("UIListLayout", { Parent = panel })
+    check("defaults: vertical, by LayoutOrder, top left, no padding",
+        list.FillDirection == "Vertical" and list.SortOrder == "LayoutOrder"
+        and list.HorizontalAlignment == "Left" and list.VerticalAlignment == "Top"
+        and list.Padding == UDim.zero)
+    check("it is a UIComponent", list:IsA("UILayout") and list:IsA("UIComponent"))
+    check("a bad FillDirection raises", raises(function() list.FillDirection = "Diagonal" end))
+
+    -- Added out of order, with Positions the layout must ignore.
+    local itemC = Instance.new("Frame", { Name = "C", LayoutOrder = 3, Size = UDim2.fromOffset(50, 30), Position = UDim2.fromOffset(999, 999), Parent = panel })
+    local itemA = Instance.new("Frame", { Name = "A", LayoutOrder = 1, Size = UDim2.fromOffset(80, 20), AnchorPoint = Vector2.new(1, 1), Parent = panel })
+    local itemB = Instance.new("Frame", { Name = "B", LayoutOrder = 2, Size = UDim2.new(0.5, 0, 0, 40), Parent = panel })
+    check("LayoutOrder defaults to 0", Instance.new("Frame").LayoutOrder == 0)
+
+    Gui.layout(lgui, 800, 600)
+    check("vertical stacks by LayoutOrder from the top left",
+        itemA.AbsolutePosition == Vector2.new(100, 50)
+        and itemB.AbsolutePosition == Vector2.new(100, 70)
+        and itemC.AbsolutePosition == Vector2.new(100, 110),
+        tostring(itemA.AbsolutePosition) .. " " .. tostring(itemB.AbsolutePosition) .. " " .. tostring(itemC.AbsolutePosition))
+    check("scale sizes resolve against the parent", itemB.AbsoluteSize == Vector2.new(100, 40))
+    check("AbsoluteContentSize is the stack", list.AbsoluteContentSize == Vector2.new(100, 90),
+        tostring(list.AbsoluteContentSize))
+
+    list.Padding = UDim.new(0, 10)
+    Gui.layout(lgui, 800, 600)
+    check("Padding goes between items, not after the last",
+        itemB.AbsolutePosition.Y == 80 and itemC.AbsolutePosition.Y == 130
+        and list.AbsoluteContentSize.Y == 110, tostring(itemC.AbsolutePosition))
+
+    list.Padding = UDim.new(0.1, 0) -- 10% of 300
+    Gui.layout(lgui, 800, 600)
+    check("Padding scale is of the content box along the fill direction",
+        itemB.AbsolutePosition.Y == 100, tostring(itemB.AbsolutePosition))
+    list.Padding = UDim.zero
+
+    list.HorizontalAlignment = "Center"
+    list.VerticalAlignment = "Bottom"
+    Gui.layout(lgui, 800, 600)
+    -- Stack is 90 tall in 300: starts at 50 + 210 = 260.
+    check("vertical alignment moves the whole stack",
+        itemA.AbsolutePosition.Y == 260 and itemC.AbsolutePosition.Y == 320, tostring(itemA.AbsolutePosition))
+    check("horizontal alignment centres each item across",
+        itemA.AbsolutePosition.X == 160 and itemC.AbsolutePosition.X == 175, tostring(itemA.AbsolutePosition))
+
+    list.FillDirection = "Horizontal"
+    list.HorizontalAlignment = "Right"
+    list.VerticalAlignment = "Center"
+    list.Padding = UDim.new(0, 5)
+    Gui.layout(lgui, 800, 600)
+    -- Widths 80 + 100 + 50 + 2 * 5 = 240 in 200: overflows to the left by 40.
+    check("horizontal stacks left to right, aligned right",
+        itemA.AbsolutePosition.X == 60 and itemB.AbsolutePosition.X == 145 and itemC.AbsolutePosition.X == 250,
+        tostring(itemA.AbsolutePosition) .. " " .. tostring(itemB.AbsolutePosition) .. " " .. tostring(itemC.AbsolutePosition))
+    check("and centres each item vertically",
+        itemA.AbsolutePosition.Y == 190 and itemB.AbsolutePosition.Y == 180, tostring(itemA.AbsolutePosition))
+    check("horizontal AbsoluteContentSize", list.AbsoluteContentSize == Vector2.new(240, 40),
+        tostring(list.AbsoluteContentSize))
+
+    list.FillDirection = "Vertical"
+    list.HorizontalAlignment = "Left"
+    list.VerticalAlignment = "Top"
+    list.Padding = UDim.zero
+    list.SortOrder = "Name"
+    itemA.Name, itemB.Name, itemC.Name = "Zed", "Mid", "Alpha"
+    Gui.layout(lgui, 800, 600)
+    check("SortOrder Name sorts by Name",
+        itemC.AbsolutePosition.Y == 50 and itemB.AbsolutePosition.Y == 80 and itemA.AbsolutePosition.Y == 120,
+        tostring(itemC.AbsolutePosition) .. " " .. tostring(itemB.AbsolutePosition))
+    list.SortOrder = "LayoutOrder"
+
+    itemB.Visible = false
+    Gui.layout(lgui, 800, 600)
+    check("an invisible item takes no space", itemC.AbsolutePosition.Y == 70, tostring(itemC.AbsolutePosition))
+    itemB.Visible = true
+
+    itemA.LayoutOrder, itemB.LayoutOrder, itemC.LayoutOrder = 0, 0, 0
+    Gui.layout(lgui, 800, 600)
+    check("equal LayoutOrders keep child order",
+        itemC.AbsolutePosition.Y == 50 and itemA.AbsolutePosition.Y == 80 and itemB.AbsolutePosition.Y == 100)
+
+    local pad = Instance.new("UIPadding", { PaddingTop = UDim.new(0, 12), PaddingLeft = UDim.new(0, 8), Parent = panel })
+    Gui.layout(lgui, 800, 600)
+    check("the stack starts inside UIPadding", itemC.AbsolutePosition == Vector2.new(108, 62),
+        tostring(itemC.AbsolutePosition))
+    pad:Destroy()
+
+    local looseFolder = Instance.new("Folder", { Parent = panel })
+    local loose = Instance.new("Frame", { Position = UDim2.fromOffset(7, 9), Parent = looseFolder })
+    Gui.layout(lgui, 800, 600)
+    check("a Folder's children are not stacked", loose.AbsolutePosition == Vector2.new(107, 59),
+        tostring(loose.AbsolutePosition))
+    looseFolder:Destroy()
+
+    -- Hit testing follows the stacked boxes.
+    local stackedButton = Instance.new("TextButton", { Size = UDim2.fromOffset(60, 20), LayoutOrder = 10, Parent = panel })
+    Gui.layout(lgui, 800, 600)
+    local hits = Gui.objectsAt(lgui, 110, 145)
+    check("a stacked button is hit where it was stacked", hits[1] == stackedButton, tostring(stackedButton.AbsolutePosition))
+
+    list:Destroy()
+    Gui.layout(lgui, 800, 600)
+    check("removing the layout returns to Position", itemC.AbsolutePosition == Vector2.new(1099, 1049),
+        tostring(itemC.AbsolutePosition))
+
+    local direct = Instance.new("UIListLayout", { Parent = lscreen })
+    Gui.layout(lgui, 800, 600)
+    check("a layout in a ScreenGui stacks its top-level objects", panel.AbsolutePosition == Vector2.new(0, 0))
+    direct:Destroy()
+    lscreen:Destroy()
+end
+
+-- RENDERING -----------------------------------------------------------------
+
+if not gpu.isAvailable() or not ui.isAvailable() then
+    print("")
+    print("no GPU or no display; GUI render checks skipped")
+    print(string.format("%d checks, %d failures", checks, failures))
+    if failures > 0 then os.exit(1) end
+    return
+end
+
+local window = ui.open({ title = "khione gui test", width = 320, height = 240, gpu = true, visible = false })
+local renderer = Renderer.new(window)
+local overlay = GuiRenderer.new(window)
+local world = Instance.new("DataModel")
+world.Lighting.SkyColor = Color3.fromRGB(0, 0, 0)
+local camera = world.Workspace.CurrentCamera
+local hud = world.PlayerGui
+
+local pixels, scaleX, scaleY, pixelWidth = nil, 1, 1, 0
+
+function draw(): boolean
+    overlay:draw(hud)
+    local presented, read, pw, ph = renderer:render(world.Workspace, world.Lighting, camera, true, overlay)
+    if presented and read != nil then
+        local lw, lh = window:size()
+        pixels, pixelWidth = read, pw
+        -- The window manager may not honour the size asked for, so measure.
+        scaleX, scaleY = pw / lw, ph / lh
+    end
+    return presented
+end
+
+-- One pixel at a LOGICAL position, as four 0..255 channels.
+function pixel(x: number, y: number): (number, number, number)
+    local px, py = math.floor(x * scaleX), math.floor(y * scaleY)
+    local index = (py * pixelWidth + px) * 4
+    return buffer.readu8(pixels, index), buffer.readu8(pixels, index + 1), buffer.readu8(pixels, index + 2)
+end
+
+function rgb(x: number, y: number): string
+    local r, g, b = pixel(x, y)
+    return string.format("rgb(%d, %d, %d)", r, g, b)
+end
+
+function is(x: number, y: number, r: number, g: number, b: number, tolerance: number?): boolean
+    local pr, pg, pb = pixel(x, y)
+    local t = tolerance ?? 2
+    return math.abs(pr - r) <= t and math.abs(pg - g) <= t and math.abs(pb - b) <= t
+end
+
+print("Rendering")
+local layer = Instance.new("ScreenGui", { Parent = hud })
+local box = Instance.new("Frame", {
+    Position = UDim2.fromOffset(20, 20),
+    Size = UDim2.fromOffset(100, 60),
+    BackgroundColor3 = Color3.fromRGB(200, 40, 60),
+    Parent = layer
+})
+check("a frame with a GUI presents", draw())
+check("a Frame is drawn in its exact colour", is(70, 50, 200, 40, 60), rgb(70, 50))
+check("outside it is the sky", is(200, 150, 0, 0, 0), rgb(200, 150))
+
+box.BackgroundTransparency = 0.5
+draw()
+check("BackgroundTransparency blends over the world", is(70, 50, 100, 20, 30, 3), rgb(70, 50))
+box.BackgroundTransparency = 0
+
+local over = Instance.new("Frame", {
+    Position = UDim2.fromOffset(60, 20),
+    Size = UDim2.fromOffset(100, 60),
+    BackgroundColor3 = Color3.fromRGB(30, 200, 90),
+    ZIndex = 0,
+    Parent = layer
+})
+draw()
+check("a lower ZIndex draws underneath", is(90, 50, 200, 40, 60), rgb(90, 50))
+over.ZIndex = 2
+draw()
+check("a higher ZIndex draws on top", is(90, 50, 30, 200, 90), rgb(90, 50))
+over:Destroy()
+
+-- A wide child that pokes out of the box, clipped.
+local poke = Instance.new("Frame", {
+    Position = UDim2.fromOffset(50, 10),
+    Size = UDim2.fromOffset(150, 20),
+    BackgroundColor3 = Color3.fromRGB(240, 240, 40),
+    Parent = box
+})
+draw()
+check("an unclipped child draws past its parent", is(160, 40, 240, 240, 40), rgb(160, 40))
+box.ClipsDescendants = true
+draw()
+check("ClipsDescendants cuts it at the parent's edge",
+    is(160, 40, 0, 0, 0) and is(110, 40, 240, 240, 40), rgb(160, 40) .. " / " .. rgb(110, 40))
+poke:Destroy()
+box.ClipsDescendants = false
+
+local corner = Instance.new("UICorner", { CornerRadius = UDim.new(0, 20), Parent = box })
+draw()
+check("UICorner cuts the corner", is(21, 21, 0, 0, 0, 20), rgb(21, 21))
+check("and leaves the middle", is(70, 50, 200, 40, 60), rgb(70, 50))
+corner:Destroy()
+
+local stroke = Instance.new("UIStroke", {
+    Color = Color3.fromRGB(255, 255, 255),
+    Thickness = 4,
+    Parent = box
+})
+draw()
+check("UIStroke outlines outside the box", is(18, 50, 255, 255, 255, 6), rgb(18, 50))
+stroke:Destroy()
+
+local label = Instance.new("TextLabel", {
+    Position = UDim2.fromOffset(140, 100),
+    Size = UDim2.fromOffset(160, 60),
+    BackgroundTransparency = 1,
+    Text = "HELLO",
+    TextSize = 32,
+    TextColor3 = Color3.fromRGB(255, 255, 255),
+    Parent = layer
+})
+draw()
+local lit = 0
+for x = 140, 299, 2 do
+    for y = 100, 159, 2 do
+        local r, g, b = pixel(x, y)
+        if r > 128 and g > 128 and b > 128 then lit += 1 end
+    end
+end
+check("a TextLabel draws its text inside its box", lit > 20, tostring(lit) .. " bright samples")
+local outside = 0
+for x = 140, 299, 2 do
+    local r = pixel(x, 170)
+    if r > 128 then outside += 1 end
+end
+check("and nothing below it", outside == 0, tostring(outside))
+label.TextTransparency = 1
+draw()
+local hidden = 0
+for x = 140, 299, 2 do
+    for y = 100, 159, 2 do
+        local r = pixel(x, y)
+        if r > 128 then hidden += 1 end
+    end
+end
+check("TextTransparency 1 hides it", hidden == 0, tostring(hidden))
+label:Destroy()
+
+local canvas = ui.canvas(4, 4)
+canvas:clear("#3060f0")
+local picture = Instance.new("ImageLabel", {
+    Position = UDim2.fromOffset(200, 20),
+    Size = UDim2.fromOffset(80, 80),
+    BackgroundTransparency = 1,
+    Image = canvas,
+    Parent = layer
+})
+draw()
+check("an ImageLabel draws a canvas", is(240, 60, 48, 96, 240, 3), rgb(240, 60))
+picture.ImageColor3 = Color3.fromRGB(255, 0, 0)
+draw()
+check("ImageColor3 tints it", is(240, 60, 48, 0, 0, 3), rgb(240, 60))
+picture.Image = "does/not/exist.png"
+draw()
+check("a missing image draws nothing, and does not raise", is(240, 60, 0, 0, 0))
+picture:Destroy()
+
+box.Rotation = 90
+box.Size = UDim2.fromOffset(100, 20)
+draw()
+-- Centre (70, 30); turned upright it spans x 60..80, y -20..80.
+check("a rotated Frame turns about its centre",
+    is(70, 70, 200, 40, 60) and is(30, 30, 0, 0, 0), rgb(70, 70) .. " / " .. rgb(30, 30))
+box.Rotation = 0
+
+print("Over a 3D world")
+Instance.new("Part", {
+    Size = khione.Vector3.new(200, 200, 1),
+    CFrame = khione.CFrame.new(0, 0, 0),
+    Color = Color3.fromRGB(0, 0, 255),
+    Material = "Neon",
+    Parent = world.Workspace
+})
+camera.CFrame = khione.CFrame.lookAt(khione.Vector3.new(0, 0, 12), khione.Vector3.zero)
+draw()
+check("the GUI draws over the world", is(70, 30, 200, 40, 60), rgb(70, 30))
+check("the world shows around it", is(250, 200, 0, 0, 255), rgb(250, 200))
+
+overlay:close()
+renderer:close()
+window:close()
+
+print("Through the Game loop")
+-- The same click, but through game:Step, so the wiring in main.nyk is what
+-- is under test: GUI first, then UserInputService with the consumed set.
+local game2 = khione.new({ width = 320, height = 240, visible = false, loop = false })
+local gameScreen = Instance.new("ScreenGui", { Parent = game2.PlayerGui })
+local gameButton = Instance.new("TextButton", {
+    Position = UDim2.fromOffset(10, 10),
+    Size = UDim2.fromOffset(100, 40),
+    Parent = gameScreen
+})
+local activations, processedClick = 0, nil
+gameButton.Activated:Connect(function() activations += 1 end)
+game2.UserInputService.InputBegan:Connect(function(event, processed)
+    if event.UserInputType == "MouseButton1" then processedClick = processed end
+end)
+game2:Step(1 / 60) -- lays the GUI out
+game2:Step(1 / 60, {
+    { kind = "mousedown", button = "left", x = 50, y = 30, clicks = 1 },
+    { kind = "mouseup", button = "left", x = 50, y = 30 }
+})
+check("a click through game:Step activates the button", activations == 1, tostring(activations))
+check("and UserInputService reports it as processed", processedClick == true)
+check("the Game exposes its GuiRenderer", game2.GuiRenderer != nil and game2.GuiRenderer.stats.objects == 1)
+game2:Close()
+
+print("")
+print(string.format("%d checks, %d failures", checks, failures))
+if failures > 0 then os.exit(1) end

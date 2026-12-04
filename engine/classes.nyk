@@ -1,0 +1,359 @@
+--!importall
+-- What a Khione world is made of.
+--
+-- Every class here is a thin declaration on top of engine/instance.nyk: the
+-- behaviour lives once in the base, and a class is a list of properties and
+-- what they mean. Adding a Ball or a SpotLight later is a declaration here
+-- plus whatever the renderer needs, not a new object system.
+--
+--   Instance        the tree node (engine/instance.nyk)
+--     Folder        grouping, no behaviour of its own
+--     Model         grouping that moves as a unit
+--     BasePart      anything with a size, a place and a surface
+--       Part        a box
+--     Camera        a point of view
+--     Lighting      the one sun and the sky
+--     Workspace     the container the renderer draws
+--     DataModel     the root, holds the services
+--
+-- The 2D interface classes (PlayerGui, ScreenGui, Frame, TextLabel, ...)
+-- are in engine/gui.nyk.
+
+local Instance = require("@pkg/janis/khione/engine/instance")
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+local CFrame = require("@pkg/janis/khione/engine/cframe")
+local Color3 = require("@pkg/janis/khione/engine/color3")
+
+-- For its side effect: it registers RunService and UserInputService, which
+-- the DataModel creates below. Acyclic, since services only knows about
+-- engine/instance.
+require("@pkg/janis/khione/engine/services")
+-- Registers PlayerGui, ScreenGui and the GuiObjects, for the same reason.
+require("@pkg/janis/khione/engine/gui")
+
+local checks = Instance.checks
+
+-- Zero or negative extents are the problem, not small ones. A negative
+-- extent mirrors the box, reversing the winding of its triangles, so
+-- back-face culling discards exactly the faces that should be visible and
+-- the part renders inside out. A zero extent makes the normal matrix
+-- singular. Clamping at the setter keeps both off the GPU.
+local MIN_EXTENT = 0.01
+
+local function sizeCheck(value: any, where: string)
+    checks.Vector3(value, where)
+    if value.X >= MIN_EXTENT and value.Y >= MIN_EXTENT and value.Z >= MIN_EXTENT then
+        return value
+    end
+    return Vector3.new(
+        math.max(value.X, MIN_EXTENT),
+        math.max(value.Y, MIN_EXTENT),
+        math.max(value.Z, MIN_EXTENT))
+end
+
+Instance.defineClass({ name = "Folder", super = "Instance" })
+
+-- A part's CFrame is in WORLD space, always. There is no transform
+-- hierarchy, so a Model moves by rewriting each part's CFrame.
+--
+-- Nested transforms would mean accumulating a matrix down the tree every
+-- frame, and moving a parent invalidating every descendant. World-space
+-- parts mean the renderer reads one CFrame per part and is done, at the
+-- cost of making "move this group" an explicit walk. Roblox made the same
+-- trade.
+Instance.defineClass({
+    name = "Model",
+    super = "Instance",
+    properties = {
+        -- The frame :PivotTo moves. Storing it is what makes PivotTo safe
+        -- to call every frame: asking the caller for both the old and the
+        -- new frame means forgetting the old one makes the motion
+        -- accumulate, and the model flies off instead of oscillating.
+        WorldPivot = { default = CFrame.identity, check = checks.CFrame }
+    },
+    methods = {
+        GetParts = function(self): {any}
+            local out = {}
+            local descendants = self:GetDescendants()
+            for i = 1, #descendants do
+                if descendants[i]:IsA("BasePart") then
+                    table.insert(out, descendants[i])
+                end
+            end
+            return out
+        end,
+
+        TranslateBy = function(self, offset: any)
+            checks.Vector3(offset, "Model:TranslateBy")
+            local parts = self:GetParts()
+            for i = 1, #parts do
+                parts[i].CFrame = parts[i].CFrame + offset
+            end
+        end,
+
+        -- Moves the model so its WorldPivot lands on `target`. Reads right
+        -- to left: take the part out of the old pivot frame, then put it
+        -- into the new one. Updating the pivot afterwards is what makes
+        -- this absolute rather than cumulative.
+        PivotTo = function(self, target: any)
+            checks.CFrame(target, "Model:PivotTo")
+            local relative = self._props.WorldPivot:Inverse()
+            local parts = self:GetParts()
+            for i = 1, #parts do
+                parts[i].CFrame = target * (relative * parts[i].CFrame)
+            end
+            self.WorldPivot = target
+        end,
+
+        GetPivot = function(self)
+            return self._props.WorldPivot
+        end
+    }
+})
+
+-- Abstract: everything a solid thing has, and nothing about its shape.
+Instance.defineClass({
+    name = "BasePart",
+    super = "Instance",
+    properties = {
+        -- The FULL extent along each of the part's own axes, so (4, 1, 2)
+        -- is four wide, one tall, two deep. Matches Roblox.
+        Size = { default = Vector3.new(4, 1, 2), check = sizeCheck },
+
+        -- The single source of truth about where a part is. Position and
+        -- Orientation below are views onto it.
+        CFrame = { default = CFrame.identity, check = checks.CFrame },
+
+        Color = { default = Color3.fromRGB(163, 162, 165), check = checks.Color3 },
+
+        -- Picks how sharp the highlight is, and whether the part is lit at
+        -- all: Neon ignores the lighting and emits its own colour.
+        Material = {
+            default = "Plastic",
+            check = checks.enum({
+                "Plastic", "SmoothPlastic", "Metal", "Wood",
+                "Concrete", "Glass", "Neon"
+            })
+        },
+
+        Transparency = { default = 0, check = checks.range(0, 1) },
+
+        -- Nothing simulates yet, so these only record intent -- but they
+        -- are the flags the physics step will read, so parts built now will
+        -- mean the right thing then.
+        Anchored = { default = true, check = checks.boolean },
+        CanCollide = { default = true, check = checks.boolean },
+        Velocity = { default = Vector3.zero, check = checks.Vector3 },
+
+        -- Distinct from Transparency = 1: an invisible part is skipped
+        -- before any per-part work, where a fully transparent one would
+        -- still cost a sort and a draw.
+        Visible = { default = true, check = checks.boolean }
+    },
+
+    derived = {
+        -- Writing it keeps the orientation, which is what you almost always
+        -- want and what is fiddly to write out by hand.
+        Position = {
+            get = function(self)
+                return self._props.CFrame.Position
+            end,
+            set = function(self, value)
+                checks.Vector3(value, "BasePart.Position")
+                local current = self._props.CFrame
+                self.CFrame = CFrame.fromMatrix(value,
+                    current.RightVector, current.UpVector,
+                    Vector3.new(current.R02, current.R12, current.R22))
+            end
+        },
+
+        -- Degrees, because this property exists for humans. Radians
+        -- everywhere else in the engine.
+        Orientation = {
+            get = function(self)
+                local rx, ry, rz = self._props.CFrame:ToEulerAnglesXYZ()
+                return Vector3.new(math.deg(rx), math.deg(ry), math.deg(rz))
+            end,
+            set = function(self, value)
+                checks.Vector3(value, "BasePart.Orientation")
+                self.CFrame = CFrame.new(self._props.CFrame.Position)
+                    * CFrame.fromEulerAnglesXYZ(
+                        math.rad(value.X), math.rad(value.Y), math.rad(value.Z))
+            end
+        },
+
+        LookVector = { get = function(self) return self._props.CFrame.LookVector end },
+        RightVector = { get = function(self) return self._props.CFrame.RightVector end },
+        UpVector = { get = function(self) return self._props.CFrame.UpVector end }
+    },
+
+    methods = {
+        -- The basis of every bounding box, frustum test and crude collision
+        -- check, so it lives here rather than being rewritten by each.
+        GetCorners = function(self): {any}
+            local cf = self._props.CFrame
+            local size = self._props.Size
+            local hx, hy, hz = size.X / 2, size.Y / 2, size.Z / 2
+            local out = {}
+            local index = 1
+            for _, sx in { -1, 1 } do
+                for _, sy in { -1, 1 } do
+                    for _, sz in { -1, 1 } do
+                        out[index] = cf * Vector3.new(hx * sx, hy * sy, hz * sz)
+                        index += 1
+                    end
+                end
+            end
+            return out
+        end,
+
+        MoveTo = function(self, position: any)
+            self.Position = position
+        end
+    }
+})
+
+Instance.defineClass({
+    name = "Part",
+    super = "BasePart",
+    properties = {
+        -- Only Block is drawn today. The property exists now so scenes
+        -- written against this API keep working when the renderer learns
+        -- the other meshes.
+        Shape = { default = "Block", check = checks.enum({ "Block" }) }
+    }
+})
+
+Instance.defineClass({
+    name = "Camera",
+    super = "Instance",
+    properties = {
+        -- LookVector is the direction it sees, so CFrame.lookAt(eye,
+        -- target) is the usual way to set this.
+        CFrame = { default = CFrame.new(0, 5, 20), check = checks.CFrame },
+
+        -- VERTICAL field of view, so widening the window shows more of the
+        -- world instead of squeezing it; the horizontal angle comes from
+        -- the aspect ratio. Clamped well short of 180, where the projection
+        -- tangent explodes and everything collapses to a point.
+        FieldOfView = { default = 70, check = checks.range(1, 120) },
+
+        -- Their RATIO sets depth precision, so these two decide whether
+        -- distant surfaces z-fight. Raise NearPlane before lowering
+        -- FarPlane if it ever flickers.
+        NearPlane = { default = 0.1, check = checks.range(0.001, 100) },
+        FarPlane = { default = 1000, check = checks.range(1, 100000) }
+    },
+
+    derived = {
+        Position = {
+            get = function(self) return self._props.CFrame.Position end,
+            set = function(self, value)
+                checks.Vector3(value, "Camera.Position")
+                local current = self._props.CFrame
+                self.CFrame = CFrame.fromMatrix(value,
+                    current.RightVector, current.UpVector,
+                    Vector3.new(current.R02, current.R12, current.R22))
+            end
+        },
+        LookVector = { get = function(self) return self._props.CFrame.LookVector end }
+    },
+
+    methods = {
+        PointAt = function(self, target: any, up: any?)
+            checks.Vector3(target, "Camera:PointAt")
+            self.CFrame = CFrame.lookAt(self._props.CFrame.Position, target, up)
+        end,
+
+        LookFrom = function(self, eye: any, target: any, up: any?)
+            checks.Vector3(eye, "Camera:LookFrom")
+            checks.Vector3(target, "Camera:LookFrom")
+            self.CFrame = CFrame.lookAt(eye, target, up)
+        end
+    }
+})
+
+-- One directional light and an ambient term: enough to make solid shapes
+-- read as solid. Everything beyond it needs machinery the renderer does not
+-- have yet.
+Instance.defineClass({
+    name = "Lighting",
+    super = "Instance",
+    properties = {
+        -- Stands in for all the light that would bounce off everything
+        -- else. Without it, faces turned from the sun are pure black and
+        -- the scene looks like a cardboard cutout.
+        Ambient = { default = Color3.fromRGB(70, 80, 95), check = checks.Color3 },
+
+        SunColor = { default = Color3.fromRGB(255, 246, 224), check = checks.Color3 },
+        Brightness = { default = 1, check = checks.range(0, 10) },
+        -- The direction the light TRAVELS, not where the sun is. Mostly
+        -- down and a little sideways is what gives a box three
+        -- distinguishable faces.
+        SunDirection = { default = Vector3.new(-0.45, -1, -0.35), check = checks.Vector3 },
+
+        SkyColor = { default = Color3.fromRGB(22, 26, 36), check = checks.Color3 }
+    }
+})
+
+-- Everything the renderer draws lives under the Workspace. Parts parented
+-- elsewhere keep their properties and fire their signals but are not in the
+-- world, which is how you hold one ready without showing it.
+Instance.defineClass({
+    name = "Workspace",
+    super = "Instance",
+    properties = {
+        -- Studs per second squared. Unused until there is a physics step;
+        -- here because it belongs to the world, not to the simulator.
+        Gravity = { default = 196.2, check = checks.number }
+    },
+
+    derived = {
+        -- Looked up rather than stored, so it cannot end up pointing at a
+        -- camera that was destroyed or reparented out of the world.
+        CurrentCamera = {
+            get = function(self)
+                return self:FindFirstChildOfClass("Camera")
+            end
+        }
+    }
+})
+
+Instance.defineClass({
+    name = "DataModel",
+    super = "Instance",
+
+    init = function(self)
+        self._props.Name = "Khione"
+        -- Parented through the normal mechanism, so nothing about a service
+        -- is special-cased: it is an ordinary child and GetService is an
+        -- ordinary lookup.
+        local workspace = Instance.new("Workspace", { Name = "Workspace", Parent = self })
+        Instance.new("Lighting", { Name = "Lighting", Parent = self })
+        Instance.new("RunService", { Name = "RunService", Parent = self })
+        Instance.new("UserInputService", { Name = "UserInputService", Parent = self })
+        -- What is under it is on screen, over the world.
+        Instance.new("PlayerGui", { Name = "PlayerGui", Parent = self })
+        -- In the Workspace, as in Roblox, which is what makes
+        -- Workspace.CurrentCamera a child lookup.
+        Instance.new("Camera", { Name = "Camera", Parent = workspace })
+    end,
+
+    methods = {
+        -- Raises for a missing service rather than returning nil: asking
+        -- for one that does not exist is a programming error, not a
+        -- condition to branch on.
+        GetService = function(self, className: string)
+            checks.string(className, "GetService")
+            local found = self:FindFirstChildOfClass(className)
+            if found == nil then
+                error(className .. " is not a service of this DataModel")
+            end
+            return found
+        end
+    }
+})
+
+return table.freeze({
+    MIN_EXTENT = MIN_EXTENT
+})

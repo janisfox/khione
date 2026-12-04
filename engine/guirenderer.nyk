@@ -1,0 +1,255 @@
+--!importall
+-- Draws the PlayerGui with @janis/frost, over the 3D frame.
+--
+-- A GPU window has no CPU back buffer, so @nyk/ui cannot draw on it; frost
+-- rasterizes text and rounded corners once into cached textures and draws
+-- quads after that. So a HUD that does not change costs no CPU drawing at
+-- all, and one that moves, fades or recolours costs none either -- only new
+-- text does. engine/gui.nyk did the layout; this only turns entries into
+-- frost calls.
+--
+-- The renderer queues the GUI into the frost layer BEFORE the 3D frame is
+-- opened, and the 3D renderer hands the open frame to `layer:render` just
+-- before it is finished. That keeps a single frame per step: two frames
+-- would fight over the window's next image.
+
+local ui = require("@pkg/nyk/ui")
+local frost = require("@pkg/janis/frost")
+
+local Gui = require("@pkg/janis/khione/engine/gui")
+local Color3 = require("@pkg/janis/khione/engine/color3")
+
+local GuiRenderer = {}
+local methods = {}
+local mt = { __index = methods, __kind = "GuiRenderer" }
+
+function GuiRenderer.new(window: any)
+    return setmetatable({
+        window = window,
+        layer = frost.new(window),
+        -- path -> Image, or false once loading it has failed, so a missing
+        -- file is reported once rather than sixty times a second.
+        images = {},
+        stats = { objects = 0 }
+    }, mt)
+end
+
+-- A Color3 and a transparency as the "#rrggbbaa" frost takes. Color3 is
+-- 0..1 sRGB and frost takes sRGB bytes, so no conversion is needed.
+local function rgba(color: any, transparency: number): string
+    local function byte(v: number): number
+        return math.clamp(math.floor(v * 255 + 0.5), 0, 255)
+    end
+    return string.format("#%02x%02x%02x%02x",
+        byte(color.R), byte(color.G), byte(color.B), byte(1 - transparency))
+end
+
+local function darken(color: any, amount: number): any
+    return color:Lerp(Color3.black, amount)
+end
+
+local ALIGN_X = { Left = 0, Center = 0.5, Right = 1 }
+local ALIGN_Y = { Top = 0, Center = 0.5, Bottom = 1 }
+local FIT = { Stretch = "fill", Fit = "contain", Crop = "cover" }
+
+-- The eight directions a stroke copy is drawn in, so the outline is even.
+local STROKE = {
+    { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 },
+    { 0.7071, 0.7071 }, { -0.7071, 0.7071 }, { 0.7071, -0.7071 }, { -0.7071, -0.7071 }
+}
+
+function methods.image(self, source: any): any
+    if type(source) != "string" then return source end
+    if source == "" then return nil end
+    local cached = self.images[source]
+    if cached == false then return nil end
+    if cached != nil then return cached end
+    local ok, image = pcall(ui.loadImage, source)
+    if not ok then
+        print("khione: could not load image \"" .. source .. "\": " .. tostring(image))
+        self.images[source] = false
+        return nil
+    end
+    self.images[source] = image
+    return image
+end
+
+-- The radius frost draws for a UICorner on a w x h box.
+local function cornerRadius(corner: any?, w: number, h: number): number
+    if corner == nil then return 0 end
+    local radius = corner._props.CornerRadius:Resolve(math.min(w, h))
+    return math.clamp(radius, 0, math.min(w, h) / 2)
+end
+
+-- Frost rotates radians clockwise, which on a +Y-down screen is the same
+-- sense as the layout's angle.
+function methods.drawEntry(self, playerGui: any, entry: any)
+    local hud = self.layer
+    local object = entry.object
+    local props = object._props
+    local ancestry = object._class.ancestry
+    local w, h = entry.w, entry.h
+    local angle = entry.angle
+    local rotation = angle != 0 and angle or nil
+
+    -- The centre of the box in the window: the point a rotated box turns
+    -- about, so every shape is drawn anchored there.
+    local centreX, centreY = Gui.toScreen(entry, entry.x + w / 2, entry.y + h / 2)
+    local radius = cornerRadius(entry.corner, w, h)
+
+    -- Background.
+    if props.BackgroundTransparency < 1 and w > 0 and h > 0 then
+        local color = props.BackgroundColor3
+        if ancestry.GuiButton and props.AutoButtonColor then
+            local state = Gui.buttonState(playerGui, object)
+            if state == "pressed" then
+                color = darken(color, 0.25)
+            elseif state == "hover" then
+                color = darken(color, 0.12)
+            end
+        end
+        hud:rect(centreX, centreY, w, h, rgba(color, props.BackgroundTransparency), {
+            anchor = "center", radius = radius, rotation = rotation
+        })
+    end
+
+    -- Image.
+    if ancestry.ImageLabel or ancestry.ImageButton then
+        local image = self:image(props.Image)
+        if image != nil and props.ImageTransparency < 1 then
+            local source = nil
+            local rectSize = props.ImageRectSize
+            if rectSize.X > 0 and rectSize.Y > 0 then
+                local offset = props.ImageRectOffset
+                source = { offset.X, offset.Y, rectSize.X, rectSize.Y }
+            end
+            hud:image(image, centreX, centreY, {
+                width = w,
+                height = h,
+                anchor = "center",
+                rotation = rotation,
+                fit = FIT[props.ScaleType],
+                source = source,
+                tint = rgba(props.ImageColor3, 0),
+                opacity = 1 - props.ImageTransparency,
+                smooth = props.ResampleMode != "Pixelated"
+            })
+        end
+    end
+
+    -- Text.
+    local stroke = entry.stroke
+    local strokeText = false
+    if ancestry.TextLabel or ancestry.TextButton then
+        strokeText = stroke != nil and stroke._props.ApplyStrokeMode == "Contextual"
+        local text = props.Text
+        if text != "" and props.TextTransparency < 1 then
+            -- Placed in the content box, which UIPadding insets.
+            local ax, ay = ALIGN_X[props.TextXAlignment], ALIGN_Y[props.TextYAlignment]
+            local options = {
+                size = props.TextSize,
+                color = rgba(props.TextColor3, props.TextTransparency),
+                font = props.Font,
+                lineHeight = props.LineHeight != 1 and props.LineHeight or nil,
+                rotation = rotation
+            }
+            local px = entry.cx + entry.cw * ax
+            if props.TextWrapped or props.TextTruncate == "AtEnd" then
+                -- Bounded to the box: frost aligns inside maxWidth, so the
+                -- anchor is the box's left edge.
+                options.maxWidth = entry.cw
+                options.overflow = props.TextTruncate == "AtEnd" and "ellipsis" or "wrap"
+                options.align = string.lower(props.TextXAlignment)
+                px = entry.cx
+                ax = 0
+            end
+            local py = entry.cy + entry.ch * ay
+            local sx, sy = Gui.toScreen(entry, px, py)
+            options.anchor = { ax, ay }
+
+            local outline = nil
+            local outlineWidth = 0
+            if strokeText then
+                local sp = stroke._props
+                if sp.Transparency < 1 and sp.Thickness > 0 then
+                    outline = rgba(sp.Color, sp.Transparency)
+                    outlineWidth = sp.Thickness
+                end
+            elseif props.TextStrokeTransparency < 1 then
+                outline = rgba(props.TextStrokeColor3, props.TextStrokeTransparency)
+                outlineWidth = 1
+            end
+            if outline != nil then
+                -- Copies of the same cached texture, so an outline costs
+                -- eight quads and no drawing.
+                local textColor = options.color
+                options.color = outline
+                for i = 1, #STROKE do
+                    local dx, dy = STROKE[i][1] * outlineWidth, STROKE[i][2] * outlineWidth
+                    hud:text(sx + dx, sy + dy, text, options)
+                end
+                options.color = textColor
+            end
+            hud:text(sx, sy, text, options)
+        end
+    end
+
+    -- Border stroke, outside the box, as Roblox draws it.
+    if stroke != nil and not strokeText then
+        local sp = stroke._props
+        local t = sp.Thickness
+        if t > 0 and sp.Transparency < 1 and w > 0 and h > 0 then
+            hud:strokeRect(centreX, centreY, w + t * 2, h + t * 2, rgba(sp.Color, sp.Transparency), {
+                anchor = "center",
+                width = t,
+                radius = radius > 0 and radius + t or 0,
+                rotation = rotation
+            })
+        end
+    end
+end
+
+-- Lays out the PlayerGui and queues it into the frost layer. Nothing is
+-- drawn until `render` hands the layer a frame.
+function methods.draw(self, playerGui: any)
+    local width, height = self.window:size()
+    local entries = Gui.layout(playerGui, width, height)
+    self.stats.objects = #entries
+
+    local hud = self.layer
+    local clipped = nil
+    for i = 1, #entries do
+        local entry = entries[i]
+        -- Entries of one clipped subtree share their clip table, so a clip
+        -- is pushed once per run rather than once per object.
+        if entry.clip != clipped then
+            if clipped != nil then hud:popClip() end
+            clipped = entry.clip
+            if clipped != nil then
+                hud:pushClip(clipped[1], clipped[2],
+                    math.max(clipped[3] - clipped[1], 0), math.max(clipped[4] - clipped[2], 0))
+            end
+        end
+        self:drawEntry(playerGui, entry)
+    end
+    if clipped != nil then hud:popClip() end
+end
+
+-- Draws what `draw` queued into an open frame.
+function methods.render(self, frame: any): any
+    return self.layer:render(frame)
+end
+
+function methods.discard(self)
+    self.layer:discard()
+end
+
+function methods.close(self)
+    self.layer:close()
+    for _, image in self.images do
+        if image != false then image:close() end
+    end
+    self.images = {}
+end
+
+return table.freeze(GuiRenderer)

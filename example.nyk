@@ -1,0 +1,394 @@
+--!importall
+-- A Khione scene, with a HUD.
+--
+--     neyuki run example.nyk
+--     neyuki run example.nyk --shot shot.png.base64
+--
+-- Arrow keys or WASD orbit, Q and E rise and fall, mouse drag looks, scroll
+-- zooms, escape quits. The buttons pause the animation, frost the glass and
+-- reset the camera. With --shot it renders one frame with no window, saves
+-- it and exits.
+--
+-- Nothing below computes a matrix. The version this replaced built its own
+-- rotations, projected eight corners by hand, worked out which faces were
+-- turned away, and drew the visible edges as lines -- 80 lines for one
+-- wireframe cube.
+
+local khione = require("@pkg/janis/khione")
+
+local Instance = khione.Instance
+local Vector3 = khione.Vector3
+local CFrame = khione.CFrame
+local Color3 = khione.Color3
+local UDim = khione.UDim
+local UDim2 = khione.UDim2
+local Vector2 = khione.Vector2
+
+local shotPath = nil
+local arguments = os.args()
+for i = 1, #arguments do
+    if arguments[i] == "--shot" then
+        shotPath = arguments[i + 1] ?? "shot.png.base64"
+    end
+end
+
+local game = khione.new({
+    title = "Khione",
+    width = 1280,
+    height = 720,
+    visible = shotPath == nil,
+    -- In shot mode the world is stepped by hand, once.
+    loop = shotPath == nil
+})
+if game == nil then return end
+
+local workspace = game.Workspace
+local lighting = game.Lighting
+local camera = workspace.CurrentCamera
+local run = game:GetService("RunService")
+local input = game:GetService("UserInputService")
+
+lighting.SkyColor = Color3.fromHex("#141824")
+lighting.Ambient = Color3.fromHex("#3a4458")
+lighting.SunColor = Color3.fromHex("#fff4e0")
+lighting.Brightness = 1.1
+-- Down and across, so a box shows three distinguishable faces: bright top,
+-- mid side, dark side. Straight down would leave all four walls identical.
+lighting.SunDirection = Vector3.new(-0.5, -1, -0.35)
+
+Instance.new("Part", {
+    Name = "Baseplate",
+    Size = Vector3.new(80, 1, 80),
+    CFrame = CFrame.new(0, -0.5, 0),
+    Color = Color3.fromHex("#44506a"),
+    Material = "Concrete",
+    Parent = workspace
+})
+
+-- Grouped in a Model so the ring can be moved as one.
+local colonnade = Instance.new("Model", { Name = "Colonnade", Parent = workspace })
+
+local PILLARS = 12
+for i = 0, PILLARS - 1 do
+    local angle = (i / PILLARS) * math.pi * 2
+    local radius = 16
+    local height = 6 + math.sin(angle * 3) * 2
+
+    Instance.new("Part", {
+        Name = "Pillar" .. tostring(i),
+        Size = Vector3.new(1.6, height, 1.6),
+        -- Reads out loud: stand at this point, look at the middle.
+        CFrame = CFrame.lookAt(
+            Vector3.new(math.cos(angle) * radius, height / 2, math.sin(angle) * radius),
+            Vector3.new(0, height / 2, 0)),
+        Color = Color3.fromHSV(i / PILLARS, 0.45, 0.85),
+        Material = i % 3 == 0 and "Metal" or "SmoothPlastic",
+        Parent = colonnade
+    })
+end
+
+local monolith = Instance.new("Part", {
+    Name = "Monolith",
+    Size = Vector3.new(4, 9, 4),
+    CFrame = CFrame.new(0, 4.5, 0),
+    Color = Color3.fromHex("#e8e4dc"),
+    Material = "SmoothPlastic",
+    Parent = workspace
+})
+
+-- Neon, so it reads as something that emits rather than receives light.
+local core = Instance.new("Part", {
+    Name = "Core",
+    Size = Vector3.new(1.2, 1.2, 1.2),
+    CFrame = CFrame.new(0, 11, 0),
+    Color = Color3.fromHex("#5ad1ff"),
+    Material = "Neon",
+    Parent = workspace
+})
+
+-- Exercises the blended pass: drawn after the solid parts, back to front.
+local pane = Instance.new("Part", {
+    Name = "Pane",
+    Size = Vector3.new(14, 8, 0.3),
+    CFrame = CFrame.new(0, 4, 9) * CFrame.fromEulerAnglesXYZ(0, 0, math.rad(4)),
+    Color = Color3.fromHex("#8fd0ff"),
+    Material = "Glass",
+    Transparency = 0.6,
+    Parent = workspace
+})
+
+for i = 1, 14 do
+    local size = 1 + (i % 4) * 0.7
+    Instance.new("Part", {
+        Name = "Block" .. tostring(i),
+        Size = Vector3.new(size, size, size),
+        CFrame = CFrame.new(
+            math.cos(i * 2.4) * (6 + i * 0.6),
+            size / 2,
+            math.sin(i * 2.4) * (6 + i * 0.6))
+            * CFrame.fromEulerAnglesXYZ(0, i * 0.5, 0),
+        Color = Color3.fromHSV(0.08 + (i % 5) * 0.03, 0.35, 0.7),
+        Material = "Wood",
+        Parent = workspace
+    })
+end
+
+print(string.format("khione %s: %d parts in the Workspace",
+    khione.version, #workspace:GetDescendants()))
+
+-- An orbit camera, held as angles and rebuilt into a CFrame each frame.
+-- Angles are what the controls change, and rebuilding from them means the
+-- rotation can never drift out of true, which repeatedly multiplying a
+-- CFrame by itself eventually would.
+local HOME = { yaw = 0.6, pitch = 0.45, distance = 34 }
+local orbit = {
+    yaw = HOME.yaw,
+    pitch = HOME.pitch,
+    distance = HOME.distance,
+    height = 5,
+    target = Vector3.new(0, 4, 0)
+}
+
+local dragging = false
+
+-- `processed` is true when the event landed on the HUD: a click on a
+-- button must not also start dragging the camera.
+input.InputBegan:Connect(function(event, processed)
+    if event.UserInputType == "Keyboard" and event.KeyCode == "escape" then
+        game:Close()
+    end
+    if event.UserInputType == "MouseButton1" and not processed then
+        dragging = true
+    end
+end)
+
+input.InputEnded:Connect(function(event)
+    if event.UserInputType == "MouseButton1" then
+        dragging = false
+    end
+end)
+
+input.InputChanged:Connect(function(event, processed)
+    if event.UserInputType == "MouseMovement" and dragging then
+        orbit.yaw -= event.Delta.X * 0.005
+        orbit.pitch = math.clamp(orbit.pitch - event.Delta.Y * 0.005, -1.2, 1.4)
+    elseif event.UserInputType == "MouseWheel" and not processed then
+        orbit.distance = math.clamp(orbit.distance - event.Delta.Y * 2, 6, 90)
+    end
+end)
+
+-- PreRender, not Heartbeat: the last chance to move the camera before the
+-- frame is drawn. After the draw it would lag the controls by a frame.
+run.PreRender:Connect(function(dt: number)
+    -- Polled rather than event-driven, because movement is continuous.
+    -- Events say when a key went down; the set says whether it is down now,
+    -- which is the question a camera asks.
+    local turn, lift, zoom = 0, 0, 0
+    if input:IsKeyDown("a") or input:IsKeyDown("arrowleft") then turn += 1 end
+    if input:IsKeyDown("d") or input:IsKeyDown("arrowright") then turn -= 1 end
+    if input:IsKeyDown("w") or input:IsKeyDown("arrowup") then zoom += 1 end
+    if input:IsKeyDown("s") or input:IsKeyDown("arrowdown") then zoom -= 1 end
+    if input:IsKeyDown("q") then lift -= 1 end
+    if input:IsKeyDown("e") then lift += 1 end
+
+    -- Multiplied by dt, so the speed is per second whatever the frame rate.
+    orbit.yaw += turn * dt * 1.2
+    orbit.pitch = math.clamp(orbit.pitch + lift * dt * 0.9, -1.2, 1.4)
+    orbit.distance = math.clamp(orbit.distance - zoom * dt * 18, 6, 90)
+
+    -- Spherical to Cartesian: the camera sits on a sphere around the target.
+    local flat = math.cos(orbit.pitch) * orbit.distance
+    local eye = orbit.target + Vector3.new(
+        math.sin(orbit.yaw) * flat,
+        math.sin(orbit.pitch) * orbit.distance + orbit.height,
+        math.cos(orbit.yaw) * flat)
+
+    camera:LookFrom(eye, orbit.target)
+end)
+
+local elapsed = 0
+local paused = false
+
+run.PreRender:Connect(function(dt: number)
+    if not paused then elapsed += dt end
+
+    -- Rebuilt from `elapsed` rather than multiplied onto the last value.
+    -- Both look identical for the first few minutes; only this one is still
+    -- exactly a rotation after an hour.
+    monolith.CFrame = CFrame.new(0, 4.5, 0)
+        * CFrame.fromEulerAnglesXYZ(0, elapsed * 0.4, 0)
+
+    -- Tumbling about a diagonal axis, the one rotation with no gimbal lock
+    -- to worry about.
+    core.CFrame = CFrame.new(0, 11 + math.sin(elapsed * 1.6) * 0.5, 0)
+        * CFrame.fromAxisAngle(Vector3.new(1, 1, 0), elapsed * 1.1)
+
+    -- Absolute, not cumulative: PivotTo moves the model from wherever its
+    -- pivot is to the frame given, so a sine here oscillates.
+    colonnade:PivotTo(CFrame.fromEulerAnglesXYZ(0, math.sin(elapsed * 0.25) * 0.12, 0))
+end)
+
+-- THE HUD -----------------------------------------------------------------
+--
+-- Built once, like the world: a tree of objects with properties. Nothing
+-- below draws anything; changing a property is the whole update.
+
+local hud = Instance.new("ScreenGui", { Name = "Hud", Parent = game.PlayerGui })
+
+local INK = Color3.fromHex("#e8eef2")
+local DIM = Color3.fromHex("#9aa6b8")
+local PANEL = Color3.fromHex("#101420")
+
+local function rounded(parent: any, radius: number)
+    Instance.new("UICorner", { CornerRadius = UDim.new(0, radius), Parent = parent })
+end
+
+local statsPanel = Instance.new("Frame", {
+    Name = "Stats",
+    Position = UDim2.fromOffset(16, 16),
+    Size = UDim2.fromOffset(320, 96),
+    BackgroundColor3 = PANEL,
+    BackgroundTransparency = 0.2,
+    Parent = hud
+})
+rounded(statsPanel, 10)
+Instance.new("UIPadding", {
+    PaddingLeft = UDim.new(0, 14), PaddingRight = UDim.new(0, 14),
+    PaddingTop = UDim.new(0, 10), PaddingBottom = UDim.new(0, 10),
+    Parent = statsPanel
+})
+
+Instance.new("TextLabel", {
+    Name = "Title",
+    Size = UDim2.new(1, 0, 0, 24),
+    BackgroundTransparency = 1,
+    Text = "Khione " .. khione.version,
+    TextSize = 18,
+    TextColor3 = INK,
+    TextXAlignment = "Left",
+    Parent = statsPanel
+})
+
+local fpsLabel = Instance.new("TextLabel", {
+    Name = "Fps",
+    Position = UDim2.fromOffset(0, 28),
+    Size = UDim2.new(1, 0, 0, 20),
+    BackgroundTransparency = 1,
+    Text = "-- fps",
+    TextSize = 14,
+    TextColor3 = DIM,
+    TextXAlignment = "Left",
+    Parent = statsPanel
+})
+
+local drawLabel = Instance.new("TextLabel", {
+    Name = "Draws",
+    Position = UDim2.fromOffset(0, 50),
+    Size = UDim2.new(1, 0, 0, 20),
+    BackgroundTransparency = 1,
+    Text = "",
+    TextSize = 14,
+    TextColor3 = DIM,
+    TextXAlignment = "Left",
+    Parent = statsPanel
+})
+
+-- A row of buttons along the bottom, centred however wide the window is:
+-- half the width, pulled back by half its own size with AnchorPoint.
+local bar = Instance.new("Frame", {
+    Name = "Bar",
+    AnchorPoint = Vector2.new(0.5, 1),
+    Position = UDim2.new(0.5, 0, 1, -16),
+    Size = UDim2.fromOffset(3 * 132 + 2 * 8, 40),
+    BackgroundTransparency = 1,
+    Parent = hud
+})
+
+local function button(index: number, text: string, onClick: () -> ()): any
+    local b = Instance.new("TextButton", {
+        Name = text,
+        Position = UDim2.fromOffset((index - 1) * 140, 0),
+        Size = UDim2.fromOffset(132, 40),
+        BackgroundColor3 = Color3.fromHex("#2b3550"),
+        Text = text,
+        TextSize = 15,
+        TextColor3 = INK,
+        Parent = bar
+    })
+    rounded(b, 8)
+    Instance.new("UIStroke", {
+        Color = Color3.fromHex("#5ad1ff"),
+        Transparency = 0.6,
+        ApplyStrokeMode = "Border",
+        Parent = b
+    })
+    b.Activated:Connect(onClick)
+    return b
+end
+
+local pauseButton = nil
+pauseButton = button(1, "Pause", function()
+    paused = not paused
+    pauseButton.Text = paused and "Resume" or "Pause"
+end)
+
+local glassButton = nil
+glassButton = button(2, "Frost glass", function()
+    local frosted = pane.Transparency < 0.3
+    pane.Transparency = frosted and 0.6 or 0.15
+    glassButton.Text = frosted and "Frost glass" or "Clear glass"
+end)
+
+button(3, "Reset camera", function()
+    orbit.yaw, orbit.pitch, orbit.distance = HOME.yaw, HOME.pitch, HOME.distance
+end)
+
+Instance.new("TextLabel", {
+    Name = "Help",
+    AnchorPoint = Vector2.new(1, 0),
+    Position = UDim2.new(1, -16, 0, 16),
+    Size = UDim2.fromOffset(220, 20),
+    BackgroundTransparency = 1,
+    Text = "WASD orbit  |  drag look  |  esc quit",
+    TextSize = 13,
+    TextColor3 = DIM,
+    TextXAlignment = "Right",
+    TextStrokeTransparency = 0.5,
+    Parent = hud
+})
+
+-- Heartbeat, because it only observes. Twice a second: text that changes
+-- every frame is rasterized every frame.
+local since = 1
+run.Heartbeat:Connect(function(dt: number)
+    since += dt
+    if since < 0.5 then return end
+    since = 0
+
+    local renderStats = game.Renderer.stats
+    fpsLabel.Text = string.format("%.0f fps  |  %.1f ms", run.FPS, run.FrameTime * 1000)
+    drawLabel.Text = string.format("%d parts  |  %d draw calls  |  %d gui objects",
+        renderStats.parts, renderStats.drawCalls, game.GuiRenderer.stats.objects)
+end)
+
+if shotPath != nil then
+    -- Stepped first so the animation is somewhere interesting, and so the
+    -- camera handler has run at least once: the camera sits at its default
+    -- CFrame until PreRender moves it.
+    for _ = 1, 40 do
+        game:Step(1 / 60)
+    end
+
+    if game:Screenshot(shotPath) then
+        local stats = game.Renderer.stats
+        print(string.format("wrote %s (%d parts, %d draw calls)",
+            shotPath, stats.parts, stats.drawCalls))
+        print("decode it with:")
+        print("  certutil -decode " .. shotPath .. " shot.png          (Windows)")
+        print("  base64 -d " .. shotPath .. " > shot.png               (macOS, Linux)")
+    else
+        print("the frame was skipped, so nothing was written")
+    end
+
+    game:Close()
+end

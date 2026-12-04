@@ -1,0 +1,257 @@
+--!importall
+-- End-to-end render checks. Run with:
+--     neyuki run engine/_test_render.nyk
+--
+-- This renders to a HIDDEN window and reads the pixels back, so it needs a
+-- GPU but no display and shows nothing. `frame:read()` exists for exactly
+-- this (lib/gpu.nyk), and it is what makes the renderer testable rather
+-- than something you squint at.
+--
+-- The checks are chosen so that a wrong answer tells you which thing broke:
+--
+--   * A Neon part is unlit, so its pixel must come out as EXACTLY its
+--     colour. That one check covers the whole chain -- matrix layout,
+--     projection, winding order, sRGB round trip -- because any of those
+--     being wrong gives either the sky colour or a different colour.
+--   * Winding is covered for free: if the cube faces were wound clockwise,
+--     cull = "back" would throw away the faces pointing at the camera and
+--     every check would see sky.
+--   * A lit part must land strictly between the ambient-only and the
+--     fully-lit value, which is what proves the lighting is actually being
+--     computed and not skipped or saturated.
+
+local ui = require("@pkg/nyk/ui")
+local gpu = require("@pkg/nyk/gpu")
+
+local khione = require("@pkg/janis/khione/main")
+local Renderer = require("@pkg/janis/khione/engine/renderer")
+
+local Instance = khione.Instance
+local Vector3 = khione.Vector3
+local CFrame = khione.CFrame
+local Color3 = khione.Color3
+
+local failures = 0
+local checks = 0
+
+function check(name: string, ok: boolean, detail: string?)
+    checks += 1
+    if ok then
+        print("  ok   " .. name)
+    else
+        failures += 1
+        print("  FAIL " .. name .. (detail != nil and ("  -> " .. detail) or ""))
+    end
+end
+
+if not gpu.isAvailable() then
+    print("no GPU in this build or on this machine; render checks skipped")
+    return
+end
+
+local window = ui.open({ title = "khione render test", gpu = true, visible = false })
+local renderer = Renderer.new(window)
+
+-- A world with no window attached: the class library knows nothing about
+-- displays, so a plain DataModel is a complete world.
+local game = Instance.new("DataModel")
+local workspace = game.Workspace
+local lighting = game.Lighting
+local camera = workspace.CurrentCamera
+
+lighting.SkyColor = Color3.fromRGB(0, 0, 0)
+camera.CFrame = CFrame.lookAt(Vector3.new(0, 0, 12), Vector3.zero)
+
+local pixels, pixelWidth, pixelHeight = nil, 0, 0
+
+function draw(): boolean
+    local presented, readPixels, w, h = renderer:render(workspace, lighting, camera, true)
+    if presented then
+        pixels, pixelWidth, pixelHeight = readPixels, w, h
+    end
+    return presented
+end
+
+-- Reads one pixel as four 0..255 channels. Row-major, tightly packed RGBA.
+function pixelAt(x: number, y: number): (number, number, number, number)
+    local index = (y * pixelWidth + x) * 4
+    return buffer.readu8(pixels, index), buffer.readu8(pixels, index + 1),
+    buffer.readu8(pixels, index + 2), buffer.readu8(pixels, index + 3)
+end
+
+function centre(): (number, number, number, number)
+    return pixelAt(math.floor(pixelWidth / 2), math.floor(pixelHeight / 2))
+end
+
+function describe(r: number, g: number, b: number, a: number): string
+    return string.format("rgba(%d, %d, %d, %d)", r, g, b, a)
+end
+
+print("An empty world")
+check("a frame with nothing in it still presents", draw())
+check("the frame has a size", pixelWidth > 0 and pixelHeight > 0,
+    tostring(pixelWidth) .. "x" .. tostring(pixelHeight))
+local r, g, b, a = centre()
+check("an empty world is the sky colour", r == 0 and g == 0 and b == 0,
+    describe(r, g, b, a))
+check("no parts were collected", renderer.stats.parts == 0)
+check("no draw calls were made", renderer.stats.drawCalls == 0)
+
+print("An unlit part is drawn in its exact colour")
+-- A wall large enough and close enough to cover the whole view.
+local wall = Instance.new("Part", {
+    Name = "Wall",
+    Size = Vector3.new(200, 200, 1),
+    CFrame = CFrame.new(0, 0, 0),
+    Color = Color3.fromRGB(210, 70, 40),
+    Material = "Neon",
+    Parent = workspace
+})
+
+check("the frame presents with a part in it", draw())
+check("one part was collected", renderer.stats.parts == 1, tostring(renderer.stats.parts))
+check("one draw call", renderer.stats.drawCalls == 1, tostring(renderer.stats.drawCalls))
+r, g, b, a = centre()
+-- Exact to within one step of 8-bit quantisation. Anything else means a
+-- matrix, the projection, the winding or the sRGB round trip is wrong.
+check("the pixel is exactly the part colour",
+    math.abs(r - 210) <= 1 and math.abs(g - 70) <= 1 and math.abs(b - 40) <= 1,
+    describe(r, g, b, a))
+check("the pixel is opaque", a == 255, tostring(a))
+
+print("Visibility and transparency filtering")
+wall.Visible = false
+draw()
+check("an invisible part is not collected", renderer.stats.parts == 0)
+wall.Visible = true
+wall.Transparency = 1
+draw()
+check("a fully transparent part is not collected", renderer.stats.parts == 0)
+wall.Transparency = 0
+wall.Parent = nil
+draw()
+check("a part outside the Workspace is not collected", renderer.stats.parts == 0)
+wall.Parent = workspace
+
+print("Lighting")
+wall.Material = "Plastic"
+wall.Color = Color3.white
+lighting.Ambient = Color3.fromRGB(60, 60, 60)
+lighting.SunColor = Color3.white
+lighting.Brightness = 1
+-- The sun shining straight down the camera axis onto a wall that faces the
+-- camera, so the wall is fully lit.
+lighting.SunDirection = Vector3.new(0, 0, -1)
+draw()
+local litR = select(1, centre())
+
+-- Now with the sun behind the wall, so only the ambient term reaches it.
+lighting.SunDirection = Vector3.new(0, 0, 1)
+draw()
+local ambientR = select(1, centre())
+
+check("a face turned towards the sun is brighter than one turned away",
+    litR > ambientR, tostring(litR) .. " vs " .. tostring(ambientR))
+check("an unlit face is not black -- ambient reaches it",
+    ambientR > 0, tostring(ambientR))
+check("a fully lit white surface is near white", litR >= 250, tostring(litR))
+-- 60/255 is 0.235 in sRGB, which is 0.0452 in linear light. Encoded back,
+-- that is about 0.235 again -- so the ambient-only pixel should be about
+-- 60, and NOT 15, which is what multiplying in linear and forgetting to
+-- encode would give.
+check("the ambient-only pixel is in sRGB, not linear",
+    math.abs(ambientR - 60) <= 2, tostring(ambientR))
+
+print("Depth")
+lighting.SunDirection = Vector3.new(0, 0, -1)
+wall.Material = "Neon"
+wall.Color = Color3.fromRGB(255, 0, 0)
+-- A smaller blue panel in FRONT of the red wall, from the camera at z = 12.
+local panel = Instance.new("Part", {
+    Name = "Panel",
+    Size = Vector3.new(4, 4, 1),
+    CFrame = CFrame.new(0, 0, 6),
+    Color = Color3.fromRGB(0, 0, 255),
+    Material = "Neon",
+    Parent = workspace
+})
+draw()
+r, g, b, a = centre()
+check("the nearer part wins the centre", b > 200 and r < 50, describe(r, g, b, a))
+-- Off to the side, past the small panel, the far wall should still show.
+r, g, b, a = pixelAt(math.floor(pixelWidth * 0.1), math.floor(pixelHeight / 2))
+check("the farther part still shows where the nearer one does not cover",
+    r > 200 and b < 50, describe(r, g, b, a))
+
+-- Move the blue panel behind the red wall; it must now be hidden.
+panel.CFrame = CFrame.new(0, 0, -6)
+draw()
+r, g, b, a = centre()
+check("a part behind another is hidden by the depth buffer",
+    r > 200 and b < 50, describe(r, g, b, a))
+
+print("Transparency")
+panel:Destroy()
+wall.Color = Color3.fromRGB(255, 0, 0)
+local glass = Instance.new("Part", {
+    Name = "Glass",
+    Size = Vector3.new(200, 200, 1),
+    CFrame = CFrame.new(0, 0, 6),
+    Color = Color3.fromRGB(0, 0, 255),
+    Material = "Neon",
+    Transparency = 0.5,
+    Parent = workspace
+})
+draw()
+check("the transparent part is counted separately",
+    renderer.stats.opaque == 1 and renderer.stats.transparent == 1,
+    tostring(renderer.stats.opaque) .. "/" .. tostring(renderer.stats.transparent))
+check("opaque and transparent are drawn in separate batches",
+    renderer.stats.drawCalls == 2, tostring(renderer.stats.drawCalls))
+r, g, b, a = centre()
+-- Half blue over red: both channels present, neither saturated. If the
+-- shader returned straight rather than premultiplied alpha, the blue would
+-- come out around 255 instead of about half.
+check("blending mixes the two colours", r > 60 and r < 200 and b > 60 and b < 200,
+    describe(r, g, b, a))
+
+print("Batching past the instance cap")
+glass:Destroy()
+wall:Destroy()
+local many = Renderer.MAX_INSTANCES + 40
+for i = 1, many do
+    Instance.new("Part", {
+        Size = Vector3.new(1, 1, 1),
+        -- Spread across the view so they are not all one pixel.
+        CFrame = CFrame.new((i % 32) - 16, math.floor(i / 32) - 8, -20),
+        Color = Color3.fromHSV(i / many, 0.7, 0.9),
+        Material = "Neon",
+        Parent = workspace
+    })
+end
+check("the frame presents with more parts than one batch holds", draw())
+check("every part was collected", renderer.stats.parts == many,
+    tostring(renderer.stats.parts))
+check("they were split into two batches", renderer.stats.batches == 2,
+    tostring(renderer.stats.batches))
+check("one draw call per batch", renderer.stats.drawCalls == 2,
+    tostring(renderer.stats.drawCalls))
+-- The real question: does the second batch draw with its own data, or does
+-- the queue-write-ordering problem make every batch show the last one?
+-- Parts from both batches are on screen, so if the second batch had
+-- overwritten the first, most of the view would be empty sky.
+local painted = 0
+for x = 0, pixelWidth - 1, 7 do
+    for y = 0, pixelHeight - 1, 7 do
+        local pr, pg, pb = pixelAt(x, y)
+        if pr + pg + pb > 12 then painted += 1 end
+    end
+end
+check("both batches reached the screen", painted > 200, tostring(painted) .. " sampled pixels lit")
+
+renderer:close()
+window:close()
+
+print("")
+print(string.format("%d checks, %d failures", checks, failures))
+if failures > 0 then error("render tests failed") end

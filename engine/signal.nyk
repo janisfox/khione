@@ -1,0 +1,188 @@
+--!importall
+-- The event type, equivalent to an RBXScriptSignal.
+--
+--     local connection = part.Changed:Connect(function(property) end)
+--     connection:Disconnect()
+--
+-- Handlers are called synchronously, on the thread that fired, and MAY NOT
+-- YIELD. Roblox gives each handler its own coroutine; we do not, because
+-- Changed fires on every property write and a part that moves each frame
+-- would allocate a coroutine per frame forever. It could not yield anyway:
+-- a coroutine cannot yield inside a function a native called back, and
+-- metamethods are such functions -- which is how property assignment gets
+-- here. A handler that needs to wait should start a task:
+--
+--     part.Changed:Connect(function()
+--         task.spawn(function() task.wait(1) end)
+--     end)
+--
+-- Every handler runs under pcall, so one listener raising does not stop the
+-- others or kill the frame.
+
+local Signal = {}
+
+local signalMethods = {}
+local signalMt = {}
+signalMt.__kind = "Signal"
+signalMt.__index = signalMethods
+signalMt.__tostring = function(self)
+    return "Signal(" .. (self._name ?? "?") .. ")"
+end
+
+local connectionMethods = {}
+local connectionMt = {}
+connectionMt.__kind = "SignalConnection"
+connectionMt.__index = connectionMethods
+connectionMt.__tostring = function(self)
+    return "SignalConnection(" .. tostring(self.Connected) .. ")"
+end
+
+-- Connections are a linked list, not an array. Firing has to tolerate a
+-- handler that disconnects itself, disconnects another, or connects a new
+-- one mid-walk; with an array that means copying it on every fire, while
+-- the list just holds its own reference and re-checks `Connected`.
+function Signal.new(name: string?)
+    return setmetatable({
+        _name = name,
+        _head = nil,
+        _firing = false
+    }, signalMt)
+end
+
+function Signal.is(value: any): boolean
+    if type(value) != "table" then return false end
+    local meta = getmetatable(value)
+    return meta != nil and meta.__kind == "Signal"
+end
+
+-- New connections go on the front, so the most recent handler runs first.
+-- Order between connections is not part of the contract, here or in Roblox.
+function signalMethods.Connect(self, handler: (...any) -> ())
+    if type(handler) != "function" then
+        error("Signal:Connect expects a function, got " .. type(handler))
+    end
+
+    local connection = setmetatable({
+        Connected = true,
+        _signal = self,
+        _handler = handler,
+        _next = self._head,
+        _once = false
+    }, connectionMt)
+
+    self._head = connection
+    return connection
+end
+
+-- The disconnect happens before the handler runs, so a handler that fires
+-- the same signal cannot re-enter itself.
+function signalMethods.Once(self, handler: (...any) -> ())
+    local connection = self:Connect(handler)
+    connection._once = true
+    return connection
+end
+
+-- Blocks the calling task until the next fire.
+--
+-- A flag plus `task.wait()` rather than yielding and being resumed by hand,
+-- which would fight the scheduler that owns the thread. Cannot be called
+-- from a `ui.run` handler or a metamethod, since neither can yield.
+function signalMethods.Wait(self)
+    local fired = false
+    local captured = nil
+
+    self:Once(function(...)
+        fired = true
+        captured = { ... }
+    end)
+
+    while not fired do
+        task.wait()
+    end
+
+    return table.unpack(captured)
+end
+
+function signalMethods.Fire(self, ...)
+    local wasFiring = self._firing
+    self._firing = true
+
+    local connection = self._head
+    while connection != nil do
+        -- Read the successor before running the handler: the handler may
+        -- disconnect this very connection, clearing `_next` and ending the
+        -- walk early.
+        local nextConnection = connection._next
+
+        -- Re-checked rather than trusted, because an earlier handler in
+        -- this same fire may have disconnected this one.
+        if connection.Connected then
+            if connection._once then
+                connection:Disconnect()
+            end
+
+            local ok, err = pcall(connection._handler, ...)
+            if not ok then
+                print("khione: error in " .. tostring(self) .. " handler: " .. tostring(err))
+            end
+        end
+
+        connection = nextConnection
+    end
+
+    self._firing = wasFiring
+end
+
+-- Used by Instance:Destroy() so a destroyed object stops holding its
+-- listeners, and whatever they captured, alive.
+function signalMethods.DisconnectAll(self)
+    local connection = self._head
+    self._head = nil
+    while connection != nil do
+        local nextConnection = connection._next
+        connection.Connected = false
+        connection._next = nil
+        connection = nextConnection
+    end
+end
+
+-- For leak hunting: a count that climbs every frame is a connection
+-- somebody forgot.
+function signalMethods.ConnectionCount(self): number
+    local count = 0
+    local connection = self._head
+    while connection != nil do
+        if connection.Connected then count += 1 end
+        connection = connection._next
+    end
+    return count
+end
+
+-- Idempotent, because teardown code that cannot be sure whether it already
+-- ran is the normal case.
+function connectionMethods.Disconnect(self)
+    if not self.Connected then return end
+    self.Connected = false
+
+    local signal = self._signal
+    if signal._head == self then
+        signal._head = self._next
+    else
+        local previous = signal._head
+        while previous != nil and previous._next != self do
+            previous = previous._next
+        end
+        if previous != nil then
+            previous._next = self._next
+        end
+    end
+
+    -- Left linked while a fire might still be walking through this node, so
+    -- the walk can reach the rest of the list.
+    if not signal._firing then
+        self._next = nil
+        self._handler = nil
+    end
+end
+
+return table.freeze(Signal)

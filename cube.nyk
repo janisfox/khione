@@ -1,0 +1,174 @@
+local ui = require("@neyuki/ui")
+local math = require("@neyuki/math")
+
+local win = ui.open({
+    title = "Cube Spin"
+})
+
+local cube = {
+    size = { X = 255, Y = 255, Z = 255 },      -- width, height, depth in pixels
+    rotation = { X = 0, Y = 0, Z = 0 },        -- current tilt on each axis, in degrees
+    spin = { X = 30, Y = 50, Z = 50 },         -- how many degrees it turns per second
+
+    position = { X = 300, Y = 300 },           -- where the middle of the cube is on screen
+    speed = { X = 180, Y = 120 },              -- how many pixels it moves per second
+}
+
+-- The 8 corners of a cube, centered at 0,0,0.
+-- -1 means "left/top/back", 1 means "right/bottom/front".
+-- We multiply these by half the cube's size later to get real positions.
+local corners = {
+    {-1, -1, -1}, { 1, -1, -1}, { 1,  1, -1}, {-1,  1, -1},  -- corners 1-4: back square
+    {-1, -1,  1}, { 1, -1,  1}, { 1,  1,  1}, {-1,  1,  1},  -- corners 5-8: front square
+}
+
+-- The 6 sides of the cube.
+-- cornerNumbers: which 4 corners make up this side (going around the edge)
+-- pointsToward:  the direction this side faces outward
+local sides = {
+    { cornerNumbers = {1, 2, 3, 4}, pointsToward = { 0,  0, -1} },  -- back
+    { cornerNumbers = {5, 6, 7, 8}, pointsToward = { 0,  0,  1} },  -- front
+    { cornerNumbers = {1, 2, 6, 5}, pointsToward = { 0, -1,  0} },  -- top
+    { cornerNumbers = {4, 3, 7, 8}, pointsToward = { 0,  1,  0} },  -- bottom
+    { cornerNumbers = {1, 4, 8, 5}, pointsToward = {-1,  0,  0} },  -- left
+    { cornerNumbers = {2, 3, 7, 6}, pointsToward = { 1,  0,  0} },  -- right
+}
+
+-- Takes a point and turns it around the center by the given angles.
+-- Returns where the point ends up.
+local function turnPoint(x, y, z, angleX, angleY, angleZ)
+    -- turn around the X axis (like nodding your head)
+    local cosA, sinA = math.cos(angleX), math.sin(angleX)
+    y, z = y * cosA - z * sinA, y * sinA + z * cosA
+
+    -- turn around the Y axis (like shaking your head "no")
+    cosA, sinA = math.cos(angleY), math.sin(angleY)
+    x, z = x * cosA + z * sinA, -x * sinA + z * cosA
+
+    -- turn around the Z axis (like tilting your head to the side)
+    cosA, sinA = math.cos(angleZ), math.sin(angleZ)
+    x, y = x * cosA - y * sinA, x * sinA + y * cosA
+
+    return x, y, z
+end
+
+-- This function runs once every frame.
+-- secondsSinceLastFrame is usually something tiny like 0.016
+ui.run(function(events: {Event}, secondsSinceLastFrame: number)
+    -- quit when Escape is pressed
+    for _, event in events do
+        if (event.kind == "keydown" and event.key == "escape") then
+            win:close()
+            return
+        end
+    end
+
+    -- turn the cube a little bit more
+    cube.rotation.X += cube.spin.X * secondsSinceLastFrame
+    cube.rotation.Y += cube.spin.Y * secondsSinceLastFrame
+    cube.rotation.Z += cube.spin.Z * secondsSinceLastFrame
+
+    -- NEW: move the cube a little bit more
+    cube.position.X += cube.speed.X * secondsSinceLastFrame
+    cube.position.Y += cube.speed.Y * secondsSinceLastFrame
+
+    -- wipe the screen to dark grey
+    win:clear("#0f0f0f")
+
+    local bg = "#8f8f8f"
+    local lineColor = "#ffffff"
+
+    local windowWidth, windowHeight = win.size()
+
+    -- CHANGED: the cube is drawn at its own position, not the window's middle
+    local centerX, centerY = cube.position.X, cube.position.Y
+
+    -- the math functions need radians, not degrees
+    local angleX = math.rad(cube.rotation.X)
+    local angleY = math.rad(cube.rotation.Y)
+    local angleZ = math.rad(cube.rotation.Z)
+
+    local halfWidth  = cube.size.X / 2
+    local halfHeight = cube.size.Y / 2
+    local halfDepth  = cube.size.Z / 2
+
+    -- STEP 1: figure out where each corner lands on the screen
+    local cornerOnScreen = {}
+    for cornerNumber, corner in corners do
+        -- make the corner the right size, then turn it
+        local x, y, z = turnPoint(
+            corner[1] * halfWidth,
+            corner[2] * halfHeight,
+            corner[3] * halfDepth,
+            angleX, angleY, angleZ
+        )
+        -- ignore depth (z), just move it to where the cube is
+        cornerOnScreen[cornerNumber] = { centerX + x, centerY + y }
+    end
+
+    -- NEW: bounce off the window edges
+    -- find the leftmost, rightmost, topmost and bottommost corner on screen
+    local leftEdge, rightEdge = math.huge, -math.huge
+    local topEdge, bottomEdge = math.huge, -math.huge
+    for _, point in cornerOnScreen do
+        leftEdge   = math.min(leftEdge, point[1])
+        rightEdge  = math.max(rightEdge, point[1])
+        topEdge    = math.min(topEdge, point[2])
+        bottomEdge = math.max(bottomEdge, point[2])
+    end
+
+    -- if a corner pokes out of the window, send the cube back the other way
+    if leftEdge < 0 then
+        cube.speed.X = math.abs(cube.speed.X)       -- go right
+    elseif rightEdge > windowWidth then
+        cube.speed.X = -math.abs(cube.speed.X)      -- go left
+    end
+    if topEdge < 0 then
+        cube.speed.Y = math.abs(cube.speed.Y)       -- go down
+    elseif bottomEdge > windowHeight then
+        cube.speed.Y = -math.abs(cube.speed.Y)      -- go up
+    end
+
+    -- STEP 2: draw only the sides that face us
+    local edgeAlreadyDrawn = {}
+    for _, side in sides do
+        -- turn the side's direction the same way the cube is turned
+        local _, _, facingDepth = turnPoint(
+            side.pointsToward[1], side.pointsToward[2], side.pointsToward[3],
+            angleX, angleY, angleZ
+        )
+
+        -- negative = this side points toward us, so we can see it
+        if facingDepth < 0 then
+            local points = {}
+            for _, cornerNumber in side.cornerNumbers do
+                local point = cornerOnScreen[cornerNumber]
+                table.insert(points, point[1])  -- x
+                table.insert(points, point[2])  -- y
+            end
+            win:polygon(points, bg, {fill = true})
+
+            -- a side has 4 edges: corner 1→2, 2→3, 3→4, and 4→1
+            for edgeNumber = 1, 4 do
+                local startCorner = side.cornerNumbers[edgeNumber]
+                local endCorner   = side.cornerNumbers[(edgeNumber % 4) + 1]  -- 4 wraps back to 1
+
+                -- give this edge a unique ID so we don't draw it twice
+                -- (two visible sides can share the same edge)
+                local edgeId = math.min(startCorner, endCorner) * 16
+                             + math.max(startCorner, endCorner)
+
+                if not edgeAlreadyDrawn[edgeId] then
+                    edgeAlreadyDrawn[edgeId] = true
+                    local startPoint = cornerOnScreen[startCorner]
+                    local endPoint   = cornerOnScreen[endCorner]
+                    win:line(startPoint[1], startPoint[2], endPoint[1], endPoint[2], lineColor)
+                end
+            end
+        end
+    end
+
+    win:text(20, 20, "FPS: " .. math.floor(1 / secondsSinceLastFrame), {color = "#ffffff"})
+
+    win:present()
+end)

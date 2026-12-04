@@ -1,0 +1,333 @@
+--!importall
+-- Khione: a 3D engine in Neyuki.
+--
+--     local khione = require("@pkg/janis/khione")
+--     local game = khione.new({ title = "My Game" })
+--
+--     khione.Instance.new("Part", {
+--         Size = khione.Vector3.new(8, 1, 8),
+--         CFrame = khione.CFrame.new(0, -2, -12),
+--         Color = khione.Color3.fromHex("#4a7c59"),
+--         Parent = game.Workspace
+--     })
+--
+--     local hud = khione.Instance.new("ScreenGui", { Parent = game.PlayerGui })
+--     khione.Instance.new("TextLabel", {
+--         Text = "Hello",
+--         Position = khione.UDim2.new(0, 16, 0, 16),
+--         Parent = hud
+--     })
+--
+-- khione.new returns a DataModel -- the root of the tree -- with a window
+-- and renderer attached, so `game.Workspace`, `game.Lighting` and
+-- `game:GetService("RunService")` are ordinary lookups in it and the engine
+-- has no second, hidden idea of what exists.
+--
+-- The layers, bottom up, each knowing only the ones below it:
+--
+--   engine/vector3.nyk    immutable value types
+--   engine/color3.nyk
+--   engine/cframe.nyk     position + orientation
+--   engine/matrix4.nyk    the 4x4 form the GPU reads
+--   engine/signal.nyk     events
+--   engine/instance.nyk   the tree, properties, the class system
+--   engine/vector2.nyk    screen-space values for the GUI
+--   engine/udim.nyk
+--   engine/services.nyk   RunService, UserInputService
+--   engine/gui.nyk        PlayerGui, ScreenGui, Frame, TextLabel, ... and
+--                         their layout and mouse routing
+--   engine/classes.nyk    Part, Camera, Lighting, Workspace, DataModel
+--   engine/renderer.nyk   walks the Workspace and draws it
+--   engine/guirenderer.nyk  draws the PlayerGui with @janis/frost
+--   main.nyk              the window, the frame loop, the public names
+--
+-- Each has a test beside it; run them all with
+-- `neyuki run engine/_test_all.nyk`.
+
+local ui = require("@pkg/nyk/ui")
+local gpu = require("@pkg/nyk/gpu")
+
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+local Color3 = require("@pkg/janis/khione/engine/color3")
+local CFrame = require("@pkg/janis/khione/engine/cframe")
+local Matrix4 = require("@pkg/janis/khione/engine/matrix4")
+local Signal = require("@pkg/janis/khione/engine/signal")
+local Instance = require("@pkg/janis/khione/engine/instance")
+local Renderer = require("@pkg/janis/khione/engine/renderer")
+local Vector2 = require("@pkg/janis/khione/engine/vector2")
+local UDims = require("@pkg/janis/khione/engine/udim")
+local Gui = require("@pkg/janis/khione/engine/gui")
+local GuiRenderer = require("@pkg/janis/khione/engine/guirenderer")
+
+-- Registers Part, Camera, Lighting, Workspace, DataModel and the services.
+require("@pkg/janis/khione/engine/classes")
+
+local khione = {}
+
+khione.version = "0.2.0"
+
+khione.Vector3 = Vector3
+khione.Color3 = Color3
+khione.CFrame = CFrame
+khione.Instance = Instance
+khione.Signal = Signal
+khione.Vector2 = Vector2
+khione.UDim = UDims.UDim
+khione.UDim2 = UDims.UDim2
+-- Exposed because a script writing its own shader pass needs the same
+-- matrix conventions the renderer uses, and guessing them is how scenes end
+-- up mirrored.
+khione.Matrix4 = Matrix4
+
+export type Options = {
+    title: string?,
+    width: number?,
+    height: number?,
+    resizable: boolean?,
+    -- Draw on the GPU. True by default; false runs the frame loop with no
+    -- renderer, for a script that draws with @nyk/ui itself.
+    gpu: boolean?,
+    -- Attach the built-in renderer, true by default whenever `gpu` is. Set
+    -- false for a GPU window Khione does not draw into: the renderer opens
+    -- a frame every step, only one frame can be open at a time, and the two
+    -- would fight over the window's next image.
+    renderer: boolean?,
+    -- Draw the PlayerGui, true by default whenever the renderer is on. The
+    -- GUI shares the renderer's frame, so it needs it.
+    gui: boolean?,
+    -- Frame rate cap passed to ui.run. 60 by default.
+    fps: number?,
+    -- False stops waiting for the display. Expect tearing; useful for
+    -- measuring how fast the engine actually is.
+    vsync: boolean?,
+    -- False renders with nothing on screen, which is how a screenshot or a
+    -- test runs on a machine with no display.
+    visible: boolean?,
+    -- False leaves the world to be advanced by hand with `game:Step(dt)`.
+    loop: boolean?
+}
+
+-- Forward-declared: the Game methods below call it, and a `local function
+-- step` further down would be a different, later local that they would have
+-- captured as nil.
+local step = nil
+
+-- A DataModel that owns a window and a renderer.
+--
+-- Defined here rather than in engine/classes.nyk because the class library
+-- describes a WORLD and knows nothing about windows, GPUs or frame loops.
+-- That separation is what lets the whole tree, and all of its tests, run
+-- with no display at all.
+Instance.defineClass({
+    name = "Game",
+    super = "DataModel",
+
+    derived = {
+        -- Not Instances, so derived properties rather than children.
+        Window = { get = function(self) return self._window end },
+        Renderer = { get = function(self) return self._renderer end },
+        GuiRenderer = { get = function(self) return self._guiRenderer end }
+    },
+
+    methods = {
+        -- Runs `handler(events, dt)` every frame, before drawing.
+        --
+        -- `(events, dt)` matches a `ui.run` handler; RunService.PreRender
+        -- takes `(dt)`, following Roblox. Both exist: PreRender is usually
+        -- better, since a connection can be disconnected, but a single main
+        -- loop reads well as a bind and raw ui events are only here.
+        BindToFrame = function(self, handler: (events: {any}, dt: number) -> ())
+            if type(handler) != "function" then
+                error("BindToFrame expects a function, got " .. type(handler))
+            end
+            local binds = self._frameBinds
+            if binds == nil then
+                binds = {}
+                self._frameBinds = binds
+            end
+            table.insert(binds, handler)
+        end,
+
+        -- One frame by hand. The loop calls this for you; it is public
+        -- because a test, a benchmark or a screenshot wants to advance the
+        -- world by a known amount with no window and no scheduler, and
+        -- because a frame you can step one at a time is one you can debug.
+        Step = function(self, dt: number?, events: {any}?): boolean
+            return step(self, events ?? {}, dt ?? (1 / 60))
+        end,
+
+        -- Renders one frame and saves it base64-encoded; see
+        -- engine/screenshot.nyk for why it is not a .png.
+        Screenshot = function(self, path: string, dt: number?): boolean
+            if self._renderer == nil then
+                error("Screenshot needs the built-in renderer")
+            end
+            -- By package path: a bare "engine/screenshot" resolves against
+            -- the running script, so it only worked from this folder.
+            local Screenshot = require("@pkg/janis/khione/engine/screenshot")
+            local presented, pixels, width, height = step(self, {}, dt ?? (1 / 60), true)
+            if not presented or pixels == nil then
+                -- A minimized or compositor-skipped frame is not an error.
+                return false
+            end
+            Screenshot.writePngBase64(path, pixels, width, height)
+            return true
+        end,
+
+        -- Ends the frame loop, which lets the script exit.
+        Close = function(self)
+            local window = self._window
+            if window != nil and window:isOpen() then
+                window:close()
+            end
+        end
+    }
+})
+
+step = function(game: {any}, events: {any}, dt: number, read: boolean?)
+    local input = game._inputService
+    local run = game._runService
+
+    -- The GUI sees the mouse first, as in Roblox: a click on a button is the
+    -- button's, and UserInputService reports it as gameProcessedEvent.
+    local consumed = Gui.input(game._playerGui, events)
+    input:Step(events, consumed)
+    run:Step(dt)
+
+    -- Scripts move the world first, so the renderer measures it after every
+    -- change. A camera updated after the draw is a frame behind forever.
+    Instance.fire(run, "PreRender", dt)
+
+    local binds = game._frameBinds
+    if binds != nil then
+        for i = 1, #binds do
+            -- Script errors are isolated and reported: they must not take
+            -- the window down. The renderer below is the opposite -- an
+            -- error there is the engine's own and is allowed to propagate,
+            -- since isolating it would print sixty times a second with
+            -- nothing to show for it.
+            local ok, err = pcall(binds[i], events, dt)
+            if not ok then
+                print("khione: error in a frame bind: " .. tostring(err))
+            end
+        end
+    end
+
+    local presented, pixels, pixelWidth, pixelHeight = true, nil, 0, 0
+
+    local renderer = game._renderer
+    if renderer != nil then
+        local workspace = game._workspace
+        local camera = workspace.CurrentCamera
+
+        -- Laid out after the scripts ran, so the GUI shows this frame's
+        -- state; queued now, drawn inside the renderer's frame.
+        local overlay = game._guiRenderer
+        if overlay != nil then
+            overlay:draw(game._playerGui)
+        end
+
+        if camera != nil then
+            if read then
+                presented, pixels, pixelWidth, pixelHeight =
+                    renderer:render(workspace, game._lighting, camera, true, overlay)
+            else
+                renderer:render(workspace, game._lighting, camera, false, overlay)
+            end
+        else
+            if overlay != nil then
+                -- No world to draw, but a menu screen is still a screen.
+                gpu.cancelFrame()
+                local frame = renderer.device:frame({ clear = game._lighting.SkyColor:ToHex() })
+                overlay:render(frame)
+                if read then
+                    presented, pixels, pixelWidth, pixelHeight = frame:read()
+                else
+                    frame:finish()
+                end
+            end
+            if not game._warnedNoCamera then
+                game._warnedNoCamera = true
+                print("khione: the world was not drawn -- there is no Camera in the Workspace")
+            end
+        end
+    end
+
+    -- Fired in read mode too, so a stepped frame behaves like a looped one.
+    Instance.fire(run, "Heartbeat", dt)
+
+    if read then
+        return presented, pixels, pixelWidth, pixelHeight
+    end
+
+    -- Returned so `fps = "auto"` keeps running at full rate; harmless with
+    -- a numeric fps.
+    return true
+end
+
+-- Returns nil, after saying why, when the GPU was asked for and is not
+-- there. That is a condition to handle, not a crash: the same script may
+-- run on a machine that can draw and one that cannot.
+function khione.new(options: Options?): {any}?
+    options = options ?? {}
+
+    local wantsGpu = options.gpu ?? true
+    if wantsGpu and not gpu.isAvailable() then
+        print("khione: no GPU support in this build of Neyuki, or no adapter on this machine")
+        print("khione: build it with `cargo build --features gpu`")
+        return nil
+    end
+
+    local window = ui.open({
+        title = options.title ?? "Khione",
+        width = options.width ?? 1280,
+        height = options.height ?? 720,
+        resizable = options.resizable ?? true,
+        visible = options.visible ?? true,
+        gpu = wantsGpu
+    })
+
+    local game = Instance.new("Game")
+    game._window = window
+
+    -- Cached because `step` runs sixty times a second and these are five
+    -- child lookups that can never change: the DataModel creates the
+    -- services and nothing reparents them.
+    game._workspace = game:FindFirstChildOfClass("Workspace")
+    game._lighting = game:FindFirstChildOfClass("Lighting")
+    game._runService = game:FindFirstChildOfClass("RunService")
+    game._inputService = game:FindFirstChildOfClass("UserInputService")
+    game._playerGui = game:FindFirstChildOfClass("PlayerGui")
+
+    if wantsGpu and (options.renderer ?? true) then
+        game._renderer = Renderer.new(window)
+        if options.gui ?? true then
+            game._guiRenderer = GuiRenderer.new(window)
+        end
+    end
+
+    if wantsGpu and options.vsync == false then
+        -- setVsync reports what it actually did, which is not always what
+        -- was asked: some adapters and compositors cannot stop waiting.
+        if gpu.setVsync(window, false) then
+            print("khione: this adapter can only present on the vertical blank")
+        end
+    end
+
+    -- As a task, so khione.new returns at once and the calling script can
+    -- build its world. The window runs while the main program is in
+    -- task.wait and after it finishes, until it closes -- see
+    -- docs/reference/task.md, "Windows in a task". Calling ui.run directly
+    -- would block, leaving no chance to add anything to the Workspace.
+    if options.loop ?? true then
+        game._loop = task.spawn(function()
+            ui.run(function(events: {any}, dt: number)
+                return step(game, events, dt)
+            end, { fps = options.fps ?? 60 })
+        end)
+    end
+
+    return game
+end
+
+return table.freeze(khione)

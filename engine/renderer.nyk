@@ -1,0 +1,592 @@
+--!importall
+-- Walks the Workspace and draws it.
+--
+-- One unit cube is uploaded at startup. Every Part is that same cube drawn
+-- again with a different matrix; nothing per-part is ever uploaded as
+-- geometry.
+--
+-- A frame: collect visible parts into an opaque and a transparent list,
+-- sort the transparent one back to front, write the scene uniform, write
+-- the per-part data into uniform buffers of 512 parts each, then one
+-- instanced draw per buffer.
+--
+-- WHY INSTANCING, NOT A DRAW CALL PER PART
+--
+-- Forced by the runtime, not chosen for elegance. The obvious design -- one
+-- uniform buffer holding one matrix, write it, draw, repeat -- is broken
+-- here, and silently. `buffer:write` is `queue.write_buffer`
+-- (src/vm/libs/gpu.rs:1155), and queue writes are ordered BEFORE the
+-- command buffer the draws are recorded into, so all the writes land first
+-- and every draw reads the last one: every part renders with the final
+-- part's transform, stacked in one place. No error, just one box where
+-- there should be fifty.
+--
+-- An array of per-part data indexed by @builtin(instance_index) needs one
+-- write and one draw instead. A uniform binding is only guaranteed 64 KiB,
+-- hence batching -- and a separate buffer per batch, because the write
+-- ordering above applies just as much to two writes of one buffer.
+--
+-- WHY THE PER-PART DATA IS 96 BYTES
+--
+-- Lighting needs the normal matrix, which is the inverse transpose of the
+-- model matrix -- another 64 bytes and more CPU work per part per frame.
+-- It is not needed: model3x3 = R * S, so its column j is R_j * s_j, and the
+-- normal matrix R * S^-1 has column j equal to model_j / s_j^2. The whole
+-- thing is recoverable from the model matrix plus three numbers.
+--
+--     model   mat4x4   64
+--     color   vec4     16   rgb + alpha
+--     params  vec4     16   1/sx^2, 1/sy^2, 1/sz^2, specular
+--
+-- which is 16-byte aligned as a uniform array element must be, and fits 512
+-- to a 48 KiB buffer.
+
+local gpu = require("@pkg/nyk/gpu")
+
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+local Matrix4 = require("@pkg/janis/khione/engine/matrix4")
+
+local Renderer = {}
+
+-- 512 * 96 = 49152 bytes, inside the 64 KiB a uniform binding is
+-- guaranteed. Past 682 it would exceed that and fail at the first draw,
+-- not at allocation.
+local MAX_INSTANCES = 512
+local INSTANCE_STRIDE = 96
+local SCENE_BYTES = 128
+
+-- Specular strength per material. Negative is the sentinel for unlit, which
+-- rides in the spare lane of `params` rather than costing a larger stride.
+local MATERIAL_SHINE = {
+    Plastic = 0.15,
+    SmoothPlastic = 0.35,
+    Metal = 0.8,
+    Wood = 0.05,
+    Concrete = 0.02,
+    Glass = 0.6,
+    Neon = -1
+}
+
+-- A unit cube spanning -0.5..0.5, so multiplying by a Part's Size gives
+-- exactly those extents.
+--
+-- 24 vertices, not 8: a vertex carries one normal, so sharing corners
+-- between faces would average each normal over three faces, rounding the
+-- lighting off the edges and making a box look like a pebble.
+--
+-- Each face is wound counter-clockwise seen from outside, which is what
+-- `cull = "back"` keeps. Wind one the other way and that face alone turns
+-- invisible.
+local CUBE_FACES = {
+    { n = {  0,  0,  1 }, v = { { -0.5, -0.5,  0.5 }, {  0.5, -0.5,  0.5 }, {  0.5,  0.5,  0.5 }, { -0.5,  0.5,  0.5 } } },
+    { n = {  0,  0, -1 }, v = { {  0.5, -0.5, -0.5 }, { -0.5, -0.5, -0.5 }, { -0.5,  0.5, -0.5 }, {  0.5,  0.5, -0.5 } } },
+    { n = {  1,  0,  0 }, v = { {  0.5, -0.5,  0.5 }, {  0.5, -0.5, -0.5 }, {  0.5,  0.5, -0.5 }, {  0.5,  0.5,  0.5 } } },
+    { n = { -1,  0,  0 }, v = { { -0.5, -0.5, -0.5 }, { -0.5, -0.5,  0.5 }, { -0.5,  0.5,  0.5 }, { -0.5,  0.5, -0.5 } } },
+    { n = {  0,  1,  0 }, v = { { -0.5,  0.5,  0.5 }, {  0.5,  0.5,  0.5 }, {  0.5,  0.5, -0.5 }, { -0.5,  0.5, -0.5 } } },
+    { n = {  0, -1,  0 }, v = { { -0.5, -0.5, -0.5 }, {  0.5, -0.5, -0.5 }, {  0.5, -0.5,  0.5 }, { -0.5, -0.5,  0.5 } } }
+}
+
+-- position vec3 + normal vec3, both f32
+local VERTEX_STRIDE = 24
+local TRIANGLE_ORDER = { 0, 1, 2, 0, 2, 3 }
+local INDEX_COUNT = #CUBE_FACES * 6
+
+local function buildCubeVertices()
+    local bytes = buffer.create(#CUBE_FACES * 4 * VERTEX_STRIDE)
+    local offset = 0
+    for f = 1, #CUBE_FACES do
+        local face = CUBE_FACES[f]
+        for c = 1, 4 do
+            local v = face.v[c]
+            buffer.writef32(bytes, offset, v[1])
+            buffer.writef32(bytes, offset + 4, v[2])
+            buffer.writef32(bytes, offset + 8, v[3])
+            buffer.writef32(bytes, offset + 12, face.n[1])
+            buffer.writef32(bytes, offset + 16, face.n[2])
+            buffer.writef32(bytes, offset + 20, face.n[3])
+            offset += VERTEX_STRIDE
+        end
+    end
+    return bytes
+end
+
+local function buildCubeIndices()
+    local bytes = buffer.create(#CUBE_FACES * 6 * 2)
+    local offset = 0
+    for f = 1, #CUBE_FACES do
+        local base = (f - 1) * 4
+        for i = 1, 6 do
+            buffer.writeu16(bytes, offset, base + TRIANGLE_ORDER[i])
+            offset += 2
+        end
+    end
+    return bytes
+end
+
+local SHADER = [[
+struct Scene {
+    viewProjection: mat4x4<f32>,
+    // The w lanes are padding: a vec3 field in a uniform struct still
+    // occupies 16 bytes, so the spare lane is used where there is something
+    // to put in it (sunColor.w is the brightness) and ignored otherwise.
+    cameraPosition: vec4<f32>,
+    sunDirection: vec4<f32>,
+    sunColor: vec4<f32>,
+    ambient: vec4<f32>,
+}
+
+struct Instance {
+    model: mat4x4<f32>,
+    color: vec4<f32>,
+    // xyz = 1 / scale^2 per axis, to recover the normal matrix from the
+    // model matrix. w = specular strength, negative meaning unlit.
+    params: vec4<f32>,
+}
+
+struct Batch {
+    items: array<Instance, 512>,
+}
+
+@group(0) @binding(0) var<uniform> scene: Scene;
+@group(0) @binding(1) var<uniform> batch: Batch;
+
+struct VertexOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) worldPosition: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) params: vec4<f32>,
+}
+
+@vertex
+fn vertex(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @builtin(instance_index) index: u32
+) -> VertexOut {
+    let item = batch.items[index];
+    let world = item.model * vec4<f32>(position, 1.0);
+
+    var out: VertexOut;
+    out.clip = scene.viewProjection * world;
+    out.worldPosition = world.xyz;
+
+    // The normal matrix times the normal, without the matrix: column j of
+    // the model divided by scale_j squared is column j of the inverse
+    // transpose.
+    out.normal =
+        item.model[0].xyz * (normal.x * item.params.x) +
+        item.model[1].xyz * (normal.y * item.params.y) +
+        item.model[2].xyz * (normal.z * item.params.z);
+
+    out.color = item.color;
+    out.params = item.params;
+    return out;
+}
+
+// Exactly as the standard defines it, including the small linear segment
+// near black that a plain pow(c, 2.2) gets wrong.
+//
+// Done by hand because @nyk/gpu configures the surface with the plain,
+// non-sRGB format on purpose (src/vm/libs/gpu.rs:451), so no hardware
+// conversion happens.
+fn srgbToLinear(c: vec3<f32>) -> vec3<f32> {
+    let low = c / 12.92;
+    let high = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(high, low, c <= vec3<f32>(0.04045));
+}
+
+fn linearToSrgb(c: vec3<f32>) -> vec3<f32> {
+    let safe = max(c, vec3<f32>(0.0));
+    let low = safe * 12.92;
+    let high = 1.055 * pow(safe, vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(high, low, safe <= vec3<f32>(0.0031308));
+}
+
+@fragment
+fn fragment(in: VertexOut) -> @location(0) vec4<f32> {
+    let albedo = srgbToLinear(in.color.rgb);
+    let alpha = in.color.a;
+    let shine = in.params.w;
+
+    if (shine < 0.0) {
+        // Premultiplied, because blend = "alpha" blends premultiplied.
+        // Straight alpha here would make every transparent surface too
+        // bright, in proportion to how transparent it is.
+        return vec4<f32>(linearToSrgb(albedo) * alpha, alpha);
+    }
+
+    // Interpolating a unit normal across a face does not keep it unit
+    // length.
+    let n = normalize(in.normal);
+    // sunDirection is the direction the light travels, so towards the light
+    // is its negation.
+    let l = normalize(-scene.sunDirection.xyz);
+    let v = normalize(scene.cameraPosition.xyz - in.worldPosition);
+    let h = normalize(l + v);
+
+    let sun = srgbToLinear(scene.sunColor.rgb) * scene.sunColor.w;
+    let ambient = srgbToLinear(scene.ambient.rgb);
+
+    let facing = dot(n, l);
+    let diffuse = max(facing, 0.0);
+    // Suppressed on faces turned away from the light, or a grazing
+    // highlight appears on the dark side of every object.
+    let specular = select(0.0, pow(max(dot(n, h), 0.0), 48.0) * shine, facing > 0.0);
+
+    let lit = albedo * (ambient + sun * diffuse) + sun * specular;
+    return vec4<f32>(linearToSrgb(lit) * alpha, alpha);
+}
+]]
+
+local methods = {}
+local mt = { __index = methods, __kind = "Renderer" }
+
+-- For a window opened with `gpu = true`.
+function Renderer.new(window: {any})
+    if not gpu.isAvailable() then
+        error("no GPU support in this build of Neyuki, or no adapter on this machine")
+    end
+
+    local device = gpu.device(window)
+    local shader = device:shader(SHADER)
+
+    -- The two pipelines differ only in blending, but a pipeline is
+    -- immutable once built, so "the same shader with blending on" is a
+    -- second object.
+    local opaquePipeline = device:pipeline({
+        shader = shader,
+        vertex = { "vec3", "vec3" },
+        depth = true,
+        cull = "back"
+    })
+
+    local blendPipeline = device:pipeline({
+        shader = shader,
+        vertex = { "vec3", "vec3" },
+        depth = true,
+        cull = "back",
+        blend = "alpha"
+    })
+
+    return setmetatable({
+        window = window,
+        device = device,
+        shader = shader,
+
+        mesh = device:buffer(buildCubeVertices(), "vertex"),
+        elements = device:buffer(buildCubeIndices(), "index"),
+        sceneBuffer = device:buffer(SCENE_BYTES, "uniform"),
+
+        opaquePipeline = opaquePipeline,
+        blendPipeline = blendPipeline,
+
+        -- Grown on demand, one per batch, and kept for the life of the
+        -- renderer: a scene that needed three batches will need them again
+        -- next frame.
+        batchBuffers = {},
+
+        -- Reused every frame, so a steady scene allocates nothing here.
+        sceneBytes = buffer.create(SCENE_BYTES),
+        instanceBytes = buffer.create(MAX_INSTANCES * INSTANCE_STRIDE),
+        opaque = {},
+        opaqueCount = 0,
+        blended = {},
+        blendedCount = 0,
+
+        stats = {
+            parts = 0,
+            opaque = 0,
+            transparent = 0,
+            batches = 0,
+            drawCalls = 0,
+            presented = false
+        }
+    }, mt)
+end
+
+function Renderer.is(value: any): boolean
+    if type(value) != "table" then return false end
+    local meta = getmetatable(value)
+    return meta != nil and meta.__kind == "Renderer"
+end
+
+function methods.batchBuffer(self, index: number)
+    local existing = self.batchBuffers[index]
+    if existing != nil then return existing end
+    local created = self.device:buffer(MAX_INSTANCES * INSTANCE_STRIDE, "uniform")
+    self.batchBuffers[index] = created
+    return created
+end
+
+-- Sorts every drawable part into the opaque or the transparent list.
+--
+-- The lists are reused and their lengths tracked in counters, so a steady
+-- scene allocates nothing; entries past the counter are stale and not read.
+--
+-- `_props` is read directly rather than through the property metamethods.
+-- That is the one place in Khione that reaches past the public API, and it
+-- is deliberate: this runs over every part in the world every frame, and
+-- `part.CFrame` is a metamethod call where `props.CFrame` is a lookup.
+function methods.collect(self, root: {any})
+    self.opaqueCount = 0
+    self.blendedCount = 0
+
+    local opaque = self.opaque
+    local blended = self.blended
+
+    local function walk(node)
+        local children = node._children
+        for i = 1, #children do
+            local child = children[i]
+            local props = child._props
+
+            -- IsA through the flattened ancestry: one set lookup, no walk.
+            if child._class.ancestry.BasePart and props.Visible then
+                -- A fully transparent part is dropped rather than drawn: a
+                -- draw that cannot change a pixel still costs a sort, a
+                -- matrix and 96 bytes of bandwidth.
+                if props.Transparency <= 0 then
+                    self.opaqueCount += 1
+                    opaque[self.opaqueCount] = child
+                elseif props.Transparency < 1 then
+                    self.blendedCount += 1
+                    blended[self.blendedCount] = child
+                end
+            end
+
+            walk(child)
+        end
+    end
+
+    walk(root)
+end
+
+-- Built straight into the buffer rather than through
+-- Matrix4.fromTransform, which would allocate a 16-element table per part
+-- per frame. Same arithmetic, without the garbage.
+local function writeInstance(bytes: any, offset: number, part: {any})
+    local props = part._props
+    local cf = props.CFrame
+    local size = props.Size
+    local color = props.Color
+
+    local sx, sy, sz = size.X, size.Y, size.Z
+
+    -- model = T * R * S, column-major: columns 0..2 are the rotation
+    -- columns scaled, column 3 is the position.
+    buffer.writef32(bytes, offset, cf.R00 * sx)
+    buffer.writef32(bytes, offset + 4, cf.R10 * sx)
+    buffer.writef32(bytes, offset + 8, cf.R20 * sx)
+    buffer.writef32(bytes, offset + 12, 0)
+
+    buffer.writef32(bytes, offset + 16, cf.R01 * sy)
+    buffer.writef32(bytes, offset + 20, cf.R11 * sy)
+    buffer.writef32(bytes, offset + 24, cf.R21 * sy)
+    buffer.writef32(bytes, offset + 28, 0)
+
+    buffer.writef32(bytes, offset + 32, cf.R02 * sz)
+    buffer.writef32(bytes, offset + 36, cf.R12 * sz)
+    buffer.writef32(bytes, offset + 40, cf.R22 * sz)
+    buffer.writef32(bytes, offset + 44, 0)
+
+    buffer.writef32(bytes, offset + 48, cf.X)
+    buffer.writef32(bytes, offset + 52, cf.Y)
+    buffer.writef32(bytes, offset + 56, cf.Z)
+    buffer.writef32(bytes, offset + 60, 1)
+
+    buffer.writef32(bytes, offset + 64, color.R)
+    buffer.writef32(bytes, offset + 68, color.G)
+    buffer.writef32(bytes, offset + 72, color.B)
+    buffer.writef32(bytes, offset + 76, 1 - props.Transparency)
+
+    -- Safe without a guard: the Size setter clamps away from zero.
+    buffer.writef32(bytes, offset + 80, 1 / (sx * sx))
+    buffer.writef32(bytes, offset + 84, 1 / (sy * sy))
+    buffer.writef32(bytes, offset + 88, 1 / (sz * sz))
+    buffer.writef32(bytes, offset + 92, MATERIAL_SHINE[props.Material] ?? 0.15)
+end
+
+local function writeScene(bytes: any, viewProjection: {number}, camera: {any}, lighting: {any})
+    Matrix4.write(bytes, 0, viewProjection)
+
+    local eye = camera._props.CFrame
+    buffer.writef32(bytes, 64, eye.X)
+    buffer.writef32(bytes, 68, eye.Y)
+    buffer.writef32(bytes, 72, eye.Z)
+    buffer.writef32(bytes, 76, 0)
+
+    local light = lighting._props
+    -- Normalized on the CPU once per frame, rather than per pixel.
+    local direction = light.SunDirection
+    if direction.Magnitude == 0 then direction = Vector3.new(0, -1, 0) end
+    direction = direction.Unit
+    buffer.writef32(bytes, 80, direction.X)
+    buffer.writef32(bytes, 84, direction.Y)
+    buffer.writef32(bytes, 88, direction.Z)
+    buffer.writef32(bytes, 92, 0)
+
+    local sun = light.SunColor
+    buffer.writef32(bytes, 96, sun.R)
+    buffer.writef32(bytes, 100, sun.G)
+    buffer.writef32(bytes, 104, sun.B)
+    buffer.writef32(bytes, 108, light.Brightness)
+
+    local ambient = light.Ambient
+    buffer.writef32(bytes, 112, ambient.R)
+    buffer.writef32(bytes, 116, ambient.G)
+    buffer.writef32(bytes, 120, ambient.B)
+    buffer.writef32(bytes, 124, 0)
+end
+
+-- Records and presents one frame. `read` also reads the pixels back, which
+-- is how a test checks what was drawn with no display involved; it waits
+-- for the GPU, so it is not for a draw loop.
+--
+-- `overlay`, if given, has `:render(frame)` and is drawn after the world
+-- and before the frame is finished: the GUI, which must share this frame,
+-- since only one can be open at a time.
+function methods.render(self, workspace: {any}, lighting: {any}, camera: {any}, read: boolean?,
+                        overlay: any?)
+    local stats = self.stats
+    stats.presented = false
+    stats.batches = 0
+    stats.drawCalls = 0
+
+    local width, height = self.window:size()
+    -- A minimized window has no area, and width/0 is an infinity that
+    -- poisons the projection matrix.
+    if width <= 0 or height <= 0 then
+        stats.parts = 0
+        -- Whatever the overlay queued is for a frame that will not exist.
+        if overlay != nil then overlay:discard() end
+        return false
+    end
+
+    -- An error between device:frame() and frame:finish() leaves the frame
+    -- open, and an open frame holds the window's next image, so every later
+    -- frame is refused until it is let go. Clearing a leftover here means
+    -- one bad frame cannot wedge the window for good.
+    gpu.cancelFrame()
+
+    self:collect(workspace)
+
+    local opaqueCount = self.opaqueCount
+    local blendedCount = self.blendedCount
+    stats.opaque = opaqueCount
+    stats.transparent = blendedCount
+    stats.parts = opaqueCount + blendedCount
+
+    -- Transparent surfaces are drawn far to near, because blending is not
+    -- commutative. Sorted on squared distance: the square root would not
+    -- change the order.
+    if blendedCount > 1 then
+        local eye = camera._props.CFrame
+        local ex, ey, ez = eye.X, eye.Y, eye.Z
+        local blended = self.blended
+
+        -- Both tables are fresh each frame. The depth table is keyed by
+        -- part, so keeping it would hold a strong reference to every
+        -- transparent part the scene ever had; the copy is needed because
+        -- only the first `blendedCount` entries are live and table.sort
+        -- would drag the stale tail in.
+        local depths = {}
+        local order = {}
+        for i = 1, blendedCount do
+            local part = blended[i]
+            local position = part._props.CFrame
+            local dx, dy, dz = position.X - ex, position.Y - ey, position.Z - ez
+            depths[part] = dx * dx + dy * dy + dz * dz
+            order[i] = part
+        end
+
+        table.sort(order, function(a, b) return depths[a] > depths[b] end)
+        for i = 1, blendedCount do blended[i] = order[i] end
+    end
+
+    local props = camera._props
+    local projection = Matrix4.perspective(
+        math.rad(props.FieldOfView), width / height, props.NearPlane, props.FarPlane)
+    local viewProjection = Matrix4.multiply(projection, Matrix4.view(props.CFrame))
+
+    writeScene(self.sceneBytes, viewProjection, camera, lighting)
+    self.sceneBuffer:write(self.sceneBytes)
+
+    -- Staged before the frame is opened. Queue writes are ordered ahead of
+    -- the command buffer either way, so doing them first is honest about
+    -- what happens, and it holds the window's next image for less time.
+    local batches = {}
+
+    local function stage(list: {any}, count: number, pipeline: any)
+        local index = 1
+        while index <= count do
+            local size = math.min(MAX_INSTANCES, count - index + 1)
+            local bytes = self.instanceBytes
+            for slot = 0, size - 1 do
+                writeInstance(bytes, slot * INSTANCE_STRIDE, list[index + slot])
+            end
+
+            stats.batches += 1
+            local target = self:batchBuffer(stats.batches)
+            target:write(bytes)
+            table.insert(batches, { buffer = target, count = size, pipeline = pipeline })
+
+            index += size
+        end
+    end
+
+    stage(self.opaque, opaqueCount, self.opaquePipeline)
+    stage(self.blended, blendedCount, self.blendPipeline)
+
+    local sky = lighting._props.SkyColor
+    local frame = self.device:frame({ clear = sky:ToHex() })
+
+    local activePipeline = nil
+    for i = 1, #batches do
+        local batch = batches[i]
+        -- Switching pipelines clears the bindings, so the scene is bound
+        -- again after a switch, and only after a switch.
+        if batch.pipeline != activePipeline then
+            frame:pipeline(batch.pipeline)
+            frame:bind(0, self.sceneBuffer)
+            activePipeline = batch.pipeline
+        end
+        frame:bind(1, batch.buffer)
+        frame:vertices(self.mesh)
+        frame:indices(self.elements, "u16")
+        frame:draw(INDEX_COUNT, batch.count)
+        stats.drawCalls += 1
+    end
+
+    if overlay != nil then
+        overlay:render(frame)
+    end
+
+    if read then
+        local presented, pixels, pixelWidth, pixelHeight = frame:read()
+        stats.presented = presented
+        return presented, pixels, pixelWidth, pixelHeight
+    end
+
+    stats.presented = frame:finish()
+    return stats.presented
+end
+
+-- The driver frees the memory once it has finished with whatever is still
+-- in flight.
+function methods.close(self)
+    for _, batch in self.batchBuffers do batch:close() end
+    self.batchBuffers = {}
+    self.sceneBuffer:close()
+    self.mesh:close()
+    self.elements:close()
+    self.opaquePipeline:close()
+    self.blendPipeline:close()
+    self.shader:close()
+end
+
+Renderer.MAX_INSTANCES = MAX_INSTANCES
+Renderer.INSTANCE_STRIDE = INSTANCE_STRIDE
+Renderer.INDEX_COUNT = INDEX_COUNT
+
+return table.freeze(Renderer)

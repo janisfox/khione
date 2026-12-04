@@ -1,0 +1,138 @@
+--!importall
+-- Flat 4x4 matrices: a plain array of 16 numbers, 1-based, COLUMN-MAJOR.
+--
+-- Column-major is what WGSL reads with no transpose, and what @nyk/gpu
+-- documents for a mat4x4<f32> uniform. Write them in row order instead and
+-- every object appears mirrored and sheared.
+--
+-- Unlike Vector3 and CFrame these are not frozen and carry no metatable.
+-- They only exist inside the renderer, where freezing and metamethod
+-- dispatch would be pure cost.
+--
+-- Conventions, all from @nyk/gpu so nothing has to be flipped:
+--
+--   world/view   right-handed, +Y up, looking down -Z
+--   clip         x, y in -1..1 with +Y up; z in 0..1 (Direct3D and Metal
+--                depth range, not OpenGL -1..1)
+--   front faces  counter-clockwise, which is what cull = "back" keeps
+
+local Matrix4 = {}
+
+-- Index of column `column`, row `row`, both 0-based.
+function Matrix4.at(column: number, row: number): number
+    return column * 4 + row + 1
+end
+
+local function at(column: number, row: number): number
+    return column * 4 + row + 1
+end
+
+function Matrix4.identity(): {number}
+    return {
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1
+    }
+end
+
+-- Column-vector sense: applying the result is applying `b` then `a`, so
+-- `projection * view * model` reads right to left.
+function Matrix4.multiply(a: {number}, b: {number}): {number}
+    local out = {}
+    for column = 0, 3 do
+        for row = 0, 3 do
+            -- Unrolled: a four-iteration inner loop costs more in overhead
+            -- than in arithmetic, and this runs for every product of every
+            -- frame.
+            out[at(column, row)] =
+                a[at(0, row)] * b[at(column, 0)] +
+                a[at(1, row)] * b[at(column, 1)] +
+                a[at(2, row)] * b[at(column, 2)] +
+                a[at(3, row)] * b[at(column, 3)]
+        end
+    end
+    return out
+end
+
+-- Right-handed perspective onto clip z in 0..1. `fovY` is in radians.
+--
+-- The far/near RATIO sets depth precision: 0.1 to 100 is a thousand to one
+-- and behaves, 0.001 to 10000 is ten million to one and z-fights on distant
+-- coplanar faces. If surfaces flicker far from the camera, raise `near`.
+function Matrix4.perspective(fovY: number, aspect: number, near: number, far: number): {number}
+    local h = 1 / math.tan(fovY / 2)
+    local range = far / (near - far)
+    return {
+        h / aspect, 0, 0, 0,
+        0, h, 0, 0,
+        0, 0, range, -1,
+        0, 0, range * near, 0
+    }
+end
+
+-- model = T * R * S. S is diagonal, so the product is just R with each
+-- column scaled; no matrix multiplication happens.
+--
+-- `size` is the full extent, not the half-extent, and the renderer's unit
+-- cube spans -0.5..0.5, so multiplying by size directly gives those extents.
+function Matrix4.fromTransform(cf: any, sx: number, sy: number, sz: number): {number}
+    return {
+        cf.R00 * sx, cf.R10 * sx, cf.R20 * sx, 0,
+        cf.R01 * sy, cf.R11 * sy, cf.R21 * sy, 0,
+        cf.R02 * sz, cf.R12 * sz, cf.R22 * sz, 0,
+        cf.X, cf.Y, cf.Z, 1
+    }
+end
+
+-- Normals do not transform by the model matrix. Squash a box flat along Y
+-- and its side faces stay vertical, but scaling their normals by
+-- (1, 0.1, 1) tips them towards the floor. The correct transform is the
+-- inverse transpose, and for us it is nearly free:
+--
+--   (R * S)^-T = R^-T * S^-T = R * S^-1
+--
+-- so it is the model matrix with each column scaled by the RECIPROCAL of
+-- the size. Guarded against a zero size, which would hand the shader an
+-- infinity.
+function Matrix4.normalFromTransform(cf: any, sx: number, sy: number, sz: number): {number}
+    local ix = sx != 0 and (1 / sx) or 0
+    local iy = sy != 0 and (1 / sy) or 0
+    local iz = sz != 0 and (1 / sz) or 0
+    return {
+        cf.R00 * ix, cf.R10 * ix, cf.R20 * ix, 0,
+        cf.R01 * iy, cf.R11 * iy, cf.R21 * iy, 0,
+        cf.R02 * iz, cf.R12 * iz, cf.R22 * iz, 0,
+        0, 0, 0, 1
+    }
+end
+
+-- The inverse of the camera's transform: moving the camera right is moving
+-- the world left.
+--
+-- A CFrame is a rigid motion, so the inverse is exact and cheap -- R^T, and
+-- -R^T * p for the translation. Khione never needs a general 4x4 inverse,
+-- which is both slow and a source of precision loss.
+function Matrix4.view(cf: any): {number}
+    local px, py, pz = cf.X, cf.Y, cf.Z
+    return {
+        -- Columns of R^T are the rows of R.
+        cf.R00, cf.R01, cf.R02, 0,
+        cf.R10, cf.R11, cf.R12, 0,
+        cf.R20, cf.R21, cf.R22, 0,
+        -(cf.R00 * px + cf.R10 * py + cf.R20 * pz),
+        -(cf.R01 * px + cf.R11 * py + cf.R21 * pz),
+        -(cf.R02 * px + cf.R12 * py + cf.R22 * pz),
+        1
+    }
+end
+
+-- f32 because that is what a WGSL mat4x4<f32> is. Neyuki numbers are f64,
+-- so this is the last possible moment the extra precision is dropped.
+function Matrix4.write(target: any, offset: number, m: {number}): ()
+    for i = 1, 16 do
+        buffer.writef32(target, offset + (i - 1) * 4, m[i])
+    end
+end
+
+return table.freeze(Matrix4)

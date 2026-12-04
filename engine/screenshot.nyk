@@ -1,0 +1,189 @@
+--!importall
+-- Writes RGBA pixels out as a PNG, so a frame can be looked at.
+--
+-- Written by hand because @nyk/ui decodes images but encodes none, and
+-- @neyuki/crypto has no CRC-32.
+--
+-- A PNG is a signature then chunks, each one its length, a four-letter
+-- type, its data and a CRC-32 of the type and data: IHDR, IDAT, IEND. The
+-- pixels go through DEFLATE stored blocks -- the mode that copies its input
+-- verbatim. That is valid PNG every decoder reads, in forty lines instead
+-- of several hundred, at the cost of a file the size of the raw pixels.
+--
+-- The checksum passes are a Neyuki loop over every byte, so a 1280x720
+-- frame takes a couple of seconds. This is a screenshot utility, not
+-- something to call in a draw loop.
+
+local Screenshot = {}
+
+-- Polynomial 0xedb88320: the usual one with its bits reversed, because PNG
+-- processes each byte least-significant bit first.
+local crcTable = nil
+
+local function buildCrcTable(): {number}
+    local table32 = {}
+    for i = 0, 255 do
+        local c = i
+        for _ = 1, 8 do
+            if bit.band(c, 1) == 1 then
+                c = bit.bxor(0xedb88320, bit.rshift(c, 1))
+            else
+                c = bit.rshift(c, 1)
+            end
+        end
+        table32[i] = c
+    end
+    return table32
+end
+
+local function crc32(bytes: any, offset: number, count: number): number
+    if crcTable == nil then crcTable = buildCrcTable() end
+    local lookup = crcTable
+    local c = 0xffffffff
+    for i = 0, count - 1 do
+        local index = bit.band(bit.bxor(c, buffer.readu8(bytes, offset + i)), 0xff)
+        c = bit.bxor(lookup[index], bit.rshift(c, 8))
+    end
+    return bit.bxor(c, 0xffffffff)
+end
+
+-- zlib's checksum, not PNG's: two running sums modulo 65521, the largest
+-- prime below 65536.
+local function adler32(bytes: any, offset: number, count: number): number
+    local a, b = 1, 0
+    for i = 0, count - 1 do
+        a = (a + buffer.readu8(bytes, offset + i)) % 65521
+        b = (b + a) % 65521
+    end
+    -- Both stay below 65521, so the packed value fits in 32 bits.
+    return b * 65536 + a
+end
+
+-- Every row is preceded by a filter byte; 0 means the bytes are the pixels.
+--
+-- Filters are what make a real PNG small -- each byte stored as the
+-- difference from its neighbour, turning gradients into runs of near-zero.
+-- With no compression after them there is nothing to gain.
+local function buildScanlines(pixels: any, width: number, height: number): any
+    local rowBytes = width * 4
+    local out = buffer.create(height * (rowBytes + 1))
+    for y = 0, height - 1 do
+        local target = y * (rowBytes + 1)
+        buffer.writeu8(out, target, 0)
+        buffer.copy(out, target + 1, pixels, y * rowBytes, rowBytes)
+    end
+    return out
+end
+
+local STORED_MAX = 65535
+
+-- A stored block is a 1-byte header (low bit set only on the last block,
+-- next two bits 00 for stored), then the length and its one-complement as
+-- 16-bit little-endian, then the bytes. The redundant complement is a
+-- sanity check from 1951 that decoders do verify.
+local function deflateStored(raw: any): any
+    local size = buffer.len(raw)
+    local blocks = math.max(1, math.ceil(size / STORED_MAX))
+    local out = buffer.create(2 + blocks * 5 + size + 4)
+
+    -- zlib header: deflate, 32 KiB window, no preset dictionary. The two
+    -- bytes together must be a multiple of 31, which 0x78 0x01 is.
+    buffer.writeu8(out, 0, 0x78)
+    buffer.writeu8(out, 1, 0x01)
+
+    local target = 2
+    local source = 0
+    for i = 1, blocks do
+        local length = math.min(STORED_MAX, size - source)
+        buffer.writeu8(out, target, i == blocks and 1 or 0)
+        buffer.writeu16(out, target + 1, length)
+        buffer.writeu16(out, target + 3, bit.band(bit.bnot(length), 0xffff))
+        buffer.copy(out, target + 5, raw, source, length)
+        target += 5 + length
+        source += length
+    end
+
+    -- Adler-32 of the uncompressed data, big-endian.
+    buffer.writeu32(out, target, adler32(raw, 0, size), true)
+    return out
+end
+
+local function writeChunk(out: any, offset: number, kind: string, data: any?, dataSize: number): number
+    buffer.writeu32(out, offset, dataSize, true)
+    buffer.writestring(out, offset + 4, kind)
+    if data != nil and dataSize > 0 then
+        buffer.copy(out, offset + 8, data, 0, dataSize)
+    end
+    -- The CRC covers the type and the data, but not the length.
+    buffer.writeu32(out, offset + 8 + dataSize, crc32(out, offset + 4, 4 + dataSize), true)
+    return offset + 12 + dataSize
+end
+
+-- `pixels` must hold width * height * 4 bytes, row by row from the top,
+-- which is what `frame:read()` returns.
+function Screenshot.encodePng(pixels: any, width: number, height: number): any
+    if type(width) != "number" or type(height) != "number" or width <= 0 or height <= 0 then
+        error("encodePng needs a positive width and height")
+    end
+    local expected = width * height * 4
+    if buffer.len(pixels) < expected then
+        error(string.format("encodePng needs %d bytes of RGBA for %dx%d, got %d",
+            expected, width, height, buffer.len(pixels)))
+    end
+
+    local compressed = deflateStored(buildScanlines(pixels, width, height))
+    local compressedSize = buffer.len(compressed)
+
+    local header = buffer.create(13)
+    buffer.writeu32(header, 0, width, true)
+    buffer.writeu32(header, 4, height, true)
+    buffer.writeu8(header, 8, 8)   -- bits per channel
+    buffer.writeu8(header, 9, 6)   -- colour type 6: truecolour with alpha
+    buffer.writeu8(header, 10, 0)  -- deflate, the only compression PNG has
+    buffer.writeu8(header, 11, 0)  -- filter method 0, the only one
+    buffer.writeu8(header, 12, 0)  -- not interlaced
+
+    local out = buffer.create(8 + (12 + 13) + (12 + compressedSize) + 12)
+    -- The high bit catches a transfer that stripped it, the "PNG" is
+    -- readable in a hex dump, and the CR/LF pair catches a transfer that
+    -- helpfully converted line endings.
+    buffer.writeu8(out, 0, 0x89)
+    buffer.writestring(out, 1, "PNG")
+    buffer.writeu8(out, 4, 0x0d)
+    buffer.writeu8(out, 5, 0x0a)
+    buffer.writeu8(out, 6, 0x1a)
+    buffer.writeu8(out, 7, 0x0a)
+
+    local offset = writeChunk(out, 8, "IHDR", header, 13)
+    offset = writeChunk(out, offset, "IDAT", compressed, compressedSize)
+    writeChunk(out, offset, "IEND", nil, 0)
+
+    return out
+end
+
+-- Saves the PNG base64-encoded, and returns the characters written.
+--
+-- Base64 because Neyuki cannot write binary files: `fs.write` and
+-- `io.write` both take a string, and a Neyuki string is text, so
+-- `buffer.tostring` on 256 bytes returns 512 characters -- every byte above
+-- 0x7f re-encoded as two bytes of UTF-8. Base64 survives the trip exactly.
+--
+--     certutil -decode shot.png.base64 shot.png     (Windows)
+--     base64 -d shot.png.base64 > shot.png          (macOS, Linux)
+function Screenshot.writePngBase64(path: string, pixels: any, width: number, height: number): number
+    if type(path) != "string" then error("writePngBase64 needs a path") end
+    local encoded = buffer.tobase64(Screenshot.encodePng(pixels, width, height))
+    fs.write(path, encoded)
+    return #encoded
+end
+
+-- Two lines once `fs.write` accepts a buffer. Until then it raises rather
+-- than writing a file that looks like a PNG and is not: a silently corrupt
+-- screenshot is worse than no screenshot.
+function Screenshot.writePng(path: string, pixels: any, width: number, height: number): number
+    error("Khione cannot write a PNG directly: Neyuki fs.write takes a string, " ..
+        "and a string is text, so the bytes would be mangled by UTF-8 encoding. " ..
+        "Use Screenshot.writePngBase64 and decode it, or add buffer support to fs.write.")
+end
+
+return table.freeze(Screenshot)

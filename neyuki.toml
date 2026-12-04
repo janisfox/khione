@@ -1,0 +1,11 @@
+[package]
+name = "@janis/khione"
+version = "0.2.0"
+description = "A Roblox-shaped 3D engine: a tree of Parts, a camera, a sun, and a ScreenGui HUD on top"
+entry = "main.nyk"
+keywords = ["gpu", "3d", "engine", "game", "gui"]
+
+[dependencies]
+"@nyk/gpu" = "^0.1.0"
+"@nyk/ui" = "^0.1.0"
+"@janis/frost" = "^0.1.0"

@@ -1,0 +1,664 @@
+--!importall
+-- The node type of the scene tree, and the small class system under it.
+--
+-- Everything in a Khione world is an Instance in one tree. There is no
+-- separate scene list to drift out of step, lifetime follows structure, and
+-- reparenting is the only operation needed to show, hide, group or move
+-- anything.
+--
+-- PROPERTIES ARE NOT PLAIN FIELDS. `part.Size = 3` has to be rejected and
+-- `part.Size = Vector3.new(1, 2, 3)` has to notify listeners, so assignment
+-- must be intercepted -- and Lua calls `__newindex` only for keys a table
+-- does not already have. So values live in `self._props` and `__index`
+-- reads them back. That indirection is the whole reason `_props` exists,
+-- and why the renderer reads it directly in its inner loop: one table
+-- lookup instead of a metamethod call.
+--
+-- UNKNOWN MEMBERS RAISE, on read and on write. A typo in a property name is
+-- otherwise invisible: the write succeeds, nothing happens on screen, and
+-- there is nothing to grep for. Scripts hang their own data on an instance
+-- with :SetAttribute.
+
+local Signal = require("@pkg/janis/khione/engine/signal")
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+local CFrame = require("@pkg/janis/khione/engine/cframe")
+local Color3 = require("@pkg/janis/khione/engine/color3")
+
+local Instance = {}
+
+local classes = {}
+
+-- A check returns the value to store or raises. Raising at the assignment
+-- is the point: otherwise a nil or a string reaches the renderer and fails
+-- as a driver error three layers down, with no hint of which line put it
+-- there.
+local checks = {}
+
+function checks.string(value: any, where: string): string
+    if type(value) != "string" then
+        error(where .. " expects a string, got " .. type(value))
+    end
+    return value
+end
+
+function checks.number(value: any, where: string): number
+    if type(value) != "number" then
+        error(where .. " expects a number, got " .. type(value))
+    end
+    -- A NaN in a matrix turns every vertex of the object into NaN, the GPU
+    -- discards those triangles, and the object vanishes with no error
+    -- anywhere. The setter is the only cheap place to catch it.
+    if value != value then
+        error(where .. " cannot be NaN")
+    end
+    return value
+end
+
+function checks.boolean(value: any, where: string): boolean
+    if type(value) != "boolean" then
+        error(where .. " expects a boolean, got " .. type(value))
+    end
+    return value
+end
+
+function checks.Vector3(value: any, where: string)
+    if not Vector3.is(value) then
+        error(where .. " expects a Vector3, got " .. type(value))
+    end
+    return value
+end
+
+function checks.CFrame(value: any, where: string)
+    if not CFrame.is(value) then
+        error(where .. " expects a CFrame, got " .. type(value))
+    end
+    return value
+end
+
+function checks.Color3(value: any, where: string)
+    if not Color3.is(value) then
+        error(where .. " expects a Color3, got " .. type(value))
+    end
+    return value
+end
+
+-- Clamped rather than rejected: a Transparency of 1.4 means "invisible" far
+-- more often than it means a mistake.
+function checks.range(low: number, high: number)
+    return function(value: any, where: string): number
+        return math.clamp(checks.number(value, where), low, high)
+    end
+end
+
+-- The error lists the alternatives, because the spelling is the first thing
+-- you want when you misspell an enum.
+function checks.enum(allowed: {string})
+    local set = {}
+    local list = ""
+    for i = 1, #allowed do
+        set[allowed[i]] = true
+        if i > 1 then list = list .. ", " end
+        list = list .. allowed[i]
+    end
+    return function(value: any, where: string): string
+        checks.string(value, where)
+        if not set[value] then
+            error(where .. " must be one of: " .. list .. " (got " .. value .. ")")
+        end
+        return value
+    end
+end
+
+Instance.checks = checks
+
+-- Fires a signal without creating it if nobody has touched it.
+--
+-- Engine code uses this rather than `instance.SomeSignal:Fire(...)`:
+-- reading the signal creates it, which would make every per-frame signal
+-- real on the first frame and then walk an empty list forever. Changed
+-- fires on every property write, and most instances have no listeners.
+function Instance.fire(instance: any, name: string, ...)
+    local signals = instance._signals
+    if signals == nil then return end
+    local signal = signals[name]
+    if signal == nil then return end
+    signal:Fire(...)
+end
+
+local fire = Instance.fire
+
+-- One metatable for every instance of every class: the class is a field on
+-- the instance, so __index and __newindex exist once and class lookup is a
+-- table hop.
+local mt = {}
+mt.__kind = "Instance"
+
+-- Underscore-prefixed keys are engine-internal and bypass the property
+-- system in both directions.
+--
+-- A table constructor does not create a key whose value is nil, so
+-- `_signals = nil` leaves no `_signals` key at all, and both a read and a
+-- write of it reach the metamethods -- where the property system would
+-- reject it as an unknown member. This rule is what lets those slots stay
+-- lazy, so an instance with no listeners allocates no signals.
+local function isInternal(key: any): boolean
+    return type(key) == "string" and string.sub(key, 1, 1) == "_"
+end
+
+mt.__index = function(self, key: string)
+    if isInternal(key) then return nil end
+
+    local class = self._class
+
+    -- Before the property table, because Parent is one half of a two-way
+    -- link rather than a stored value.
+    if key == "Parent" then return self._parent end
+    if key == "ClassName" then return class.name end
+
+    if class.properties[key] != nil then
+        return self._props[key]
+    end
+
+    -- Derived properties are computed from stored ones, so there is exactly
+    -- one place the truth lives and a second name for part of it.
+    local derived = class.derived[key]
+    if derived != nil then
+        return derived.get(self)
+    end
+
+    local method = class.methods[key]
+    if method != nil then return method end
+
+    if class.signals[key] then
+        local signals = self._signals
+        if signals == nil then
+            signals = {}
+            rawset(self, "_signals", signals)
+        end
+        local signal = signals[key]
+        if signal == nil then
+            signal = Signal.new(class.name .. "." .. key)
+            signals[key] = signal
+        end
+        return signal
+    end
+
+    -- Children by name, so `workspace.Baseplate` works. Last, so a child
+    -- called "Name" can never shadow the property.
+    local children = self._children
+    for i = 1, #children do
+        if children[i]._props.Name == key then return children[i] end
+    end
+
+    error(key .. " is not a valid member of " .. class.name ..
+        " \"" .. self._props.Name .. "\"")
+end
+
+mt.__newindex = function(self, key: string, value: any)
+    if isInternal(key) then
+        rawset(self, key, value)
+        return
+    end
+
+    local class = self._class
+
+    if key == "Parent" then
+        class.methods.SetParent(self, value)
+        return
+    end
+
+    if key == "ClassName" then
+        error("ClassName is read-only")
+    end
+
+    local derived = class.derived[key]
+    if derived != nil then
+        if derived.set == nil then
+            error(key .. " is read-only on " .. class.name)
+        end
+        -- The setter writes a real property through `self`, so validation
+        -- and Changed happen there, named after the stored property:
+        -- `part.Position = v` reports "CFrame" as what changed.
+        derived.set(self, value)
+        return
+    end
+
+    local spec = class.properties[key]
+    if spec == nil then
+        if class.methods[key] != nil or class.signals[key] then
+            error(key .. " is read-only on " .. class.name)
+        end
+        error(key .. " is not a valid member of " .. class.name ..
+            " \"" .. self._props.Name .. "\"" ..
+            " (use :SetAttribute for your own data)")
+    end
+
+    local checked = spec.check(value, class.name .. "." .. key)
+    local previous = self._props[key]
+    -- Scripts reassign the same value constantly, and a Changed storm from
+    -- that is both slow and misleading.
+    if checked == previous then return end
+
+    self._props[key] = checked
+    fire(self, "Changed", key)
+end
+
+mt.__tostring = function(self)
+    return self._class.name .. " \"" .. self._props.Name .. "\""
+end
+
+-- Inheritance is flattened once, here. Walking a chain on every property
+-- access would put a loop in the hottest path in the engine, and classes
+-- never change after startup.
+function Instance.defineClass(definition: {any})
+    local name = checks.string(definition.name, "class name")
+    if classes[name] != nil then
+        error("class " .. name .. " is already defined")
+    end
+
+    local super = nil
+    if definition.super != nil then
+        super = classes[definition.super]
+        if super == nil then
+            error("class " .. name .. " extends unknown class " .. definition.super)
+        end
+    end
+
+    local class = {
+        name = name,
+        super = super,
+        properties = {},
+        derived = {},
+        methods = {},
+        signals = {},
+        -- A set, so IsA is one lookup instead of a walk.
+        ancestry = {},
+        -- Run root-class-first after the defaults are in place, for classes
+        -- that build something rather than just declare it.
+        --
+        -- A list rather than one overridable function, so a subclass does
+        -- not have to repeat what its parent sets up. Khione hit this at
+        -- once: `Game` extends `DataModel` only to add a window, and a
+        -- single init left it with no Workspace and no services.
+        inits = {}
+    }
+
+    if super != nil then
+        for key, value in super.properties do class.properties[key] = value end
+        for key, value in super.derived do class.derived[key] = value end
+        for key, value in super.methods do class.methods[key] = value end
+        for key, value in super.signals do class.signals[key] = value end
+        for key, value in super.ancestry do class.ancestry[key] = value end
+        for i = 1, #super.inits do class.inits[i] = super.inits[i] end
+    end
+
+    class.ancestry[name] = true
+
+    if definition.init != nil then
+        if type(definition.init) != "function" then
+            error("class " .. name .. " init must be a function")
+        end
+        table.insert(class.inits, definition.init)
+    end
+
+    if definition.properties != nil then
+        for key, spec in definition.properties do
+            if type(spec.check) != "function" then
+                error("property " .. name .. "." .. key .. " needs a check function")
+            end
+            class.properties[key] = spec
+        end
+    end
+
+    if definition.derived != nil then
+        for key, spec in definition.derived do
+            if type(spec.get) != "function" then
+                error("derived property " .. name .. "." .. key .. " needs a get function")
+            end
+            class.derived[key] = spec
+        end
+    end
+
+    if definition.methods != nil then
+        for key, fn in definition.methods do class.methods[key] = fn end
+    end
+
+    if definition.signals != nil then
+        for i = 1, #definition.signals do class.signals[definition.signals[i]] = true end
+    end
+
+    classes[name] = class
+    return class
+end
+
+function Instance.isClass(name: string): boolean
+    return classes[name] != nil
+end
+
+function Instance.is(value: any): boolean
+    if type(value) != "table" then return false end
+    local meta = getmetatable(value)
+    return meta != nil and meta.__kind == "Instance"
+end
+
+-- Parent is applied LAST, whatever order the table is written in. Lua table
+-- iteration order is undefined, so otherwise a ChildAdded listener could
+-- see a part that still had its default size and colour.
+function Instance.new(className: string, properties: {any}?)
+    local class = classes[checks.string(className, "Instance.new")]
+    if class == nil then
+        error("unknown class: " .. className)
+    end
+
+    local self = setmetatable({
+        _class = class,
+        _props = {},
+        _children = {},
+        _parent = nil,
+        _signals = nil,
+        _attributes = nil,
+        _destroyed = false
+    }, mt)
+
+    -- Copied in directly rather than assigned through __newindex: a default
+    -- is already valid, and the setter would fire Changed for an object
+    -- nobody can have a reference to yet.
+    for key, spec in class.properties do
+        self._props[key] = spec.default
+    end
+    self._props.Name = self._props.Name ?? class.name
+
+    local inits = class.inits
+    for i = 1, #inits do
+        inits[i](self)
+    end
+
+    if properties != nil then
+        local parent = nil
+        for key, value in properties do
+            if key == "Parent" then
+                parent = value
+            else
+                self[key] = value
+            end
+        end
+        if parent != nil then
+            self.Parent = parent
+        end
+    end
+
+    return self
+end
+
+local methods = {}
+
+-- The one structural operation, so every invariant of the tree is enforced
+-- here and nowhere else.
+function methods.SetParent(self, newParent: any?)
+    if newParent != nil and not Instance.is(newParent) then
+        error("Parent expects an Instance or nil, got " .. type(newParent))
+    end
+
+    if self._destroyed and newParent != nil then
+        error("cannot reparent " .. tostring(self) .. ": it has been destroyed")
+    end
+
+    if newParent == self then
+        error(tostring(self) .. " cannot be its own parent")
+    end
+
+    -- A cycle would make the tree a graph: GetDescendants would never
+    -- return and the renderer would walk forever. Climbing from the
+    -- proposed parent costs the depth of the tree, not its size.
+    if newParent != nil then
+        local ancestor = newParent._parent
+        while ancestor != nil do
+            if ancestor == self then
+                error(tostring(self) .. " cannot be a descendant of itself")
+            end
+            ancestor = ancestor._parent
+        end
+    end
+
+    local oldParent = self._parent
+    if oldParent == newParent then return end
+
+    if oldParent != nil then
+        local siblings = oldParent._children
+        for i = 1, #siblings do
+            if siblings[i] == self then
+                table.remove(siblings, i)
+                break
+            end
+        end
+    end
+
+    rawset(self, "_parent", newParent)
+
+    if newParent != nil then
+        table.insert(newParent._children, self)
+    end
+
+    -- The link is fully in place before anything is told about it, so a
+    -- ChildAdded handler can walk the tree and see the truth.
+    if oldParent != nil then
+        fire(oldParent, "ChildRemoved", self)
+    end
+    if newParent != nil then
+        fire(newParent, "ChildAdded", self)
+    end
+    fire(self, "Changed", "Parent")
+
+    -- Reaches the whole subtree: moving a group changes the ancestry of
+    -- everything inside it, not just the node that moved.
+    local function notify(node)
+        fire(node, "AncestryChanged", node, node._parent)
+        local children = node._children
+        for i = 1, #children do notify(children[i]) end
+    end
+    notify(self)
+end
+
+-- A copy. The real array would let a caller corrupt the tree, and would
+-- break any loop that reparents while iterating.
+function methods.GetChildren(self): {any}
+    local out = {}
+    local children = self._children
+    for i = 1, #children do out[i] = children[i] end
+    return out
+end
+
+-- Depth first, parents before their children.
+function methods.GetDescendants(self): {any}
+    local out = {}
+    local function walk(node)
+        local children = node._children
+        for i = 1, #children do
+            table.insert(out, children[i])
+            walk(children[i])
+        end
+    end
+    walk(self)
+    return out
+end
+
+-- Returns nil rather than raising: this asks "is there one?", where
+-- `instance.Name` asserts "there is one".
+function methods.FindFirstChild(self, name: string, recursive: boolean?)
+    checks.string(name, "FindFirstChild")
+    local children = self._children
+    for i = 1, #children do
+        if children[i]._props.Name == name then return children[i] end
+    end
+
+    if recursive then
+        for i = 1, #children do
+            local found = methods.FindFirstChild(children[i], name, true)
+            if found != nil then return found end
+        end
+    end
+
+    return nil
+end
+
+function methods.FindFirstChildOfClass(self, className: string)
+    checks.string(className, "FindFirstChildOfClass")
+    local children = self._children
+    for i = 1, #children do
+        if children[i]._class.name == className then return children[i] end
+    end
+    return nil
+end
+
+-- Matches subclasses, so this finds a Part for "BasePart". Use it when you
+-- care what a thing can do, not what it is.
+function methods.FindFirstChildWhichIsA(self, className: string)
+    checks.string(className, "FindFirstChildWhichIsA")
+    local children = self._children
+    for i = 1, #children do
+        if children[i]._class.ancestry[className] then return children[i] end
+    end
+    return nil
+end
+
+function methods.FindFirstAncestorOfClass(self, className: string)
+    checks.string(className, "FindFirstAncestorOfClass")
+    local ancestor = self._parent
+    while ancestor != nil do
+        if ancestor._class.name == className then return ancestor end
+        ancestor = ancestor._parent
+    end
+    return nil
+end
+
+function methods.FindFirstAncestorWhichIsA(self, className: string)
+    checks.string(className, "FindFirstAncestorWhichIsA")
+    local ancestor = self._parent
+    while ancestor != nil do
+        if ancestor._class.ancestry[className] then return ancestor end
+        ancestor = ancestor._parent
+    end
+    return nil
+end
+
+-- One set lookup, because `ancestry` was flattened at definition time.
+function methods.IsA(self, className: string): boolean
+    checks.string(className, "IsA")
+    return self._class.ancestry[className] == true
+end
+
+function methods.IsDescendantOf(self, other: any): boolean
+    local ancestor = self._parent
+    while ancestor != nil do
+        if ancestor == other then return true end
+        ancestor = ancestor._parent
+    end
+    return false
+end
+
+function methods.GetFullName(self): string
+    local parts = { self._props.Name }
+    local ancestor = self._parent
+    while ancestor != nil do
+        table.insert(parts, 1, ancestor._props.Name)
+        ancestor = ancestor._parent
+    end
+    return table.concat(parts, ".")
+end
+
+-- Depth first, children before parents, so a Destroying handler on a parent
+-- still sees a consistent subtree. Afterwards the instance is locked:
+-- reparenting it raises, which stops a destroyed part quietly coming back
+-- because something still held a reference.
+function methods.Destroy(self)
+    if self._destroyed then return end
+
+    fire(self, "Destroying", self)
+
+    local children = methods.GetChildren(self)
+    for i = 1, #children do
+        methods.Destroy(children[i])
+    end
+
+    methods.SetParent(self, nil)
+    rawset(self, "_destroyed", true)
+
+    local signals = self._signals
+    if signals != nil then
+        for _, signal in signals do
+            signal:DisconnectAll()
+        end
+    end
+end
+
+function methods.ClearAllChildren(self)
+    local children = methods.GetChildren(self)
+    for i = 1, #children do
+        methods.Destroy(children[i])
+    end
+end
+
+-- A deep copy with no Parent, so it is invisible until placed.
+--
+-- Property values are copied by reference, which is safe precisely because
+-- Vector3, CFrame and Color3 are frozen. A mutable property type would have
+-- to teach this function about itself.
+function methods.Clone(self)
+    local copy = Instance.new(self._class.name)
+    for key, value in self._props do
+        copy._props[key] = value
+    end
+    if self._attributes != nil then
+        local attributes = {}
+        for key, value in self._attributes do attributes[key] = value end
+        rawset(copy, "_attributes", attributes)
+    end
+    local children = self._children
+    for i = 1, #children do
+        methods.SetParent(methods.Clone(children[i]), copy)
+    end
+    return copy
+end
+
+-- The sanctioned place for script data, which is what lets unknown property
+-- names stay an error: `part.Health = 100` is a typo trap,
+-- `part:SetAttribute("Health", 100)` is a statement of intent.
+function methods.SetAttribute(self, name: string, value: any)
+    checks.string(name, "SetAttribute")
+    local attributes = self._attributes
+    if attributes == nil then
+        attributes = {}
+        rawset(self, "_attributes", attributes)
+    end
+    if attributes[name] == value then return end
+    attributes[name] = value
+    fire(self, "AttributeChanged", name)
+end
+
+function methods.GetAttribute(self, name: string): any
+    checks.string(name, "GetAttribute")
+    if self._attributes == nil then return nil end
+    return self._attributes[name]
+end
+
+function methods.GetAttributes(self): {any}
+    local out = {}
+    if self._attributes != nil then
+        for key, value in self._attributes do out[key] = value end
+    end
+    return out
+end
+
+Instance.defineClass({
+    name = "Instance",
+    properties = {
+        Name = { default = nil, check = checks.string }
+    },
+    methods = methods,
+    signals = {
+        "Changed", "ChildAdded", "ChildRemoved",
+        "AncestryChanged", "Destroying", "AttributeChanged"
+    }
+})
+
+return table.freeze(Instance)

@@ -1,0 +1,78 @@
+--!importall
+-- Numeric checks for the value-type layer. Run with:
+--     neyuki run engine/_test_math.nyk
+--
+-- These are not decoration. Every one of them is a mistake that is nearly
+-- invisible once it reaches the GPU: a left-handed cross product, a NaN out
+-- of a zero-length Unit, a transposed matrix. On screen they all look like
+-- "the cube is wrong somehow".
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+local Color3 = require("@pkg/janis/khione/engine/color3")
+
+local failures = 0
+local checks = 0
+
+function check(name: string, ok: boolean, detail: string?)
+    checks += 1
+    if ok then
+        print("  ok   " .. name)
+    else
+        failures += 1
+        print("  FAIL " .. name .. (detail != nil and ("  -> " .. detail) or ""))
+    end
+end
+
+function near(a: number, b: number): boolean
+    return math.abs(a - b) < 1e-6
+end
+
+print("Vector3")
+local a = Vector3.new(1, 2, 3)
+local b = Vector3.new(4, 5, 6)
+
+check("constructor defaults to zero", Vector3.new() == Vector3.zero)
+check("is() accepts a Vector3", Vector3.is(a))
+check("is() rejects a plain table", not Vector3.is({ X = 1, Y = 2, Z = 3 }))
+check("add", a + b == Vector3.new(5, 7, 9), tostring(a + b))
+check("sub", b - a == Vector3.new(3, 3, 3), tostring(b - a))
+check("scalar mul", a * 2 == Vector3.new(2, 4, 6), tostring(a * 2))
+check("scalar mul, left operand", 2 * a == Vector3.new(2, 4, 6), tostring(2 * a))
+check("componentwise mul", a * b == Vector3.new(4, 10, 18), tostring(a * b))
+check("scalar div", b / 2 == Vector3.new(2, 2.5, 3), tostring(b / 2))
+check("negate", -a == Vector3.new(-1, -2, -3), tostring(-a))
+check("dot", a:Dot(b) == 32, tostring(a:Dot(b)))
+check("cross is right-handed", Vector3.xAxis:Cross(Vector3.yAxis) == Vector3.zAxis,
+    tostring(Vector3.xAxis:Cross(Vector3.yAxis)))
+check("cross anticommutes", Vector3.yAxis:Cross(Vector3.xAxis) == -Vector3.zAxis)
+check("magnitude", near(Vector3.new(3, 4, 0).Magnitude, 5),
+    tostring(Vector3.new(3, 4, 0).Magnitude))
+check("unit has length 1", near(a.Unit.Magnitude, 1), tostring(a.Unit.Magnitude))
+check("unit of zero is zero, not NaN", Vector3.zero.Unit == Vector3.zero)
+check("lerp midpoint", a:Lerp(b, 0.5) == Vector3.new(2.5, 3.5, 4.5), tostring(a:Lerp(b, 0.5)))
+check("angle between perpendicular axes", near(Vector3.xAxis:Angle(Vector3.yAxis), math.pi / 2),
+    tostring(Vector3.xAxis:Angle(Vector3.yAxis)))
+check("angle with itself is 0", near(Vector3.xAxis:Angle(Vector3.xAxis), 0))
+check("fuzzyEq tolerates drift", Vector3.new(1, 0, 0):FuzzyEq(Vector3.new(1 + 1e-9, 0, 0)))
+check("min/max", Vector3.new(1, 9, 3):Min(Vector3.new(5, 2, 3)) == Vector3.new(1, 2, 3))
+check("tostring", tostring(a) == "1, 2, 3", tostring(a))
+check("assignment is rejected", not pcall(function() a.X = 99 end))
+check("assignment left the value alone", a.X == 1, tostring(a.X))
+check("colour assignment is rejected", not pcall(function() Color3.white.R = 0 end))
+
+print("Color3")
+check("fromRGB", Color3.fromRGB(255, 0, 128) == Color3.new(1, 0, 128 / 255))
+check("fromHex long", Color3.fromHex("#ff8000") == Color3.fromRGB(255, 128, 0))
+check("fromHex short doubles digits", Color3.fromHex("#4af") == Color3.fromRGB(0x44, 0xaa, 0xff),
+    tostring(Color3.fromHex("#4af")))
+check("fromHex without hash", Color3.fromHex("ff8000") == Color3.fromRGB(255, 128, 0))
+check("fromHex rejects junk", not pcall(function() return Color3.fromHex("#xyz") end))
+check("toHex round-trips", Color3.fromHex("#3e8ed0"):ToHex() == "#3e8ed0",
+    Color3.fromHex("#3e8ed0"):ToHex())
+check("toHex clamps out of range", (Color3.white * 4):ToHex() == "#ffffff")
+check("hsv red", Color3.fromHSV(0, 1, 1) == Color3.new(1, 0, 0), tostring(Color3.fromHSV(0, 1, 1)))
+check("hsv grey has no hue", Color3.fromHSV(0.3, 0, 0.5) == Color3.new(0.5, 0.5, 0.5))
+check("lerp", Color3.black:Lerp(Color3.white, 0.25) == Color3.new(0.25, 0.25, 0.25))
+
+print("")
+print(string.format("%d checks, %d failures", checks, failures))
+if failures > 0 then error("value-type tests failed") end

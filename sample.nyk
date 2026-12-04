@@ -7,23 +7,42 @@ local win = ui.open({
 })
 
 local cube = {
-    size = {
-        X = 255,
-        Y = 255,
-        Z = 255
-    },
-    rotation = {
-        X = 0,
-        Y = 0,
-        Z = 0
-    }
+    size = { X = 255, Y = 255, Z = 255 },
+    rotation = { X = 0, Y = 0, Z = 0 },      -- degrees
+    spin = { X = 30, Y = 50, Z = 20 },       -- degrees per second
 }
 
-task.spawn(function()
-    while task.wait(.1) do
-        cube.rotation.X += 5
-    end
-end)
+-- unit cube corners
+local verts = {
+    {-1, -1, -1}, { 1, -1, -1}, { 1,  1, -1}, {-1,  1, -1},
+    {-1, -1,  1}, { 1, -1,  1}, { 1,  1,  1}, {-1,  1,  1},
+}
+
+-- quads + outward normals
+local faces = {
+    { idx = {1, 2, 3, 4}, n = { 0,  0, -1} },
+    { idx = {5, 6, 7, 8}, n = { 0,  0,  1} },
+    { idx = {1, 2, 6, 5}, n = { 0, -1,  0} },
+    { idx = {4, 3, 7, 8}, n = { 0,  1,  0} },
+    { idx = {1, 4, 8, 5}, n = {-1,  0,  0} },
+    { idx = {2, 3, 7, 6}, n = { 1,  0,  0} },
+}
+
+local function rotate(x, y, z, rx, ry, rz)
+    -- around X
+    local c, s = math.cos(rx), math.sin(rx)
+    y, z = y * c - z * s, y * s + z * c
+
+    -- around Y
+    c, s = math.cos(ry), math.sin(ry)
+    x, z = x * c + z * s, -x * s + z * c
+
+    -- around Z
+    c, s = math.cos(rz), math.sin(rz)
+    x, y = x * c - y * s, x * s + y * c
+
+    return x, y, z
+end
 
 ui.run(function(events: {Event}, dt: number)
     for _, event in events do
@@ -33,48 +52,49 @@ ui.run(function(events: {Event}, dt: number)
         end
     end
 
+    cube.rotation.X += cube.spin.X * dt
+    cube.rotation.Y += cube.spin.Y * dt
+    cube.rotation.Z += cube.spin.Z * dt
+
     win:clear("#0f0f0f")
 
-    local bg = "#ffffff"
     local border = "#8f8f8f"
 
     local sx, sy = win.size()
     local cx, cy = sx/2, sy/2
 
-    local csx2, csy2 = cube.size.X/2, cube.size.Y/2
+    local rx = math.rad(cube.rotation.X)
+    local ry = math.rad(cube.rotation.Y)
+    local rz = math.rad(cube.rotation.Z)
 
-    do
-        local theta = math.rad(cube.rotation.X)
-        local r = csx2 * math.sqrt(2)
+    local hx, hy, hz = cube.size.X/2, cube.size.Y/2, cube.size.Z/2
 
-        local hidden, minDepth = nil, math.huge
-        for k = 0, 3 do
-            local d = math.cos(theta + math.pi/4 + k * math.pi/2)
-            if d < minDepth then
-                hidden, minDepth = k, d
-            end
-        end
+    -- project vertices
+    local proj = {}
+    for i, v in verts do
+        local x, y, z = rotate(v[1] * hx, v[2] * hy, v[3] * hz, rx, ry, rz)
+        proj[i] = { cx + x, cy + y }
+    end
 
-        for k = 0, 3 do
-            if k ~= hidden then
-                local x = cx + r * math.sin(theta + math.pi/4 + k * math.pi/2)
-                win:line(x, cy - csy2, x, cy + csy2, border)
+    -- draw edges of camera-facing faces (viewer looks down +z)
+    local drawn = {}
+    for _, f in faces do
+        local _, _, nz = rotate(f.n[1], f.n[2], f.n[3], rx, ry, rz)
+        if nz < 0 then
+            for k = 1, 4 do
+                local a = f.idx[k]
+                local b = f.idx[(k % 4) + 1]
+                local key = math.min(a, b) * 16 + math.max(a, b)
+                if not drawn[key] then
+                    drawn[key] = true
+                    local pa, pb = proj[a], proj[b]
+                    win:line(pa[1], pa[2], pb[1], pb[2], border)
+                end
             end
         end
     end
 
-    -- y lines (top & bottom)
-    do
-        local theta = math.rad(cube.rotation.X)
-        local r = csx2 * math.sqrt(2)
-        local phi = theta + math.pi/4
-
-        local halfW = r * math.max(math.abs(math.sin(phi)), math.abs(math.cos(phi)))
-
-        local yTop, yBot = cy - csy2, cy + csy2
-        win:line(cx - halfW, yTop, cx + halfW, yTop, border)
-        win:line(cx - halfW, yBot, cx + halfW, yBot, border)
-    end
+    win:text(20, 20, "FPS: "..math.floor(1/dt), {color = "#ffffff"})
 
     win:present()
 end)

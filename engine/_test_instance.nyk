@@ -1,0 +1,261 @@
+--!importall
+-- Checks for Signal and the Instance tree. Run with:
+--     neyuki run engine/_test_instance.nyk
+--
+-- One line of expected noise: the error-isolation check deliberately raises
+-- inside a handler, so a "khione: error in Signal(...)" line is printed on
+-- purpose partway through.
+local Signal = require("engine/signal")
+local Instance = require("engine/instance")
+local Vector3 = require("engine/vector3")
+
+local failures = 0
+local checks = 0
+
+function check(name: string, ok: boolean, detail: string?)
+    checks += 1
+    if ok then
+        print("  ok   " .. name)
+    else
+        failures += 1
+        print("  FAIL " .. name .. (detail != nil and ("  -> " .. detail) or ""))
+    end
+end
+
+print("Signal")
+local signal = Signal.new("test")
+local seen = {}
+local connection = signal:Connect(function(value) table.insert(seen, value) end)
+signal:Fire("a")
+signal:Fire("b")
+check("handler receives fires", #seen == 2 and seen[1] == "a" and seen[2] == "b")
+check("connection reports connected", connection.Connected)
+check("connection count", signal:ConnectionCount() == 1)
+
+connection:Disconnect()
+signal:Fire("c")
+check("disconnected handler stops firing", #seen == 2)
+check("connection reports disconnected", not connection.Connected)
+check("double disconnect is not an error", pcall(function() connection:Disconnect() end))
+check("count drops to zero", signal:ConnectionCount() == 0)
+
+local onceCount = 0
+signal:Once(function() onceCount += 1 end)
+signal:Fire()
+signal:Fire()
+check("Once fires exactly once", onceCount == 1, tostring(onceCount))
+check("Once leaves no connection behind", signal:ConnectionCount() == 0)
+
+-- A handler that disconnects a later one, mid-walk. With an array-based
+-- implementation this is where a stale index calls a dead handler.
+local order = {}
+local second = nil
+local multi = Signal.new("multi")
+multi:Connect(function() table.insert(order, "first") end)
+second = multi:Connect(function() table.insert(order, "second") end)
+multi:Connect(function()
+    table.insert(order, "third")
+    second:Disconnect()
+end)
+multi:Fire()
+check("a handler can disconnect another mid-fire",
+    #order == 2 and order[2] != "second", table.concat(order, ","))
+
+local isolated = Signal.new("isolated")
+local after = false
+isolated:Connect(function() after = true end)
+isolated:Connect(function() error("deliberate") end)
+isolated:Fire()
+check("an erroring handler does not stop the others", after)
+
+local allGone = Signal.new("all")
+allGone:Connect(function() end)
+allGone:Connect(function() end)
+allGone:DisconnectAll()
+check("DisconnectAll clears everything", allGone:ConnectionCount() == 0)
+check("Connect rejects a non-function", not pcall(function() allGone:Connect(42) end))
+
+print("Class definition")
+Instance.defineClass({
+    name = "Thing",
+    super = "Instance",
+    properties = {
+        Size = { default = Vector3.new(1, 1, 1), check = Instance.checks.Vector3 },
+        Label = { default = "", check = Instance.checks.string },
+        Weight = { default = 1, check = Instance.checks.number },
+        Alpha = { default = 0, check = Instance.checks.range(0, 1) },
+        Mode = { default = "soft", check = Instance.checks.enum({ "soft", "hard" }) }
+    }
+})
+Instance.defineClass({ name = "SubThing", super = "Thing" })
+
+-- Initialisers have to CHAIN, not be overridden: a subclass that adds one
+-- field must still get everything its parent builds. Khione depends on this
+-- -- `Game` extends `DataModel` only to attach a window, and without
+-- chaining it would silently have no Workspace and no services.
+Instance.defineClass({
+    name = "BuiltBase",
+    super = "Instance",
+    init = function(self)
+        Instance.new("Thing", { Name = "FromBase", Parent = self })
+    end
+})
+Instance.defineClass({
+    name = "BuiltDerived",
+    super = "BuiltBase",
+    init = function(self)
+        Instance.new("Thing", { Name = "FromDerived", Parent = self })
+    end
+})
+local built = Instance.new("BuiltDerived")
+check("a subclass inherits its parent initialiser",
+    built:FindFirstChild("FromBase") != nil)
+check("a subclass still runs its own initialiser",
+    built:FindFirstChild("FromDerived") != nil)
+check("the parent initialiser runs first",
+    built:GetChildren()[1].Name == "FromBase", built:GetChildren()[1].Name)
+check("a class with no initialiser still inherits one",
+    Instance.new("BuiltBase"):FindFirstChild("FromBase") != nil)
+
+check("isClass finds a defined class", Instance.isClass("Thing"))
+check("isClass rejects an undefined one", not Instance.isClass("Nope"))
+check("redefining a class is an error",
+    not pcall(function() Instance.defineClass({ name = "Thing" }) end))
+check("extending an unknown class is an error",
+    not pcall(function() Instance.defineClass({ name = "Bad", super = "Ghost" }) end))
+
+print("Instance properties")
+local thing = Instance.new("Thing")
+check("Name defaults to the class name", thing.Name == "Thing", thing.Name)
+check("ClassName", thing.ClassName == "Thing")
+check("property default", thing.Size == Vector3.new(1, 1, 1))
+check("is() accepts an instance", Instance.is(thing))
+check("Instance.new rejects an unknown class",
+    not pcall(function() return Instance.new("Ghost") end))
+
+thing.Size = Vector3.new(2, 3, 4)
+check("property assignment", thing.Size == Vector3.new(2, 3, 4))
+check("wrong type is rejected", not pcall(function() thing.Size = 5 end))
+check("rejection leaves the old value", thing.Size == Vector3.new(2, 3, 4))
+check("NaN is rejected", not pcall(function() thing.Weight = 0 / 0 end))
+check("range clamps instead of rejecting",
+    (function() thing.Alpha = 1.7 return thing.Alpha == 1 end)())
+check("enum accepts a listed value", pcall(function() thing.Mode = "hard" end))
+check("enum rejects an unlisted value", not pcall(function() thing.Mode = "medium" end))
+check("unknown property read raises", not pcall(function() return thing.Siz end))
+check("unknown property write raises", not pcall(function() thing.Siz = 1 end))
+check("ClassName is read-only", not pcall(function() thing.ClassName = "Other" end))
+check("a method is read-only", not pcall(function() thing.Destroy = 1 end))
+
+local changed = {}
+thing.Changed:Connect(function(property) table.insert(changed, property) end)
+thing.Label = "hello"
+check("Changed reports the property name", #changed == 1 and changed[1] == "Label",
+    table.concat(changed, ","))
+thing.Label = "hello"
+check("assigning the same value fires nothing", #changed == 1, tostring(#changed))
+
+print("Instance tree")
+local root = Instance.new("Thing", { Name = "Root" })
+local child = Instance.new("Thing", { Name = "Child", Parent = root })
+check("Parent in the constructor attaches", child.Parent == root)
+check("the parent has the child", #root:GetChildren() == 1)
+check("child reachable by name", root.Child == child)
+check("missing child by name raises", not pcall(function() return root.Nothing end))
+check("FindFirstChild returns nil instead", root:FindFirstChild("Nothing") == nil)
+check("GetChildren is a copy",
+    (function()
+        local list = root:GetChildren()
+        table.remove(list, 1)
+        return #root:GetChildren() == 1
+    end)())
+
+-- Parent must be applied last whatever the table order, so listeners never
+-- see a half-built object.
+local sawSize = nil
+root.ChildAdded:Connect(function(added) sawSize = added.Size end)
+Instance.new("Thing", { Parent = root, Size = Vector3.new(9, 9, 9), Name = "Late" })
+check("ChildAdded sees a fully configured child", sawSize == Vector3.new(9, 9, 9),
+    tostring(sawSize))
+
+local removed = nil
+root.ChildRemoved:Connect(function(gone) removed = gone end)
+local other = Instance.new("Thing", { Name = "Other" })
+child.Parent = other
+check("reparenting fires ChildRemoved", removed == child)
+check("reparenting detaches from the old parent", root:FindFirstChild("Child") == nil)
+check("reparenting attaches to the new parent", other:FindFirstChild("Child") == child)
+
+check("an instance cannot parent itself", not pcall(function() root.Parent = root end))
+check("a cycle is rejected", not pcall(function() other.Parent = child end))
+check("Parent rejects a non-instance", not pcall(function() root.Parent = "nope" end))
+check("Parent accepts nil", pcall(function() other.Parent = nil end))
+
+print("Instance queries")
+local a = Instance.new("Thing", { Name = "A" })
+local b = Instance.new("SubThing", { Name = "B", Parent = a })
+local c = Instance.new("Thing", { Name = "C", Parent = b })
+check("GetDescendants finds the whole subtree", #a:GetDescendants() == 2)
+check("GetDescendants is parents before children",
+    a:GetDescendants()[1] == b and a:GetDescendants()[2] == c)
+check("FindFirstChild is shallow by default", a:FindFirstChild("C") == nil)
+check("FindFirstChild recursive finds it", a:FindFirstChild("C", true) == c)
+check("FindFirstChildOfClass is exact", a:FindFirstChildOfClass("Thing") == nil)
+check("FindFirstChildWhichIsA matches subclasses", a:FindFirstChildWhichIsA("Thing") == b)
+check("IsA matches own class", b:IsA("SubThing"))
+check("IsA matches the superclass", b:IsA("Thing"))
+check("IsA matches the root class", b:IsA("Instance"))
+check("IsA rejects an unrelated class", not b:IsA("Camera"))
+check("IsDescendantOf", c:IsDescendantOf(a))
+check("IsDescendantOf is not reflexive", not a:IsDescendantOf(a))
+check("FindFirstAncestorOfClass", c:FindFirstAncestorOfClass("SubThing") == b)
+check("FindFirstAncestorWhichIsA", c:FindFirstAncestorWhichIsA("Thing") == b)
+check("GetFullName", c:GetFullName() == "A.B.C", c:GetFullName())
+
+print("Instance attributes")
+a:SetAttribute("Health", 100)
+check("attribute round-trips", a:GetAttribute("Health") == 100)
+check("missing attribute is nil", a:GetAttribute("Mana") == nil)
+local attributeChanges = 0
+a.AttributeChanged:Connect(function() attributeChanges += 1 end)
+a:SetAttribute("Health", 50)
+a:SetAttribute("Health", 50)
+check("AttributeChanged fires only on a real change", attributeChanges == 1,
+    tostring(attributeChanges))
+
+print("Instance clone and destroy")
+local original = Instance.new("Thing", { Name = "Original", Size = Vector3.new(5, 5, 5) })
+Instance.new("Thing", { Name = "Inner", Parent = original })
+original:SetAttribute("Tag", "x")
+local clone = original:Clone()
+check("clone copies properties", clone.Size == Vector3.new(5, 5, 5))
+check("clone copies attributes", clone:GetAttribute("Tag") == "x")
+check("clone copies children", clone:FindFirstChild("Inner") != nil)
+check("clone children are new objects", clone.Inner != original.Inner)
+check("clone has no parent", clone.Parent == nil)
+
+local parent = Instance.new("Thing", { Name = "Parent" })
+local doomed = Instance.new("Thing", { Name = "Doomed", Parent = parent })
+local grandchild = Instance.new("Thing", { Name = "Grandchild", Parent = doomed })
+local destroying = {}
+doomed.Destroying:Connect(function(self) table.insert(destroying, self.Name) end)
+grandchild.Destroying:Connect(function(self) table.insert(destroying, self.Name) end)
+doomed:Destroy()
+check("Destroying fires parents before children",
+    destroying[1] == "Doomed" and destroying[2] == "Grandchild", table.concat(destroying, ","))
+check("destroy detaches from the parent", parent:FindFirstChild("Doomed") == nil)
+check("destroy empties the subtree", #doomed:GetChildren() == 0)
+check("a destroyed instance cannot be reparented",
+    not pcall(function() doomed.Parent = parent end))
+check("destroy twice is not an error", pcall(function() doomed:Destroy() end))
+check("destroy drops listeners", doomed.Destroying:ConnectionCount() == 0)
+
+local clearing = Instance.new("Thing")
+Instance.new("Thing", { Parent = clearing })
+Instance.new("Thing", { Parent = clearing })
+clearing:ClearAllChildren()
+check("ClearAllChildren empties the node", #clearing:GetChildren() == 0)
+
+print("")
+print(string.format("%d checks, %d failures", checks, failures))
+if failures > 0 then error("instance tests failed") end

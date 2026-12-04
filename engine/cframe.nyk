@@ -1,0 +1,378 @@
+--!importall
+-- A position and an orientation together. The most important type here:
+-- "where is it and which way is it facing" is one question, and every
+-- operation you want is a product of two CFrames.
+--
+-- Orientation is a 3x3 rotation matrix, row-major in R00..R22, matching
+-- Roblox's GetComponents order. Not Euler angles: those gimbal-lock, have
+-- no closed form for composition, and would be converted to a matrix every
+-- frame anyway. Not quaternions: they would be expanded to a matrix for the
+-- GPU and for every point transform. Lerp converts to quaternions and back,
+-- which is the one place they are the better tool.
+--
+-- The columns of R are the frame axes in world space:
+--   column 0 = RightVector   column 1 = UpVector   column 2 = -LookVector
+--
+-- LookVector is the negated third column because the convention is looking
+-- down -Z.
+
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+
+local CFrame = {}
+local methods = {}
+
+local mt = {}
+mt.__kind = "CFrame"
+
+local function new(
+    x: number, y: number, z: number,
+    r00: number, r01: number, r02: number,
+    r10: number, r11: number, r12: number,
+    r20: number, r21: number, r22: number)
+    return table.freeze(setmetatable({
+        X = x, Y = y, Z = z,
+        R00 = r00, R01 = r01, R02 = r02,
+        R10 = r10, R11 = r11, R12 = r12,
+        R20 = r20, R21 = r21, R22 = r22
+    }, mt))
+end
+
+function CFrame.is(value: any): boolean
+    if type(value) != "table" then return false end
+    local meta = getmetatable(value)
+    return meta != nil and meta.__kind == "CFrame"
+end
+
+-- Accepts nothing (identity), three numbers, or a Vector3.
+function CFrame.new(x: any?, y: any?, z: any?)
+    if x == nil then
+        return new(0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1)
+    end
+    if Vector3.is(x) then
+        return new(x.X, x.Y, x.Z, 1, 0, 0, 0, 1, 0, 0, 0, 1)
+    end
+    return new(x, y ?? 0, z ?? 0, 1, 0, 0, 0, 1, 0, 0, 0, 1)
+end
+
+-- `back` defaults to right x up, which keeps the frame right-handed.
+--
+-- The axes are not re-orthonormalized: pass ones that are not perpendicular
+-- units and the result is a shear that will look like one. Call
+-- :Orthonormalize() if they came from measurement or drift.
+function CFrame.fromMatrix(position: any, right: any, up: any, back: any?)
+    local b = back ?? right:Cross(up)
+    return new(
+        position.X, position.Y, position.Z,
+        right.X, up.X, b.X,
+        right.Y, up.Y, b.Y,
+        right.Z, up.Z, b.Z)
+end
+
+-- A frame at `from` whose LookVector points at `to`. `up` is only a hint to
+-- pin the roll; the real up is recomputed perpendicular to the look.
+function CFrame.lookAt(from: any, to: any, up: any?)
+    local hint = up ?? Vector3.yAxis
+    local forward = (to - from).Unit
+
+    -- Looking at the point you stand on has no direction; -Z beats a frame
+    -- full of NaNs.
+    if forward == Vector3.zero then
+        forward = -Vector3.zAxis
+    end
+
+    local back = -forward
+    local right = hint:Cross(back)
+
+    -- Looking straight up or down makes the hint parallel to `back`, so the
+    -- cross collapses and there is no unique roll. Without this the camera
+    -- explodes exactly when the player looks at the sky.
+    if right.Magnitude < 1e-6 then
+        local fallback = math.abs(back.Y) > 0.9 and Vector3.zAxis or Vector3.yAxis
+        right = fallback:Cross(back)
+    end
+
+    right = right.Unit
+    local trueUp = back:Cross(right)
+    return CFrame.fromMatrix(from, right, trueUp, back)
+end
+
+-- Radians, composed as Rx * Ry * Rz. :ToEulerAnglesXYZ is its exact
+-- inverse, which the test file proves.
+--
+-- Offered because angles are how a human says "tip it 30 degrees", not
+-- because they are a good way to store an orientation. Build a CFrame once
+-- and compose CFrames from there.
+function CFrame.fromEulerAnglesXYZ(rx: number, ry: number, rz: number)
+    local cx, sx = math.cos(rx), math.sin(rx)
+    local cy, sy = math.cos(ry), math.sin(ry)
+    local cz, sz = math.cos(rz), math.sin(rz)
+    return new(0, 0, 0,
+        cy * cz,
+        -cy * sz,
+        sy,
+        cx * sz + sx * sy * cz,
+        cx * cz - sx * sy * sz,
+        -sx * cy,
+        sx * sz - cx * sy * cz,
+        sx * cz + cx * sy * sz,
+        cx * cy)
+end
+
+CFrame.Angles = CFrame.fromEulerAnglesXYZ
+CFrame.fromOrientation = CFrame.fromEulerAnglesXYZ
+
+-- Rodrigues. The natural way to say "spin about this edge", and the one
+-- rotation constructor with no gimbal lock anywhere in its domain.
+function CFrame.fromAxisAngle(axis: any, angle: number)
+    local unit = axis.Unit
+    local x, y, z = unit.X, unit.Y, unit.Z
+    local c, s = math.cos(angle), math.sin(angle)
+    local t = 1 - c
+    return new(0, 0, 0,
+        t * x * x + c,      t * x * y - s * z,  t * x * z + s * y,
+        t * x * y + s * z,  t * y * y + c,      t * y * z - s * x,
+        t * x * z - s * y,  t * y * z + s * x,  t * z * z + c)
+end
+
+mt.__index = function(self, key: string)
+    local method = methods[key]
+    if method != nil then return method end
+
+    if key == "Position" then return Vector3.new(self.X, self.Y, self.Z) end
+    if key == "RightVector" then return Vector3.new(self.R00, self.R10, self.R20) end
+    if key == "UpVector" then return Vector3.new(self.R01, self.R11, self.R21) end
+    -- Negated: column 2 points back, away from where the frame faces.
+    if key == "LookVector" then return Vector3.new(-self.R02, -self.R12, -self.R22) end
+
+    if key == "Rotation" then
+        return new(0, 0, 0,
+            self.R00, self.R01, self.R02,
+            self.R10, self.R11, self.R12,
+            self.R20, self.R21, self.R22)
+    end
+
+    return nil
+end
+
+mt.__mul = function(a, b)
+    if Vector3.is(b) then
+        return Vector3.new(
+            a.R00 * b.X + a.R01 * b.Y + a.R02 * b.Z + a.X,
+            a.R10 * b.X + a.R11 * b.Y + a.R12 * b.Z + a.Y,
+            a.R20 * b.X + a.R21 * b.Y + a.R22 * b.Z + a.Z)
+    end
+
+    -- Composition: the result is `b` relative to `a`. So
+    -- `part.CFrame * CFrame.new(0, 0, -1)` is one unit in front of the
+    -- part by the part's reckoning, not the world's.
+    return new(
+        a.R00 * b.X + a.R01 * b.Y + a.R02 * b.Z + a.X,
+        a.R10 * b.X + a.R11 * b.Y + a.R12 * b.Z + a.Y,
+        a.R20 * b.X + a.R21 * b.Y + a.R22 * b.Z + a.Z,
+
+        a.R00 * b.R00 + a.R01 * b.R10 + a.R02 * b.R20,
+        a.R00 * b.R01 + a.R01 * b.R11 + a.R02 * b.R21,
+        a.R00 * b.R02 + a.R01 * b.R12 + a.R02 * b.R22,
+
+        a.R10 * b.R00 + a.R11 * b.R10 + a.R12 * b.R20,
+        a.R10 * b.R01 + a.R11 * b.R11 + a.R12 * b.R21,
+        a.R10 * b.R02 + a.R11 * b.R12 + a.R12 * b.R22,
+
+        a.R20 * b.R00 + a.R21 * b.R10 + a.R22 * b.R20,
+        a.R20 * b.R01 + a.R21 * b.R11 + a.R22 * b.R21,
+        a.R20 * b.R02 + a.R21 * b.R12 + a.R22 * b.R22)
+end
+
+-- World-space translation, leaving the orientation alone. Mixing this up
+-- with `cf * CFrame.new(v)` is a classic bug: `+` ignores facing, `*`
+-- respects it.
+mt.__add = function(a, v)
+    return new(a.X + v.X, a.Y + v.Y, a.Z + v.Z,
+        a.R00, a.R01, a.R02, a.R10, a.R11, a.R12, a.R20, a.R21, a.R22)
+end
+
+mt.__sub = function(a, v)
+    return new(a.X - v.X, a.Y - v.Y, a.Z - v.Z,
+        a.R00, a.R01, a.R02, a.R10, a.R11, a.R12, a.R20, a.R21, a.R22)
+end
+
+mt.__eq = function(a, b)
+    return a.X == b.X and a.Y == b.Y and a.Z == b.Z
+        and a.R00 == b.R00 and a.R01 == b.R01 and a.R02 == b.R02
+        and a.R10 == b.R10 and a.R11 == b.R11 and a.R12 == b.R12
+        and a.R20 == b.R20 and a.R21 == b.R21 and a.R22 == b.R22
+end
+
+mt.__tostring = function(a)
+    return string.format("%g, %g, %g | look %g, %g, %g",
+        a.X, a.Y, a.Z, -a.R02, -a.R12, -a.R22)
+end
+
+-- Exact and cheap, because a CFrame is a rigid motion: transpose the
+-- rotation and apply it to the negated position.
+function methods.Inverse(self)
+    local px, py, pz = self.X, self.Y, self.Z
+    return new(
+        -(self.R00 * px + self.R10 * py + self.R20 * pz),
+        -(self.R01 * px + self.R11 * py + self.R21 * pz),
+        -(self.R02 * px + self.R12 * py + self.R22 * pz),
+        self.R00, self.R10, self.R20,
+        self.R01, self.R11, self.R21,
+        self.R02, self.R12, self.R22)
+end
+
+function methods.ToWorldSpace(self, cf)
+    return self * cf
+end
+
+function methods.ToObjectSpace(self, cf)
+    return self:Inverse() * cf
+end
+
+function methods.PointToWorldSpace(self, v)
+    return self * v
+end
+
+function methods.PointToObjectSpace(self, v)
+    return self:Inverse() * v
+end
+
+-- A direction, not a point: rotated but not translated. Use these for
+-- velocities, normals and offsets; PointTo* for positions.
+function methods.VectorToWorldSpace(self, v)
+    return Vector3.new(
+        self.R00 * v.X + self.R01 * v.Y + self.R02 * v.Z,
+        self.R10 * v.X + self.R11 * v.Y + self.R12 * v.Z,
+        self.R20 * v.X + self.R21 * v.Y + self.R22 * v.Z)
+end
+
+function methods.VectorToObjectSpace(self, v)
+    return Vector3.new(
+        self.R00 * v.X + self.R10 * v.Y + self.R20 * v.Z,
+        self.R01 * v.X + self.R11 * v.Y + self.R21 * v.Z,
+        self.R02 * v.X + self.R12 * v.Y + self.R22 * v.Z)
+end
+
+-- The branching matters: the direct formula divides by sqrt(1 + trace),
+-- which goes to zero for a 180-degree rotation and destroys all precision
+-- near it. Solving for the largest component first keeps the denominator
+-- well away from zero.
+local function toQuaternion(cf): (number, number, number, number)
+    local trace = cf.R00 + cf.R11 + cf.R22
+    if trace > 0 then
+        local s = math.sqrt(trace + 1) * 2
+        return 0.25 * s,
+            (cf.R21 - cf.R12) / s,
+            (cf.R02 - cf.R20) / s,
+            (cf.R10 - cf.R01) / s
+    elseif cf.R00 > cf.R11 and cf.R00 > cf.R22 then
+        local s = math.sqrt(1 + cf.R00 - cf.R11 - cf.R22) * 2
+        return (cf.R21 - cf.R12) / s, 0.25 * s,
+            (cf.R01 + cf.R10) / s,
+            (cf.R02 + cf.R20) / s
+    elseif cf.R11 > cf.R22 then
+        local s = math.sqrt(1 + cf.R11 - cf.R00 - cf.R22) * 2
+        return (cf.R02 - cf.R20) / s,
+            (cf.R01 + cf.R10) / s, 0.25 * s,
+            (cf.R12 + cf.R21) / s
+    else
+        local s = math.sqrt(1 + cf.R22 - cf.R00 - cf.R11) * 2
+        return (cf.R10 - cf.R01) / s,
+            (cf.R02 + cf.R20) / s,
+            (cf.R12 + cf.R21) / s, 0.25 * s
+    end
+end
+
+local function fromQuaternion(px: number, py: number, pz: number,
+    w: number, x: number, y: number, z: number)
+    return new(px, py, pz,
+        1 - 2 * (y * y + z * z), 2 * (x * y - w * z),     2 * (x * z + w * y),
+        2 * (x * y + w * z),     1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+        2 * (x * z - w * y),     2 * (y * z + w * x),     1 - 2 * (x * x + y * y))
+end
+
+-- Straight line for the position, shortest arc at constant angular speed
+-- for the rotation.
+--
+-- Interpolating the nine matrix entries instead would produce, halfway
+-- between two rotations 90 degrees apart, a matrix whose columns are
+-- neither unit length nor perpendicular, so geometry visibly shrinks and
+-- shears through the middle of the motion.
+function methods.Lerp(self, other, alpha: number)
+    local w1, x1, y1, z1 = toQuaternion(self)
+    local w2, x2, y2, z2 = toQuaternion(other)
+
+    local dot = w1 * w2 + x1 * x2 + y1 * y2 + z1 * z2
+
+    -- q and -q are the same rotation, so a negative dot means taking the
+    -- long way round: 300 degrees instead of 60.
+    if dot < 0 then
+        w2, x2, y2, z2 = -w2, -x2, -y2, -z2
+        dot = -dot
+    end
+
+    local w, x, y, z
+    if dot > 0.9995 then
+        -- Nearly identical, so sin(theta) approaches zero. A straight line
+        -- plus a normalize is wrong by far less than is visible here.
+        w, x, y, z = w1 + (w2 - w1) * alpha, x1 + (x2 - x1) * alpha,
+            y1 + (y2 - y1) * alpha, z1 + (z2 - z1) * alpha
+        local length = math.sqrt(w * w + x * x + y * y + z * z)
+        w, x, y, z = w / length, x / length, y / length, z / length
+    else
+        local theta = math.acos(math.clamp(dot, -1, 1))
+        local sinTheta = math.sin(theta)
+        local a = math.sin((1 - alpha) * theta) / sinTheta
+        local b = math.sin(alpha * theta) / sinTheta
+        w, x, y, z = a * w1 + b * w2, a * x1 + b * x2,
+            a * y1 + b * y2, a * z1 + b * z2
+    end
+
+    return fromQuaternion(
+        self.X + (other.X - self.X) * alpha,
+        self.Y + (other.Y - self.Y) * alpha,
+        self.Z + (other.Z - self.Z) * alpha,
+        w, x, y, z)
+end
+
+-- Lossy at the poles by nature: pitched straight up, X and Z describe the
+-- same turn and only their sum survives, so Z is reported as 0.
+function methods.ToEulerAnglesXYZ(self): (number, number, number)
+    local sy = math.clamp(self.R02, -1, 1)
+    local ry = math.asin(sy)
+
+    if math.abs(self.R02) < 0.9999999 then
+        return math.atan2(-self.R12, self.R22), ry, math.atan2(-self.R01, self.R00)
+    end
+
+    -- Gimbal lock: cos(ry) is 0, so R00, R01, R12 and R22 carry nothing.
+    -- R10 and R11 hold sin and cos of (rx + rz).
+    return math.atan2(self.R10, self.R11), ry, 0
+end
+
+methods.ToOrientation = methods.ToEulerAnglesXYZ
+
+-- Gram-Schmidt, to scrub accumulated error out of the rotation.
+--
+-- Every CFrame product rounds, so a part that spins by multiplying its own
+-- CFrame each frame drifts; after enough frames the columns are no longer
+-- perpendicular and it shears. Either re-derive the rotation from an angle
+-- each frame, as main.nyk does, or call this periodically.
+function methods.Orthonormalize(self)
+    local right = Vector3.new(self.R00, self.R10, self.R20).Unit
+    local up = Vector3.new(self.R01, self.R11, self.R21)
+    up = (up - right * up:Dot(right)).Unit
+    local back = right:Cross(up)
+    return CFrame.fromMatrix(self.Position, right, up, back)
+end
+
+function methods.GetComponents(self)
+    return self.X, self.Y, self.Z,
+        self.R00, self.R01, self.R02,
+        self.R10, self.R11, self.R12,
+        self.R20, self.R21, self.R22
+end
+
+CFrame.identity = CFrame.new()
+
+return table.freeze(CFrame)

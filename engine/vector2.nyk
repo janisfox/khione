@@ -1,0 +1,106 @@
+--!importall
+-- An immutable 2D point or direction, in screen space: logical pixels, +X
+-- right, +Y DOWN, as @nyk/ui and @janis/frost measure them. The GUI uses it
+-- for AnchorPoint, AbsolutePosition and AbsoluteSize.
+
+local Vector2 = {}
+local methods = {}
+
+local mt = {}
+mt.__kind = "Vector2"
+
+local function new(x: number, y: number)
+    -- Frozen for the reason given in engine/vector3.nyk.
+    return table.freeze(setmetatable({ X = x, Y = y }, mt))
+end
+
+function Vector2.new(x: number?, y: number?)
+    return new(x ?? 0, y ?? 0)
+end
+
+function Vector2.is(value: any): boolean
+    if type(value) != "table" then return false end
+    local meta = getmetatable(value)
+    return meta != nil and meta.__kind == "Vector2"
+end
+
+mt.__index = function(self, key: string)
+    local method = methods[key]
+    if method != nil then return method end
+
+    if key == "Magnitude" then
+        return math.sqrt(self.X * self.X + self.Y * self.Y)
+    end
+
+    if key == "Unit" then
+        local length = math.sqrt(self.X * self.X + self.Y * self.Y)
+        -- Zero rather than NaN, as Vector3.Unit.
+        if length == 0 then return new(0, 0) end
+        return new(self.X / length, self.Y / length)
+    end
+
+    return nil
+end
+
+mt.__add = function(a, b) return new(a.X + b.X, a.Y + b.Y) end
+mt.__sub = function(a, b) return new(a.X - b.X, a.Y - b.Y) end
+
+mt.__mul = function(a, b)
+    if type(a) == "number" then return new(a * b.X, a * b.Y) end
+    if type(b) == "number" then return new(a.X * b, a.Y * b) end
+    return new(a.X * b.X, a.Y * b.Y)
+end
+
+mt.__div = function(a, b)
+    if type(b) == "number" then return new(a.X / b, a.Y / b) end
+    if type(a) == "number" then return new(a / b.X, a / b.Y) end
+    return new(a.X / b.X, a.Y / b.Y)
+end
+
+mt.__unm = function(a) return new(-a.X, -a.Y) end
+
+mt.__eq = function(a, b) return a.X == b.X and a.Y == b.Y end
+
+mt.__tostring = function(a) return string.format("%g, %g", a.X, a.Y) end
+
+function methods.Dot(self, other): number
+    return self.X * other.X + self.Y * other.Y
+end
+
+-- The z of the 3D cross product: positive when `other` is clockwise from
+-- `self` on screen, because +Y points down.
+function methods.Cross(self, other): number
+    return self.X * other.Y - self.Y * other.X
+end
+
+function methods.Lerp(self, other, alpha: number)
+    return new(self.X + (other.X - self.X) * alpha, self.Y + (other.Y - self.Y) * alpha)
+end
+
+function methods.Abs(self) return new(math.abs(self.X), math.abs(self.Y)) end
+function methods.Floor(self) return new(math.floor(self.X), math.floor(self.Y)) end
+function methods.Ceil(self) return new(math.ceil(self.X), math.ceil(self.Y)) end
+
+function methods.Min(self, other)
+    return new(math.min(self.X, other.X), math.min(self.Y, other.Y))
+end
+
+function methods.Max(self, other)
+    return new(math.max(self.X, other.X), math.max(self.Y, other.Y))
+end
+
+function methods.FuzzyEq(self, other, epsilon: number?): boolean
+    local e = epsilon ?? 1e-5
+    return math.abs(self.X - other.X) <= e and math.abs(self.Y - other.Y) <= e
+end
+
+function methods.Components(self): (number, number)
+    return self.X, self.Y
+end
+
+Vector2.zero = new(0, 0)
+Vector2.one = new(1, 1)
+Vector2.xAxis = new(1, 0)
+Vector2.yAxis = new(0, 1)
+
+return table.freeze(Vector2)
