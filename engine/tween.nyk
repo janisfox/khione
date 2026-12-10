@@ -1,0 +1,340 @@
+--!importall
+-- TweenService and Debris: things that happen over time without a script
+-- writing a loop.
+--
+--     local tween = TweenService:Create(part, TweenInfo.new(2, "Quad", "Out"),
+--         { CFrame = target, Transparency = 0.5 })
+--     tween.Completed:Connect(function(state) print(state) end)
+--     tween:Play()
+--
+--     Debris:AddItem(bullet, 3)   -- destroyed three seconds from now
+--
+-- Both are stepped by the frame loop before PreRender, so a script that
+-- reads a tweened property in PreRender sees this frame's value. A world
+-- stepped by hand advances them with `Tween.step(dt)`.
+--
+-- A tween interpolates numbers, Vector3, Vector2, CFrame (shortest arc for
+-- the rotation), Color3, UDim and UDim2; booleans and anything else jump
+-- to the goal at the end.
+
+local Instance = require("@pkg/janis/khione/engine/instance")
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+local Vector2 = require("@pkg/janis/khione/engine/vector2")
+local CFrame = require("@pkg/janis/khione/engine/cframe")
+local Color3 = require("@pkg/janis/khione/engine/color3")
+local UDims = require("@pkg/janis/khione/engine/udim")
+
+local UDim, UDim2 = UDims.UDim, UDims.UDim2
+local checks = Instance.checks
+
+local Tween = {}
+
+-- EASING ------------------------------------------------------------------
+
+local pi = math.pi
+
+-- Each is the "In" form: 0 at 0, 1 at 1, slow at the start.
+local EASE_IN = {
+    Linear = function(t) return t end,
+    Sine = function(t) return 1 - math.cos(t * pi / 2) end,
+    Quad = function(t) return t * t end,
+    Cubic = function(t) return t * t * t end,
+    Quart = function(t) return t * t * t * t end,
+    Quint = function(t) return t * t * t * t * t end,
+    Exponential = function(t)
+        if t == 0 then return 0 end
+        return 2 ^ (10 * t - 10)
+    end,
+    Circular = function(t) return 1 - math.sqrt(math.max(1 - t * t, 0)) end,
+    Back = function(t)
+        local s = 1.70158
+        return t * t * ((s + 1) * t - s)
+    end,
+    Elastic = function(t)
+        if t == 0 or t == 1 then return t end
+        return -(2 ^ (10 * t - 10)) * math.sin((t * 10 - 10.75) * (2 * pi / 3))
+    end,
+    Bounce = function(t)
+        local function out(x)
+            local n, d = 7.5625, 2.75
+            if x < 1 / d then return n * x * x end
+            if x < 2 / d then
+                x -= 1.5 / d
+                return n * x * x + 0.75
+            end
+            if x < 2.5 / d then
+                x -= 2.25 / d
+                return n * x * x + 0.9375
+            end
+            x -= 2.625 / d
+            return n * x * x + 0.984375
+        end
+        return 1 - out(1 - t)
+    end
+}
+
+local STYLES = {}
+for name, _ in EASE_IN do table.insert(STYLES, name) end
+table.sort(STYLES)
+
+-- The eased fraction for a raw fraction `alpha`, as TweenService:GetValue.
+function Tween.ease(alpha: number, style: string, direction: string): number
+    local f = EASE_IN[style]
+    if f == nil then error("unknown easing style " .. tostring(style)) end
+    alpha = math.clamp(alpha, 0, 1)
+    if direction == "In" then return f(alpha) end
+    if direction == "Out" then return 1 - f(1 - alpha) end
+    if direction == "InOut" then
+        if alpha < 0.5 then return f(alpha * 2) / 2 end
+        return 1 - f((1 - alpha) * 2) / 2
+    end
+    error("unknown easing direction " .. tostring(direction))
+end
+
+-- TWEENINFO ---------------------------------------------------------------
+
+local infoMt = { __kind = "TweenInfo" }
+infoMt.__tostring = function(i)
+    return string.format("TweenInfo(%g, %s, %s)", i.Time, i.EasingStyle, i.EasingDirection)
+end
+
+-- Roblox's argument order. Enum spellings ("Enum.EasingStyle.Quad") are
+-- accepted as their last word.
+local function enumName(value: any, default: string): string
+    if value == nil then return default end
+    local text = tostring(value)
+    return string.match(text, "([%w]+)$") ?? default
+end
+
+Tween.TweenInfo = table.freeze({
+    new = function(time: number?, style: any?, direction: any?, repeatCount: number?,
+                   reverses: boolean?, delayTime: number?)
+        local s = enumName(style, "Quad")
+        local d = enumName(direction, "Out")
+        if EASE_IN[s] == nil then error("TweenInfo: unknown EasingStyle " .. s) end
+        if d != "In" and d != "Out" and d != "InOut" then
+            error("TweenInfo: EasingDirection must be In, Out or InOut")
+        end
+        return table.freeze(setmetatable({
+            Time = math.max(time ?? 1, 0),
+            EasingStyle = s,
+            EasingDirection = d,
+            RepeatCount = repeatCount ?? 0,
+            Reverses = reverses ?? false,
+            DelayTime = math.max(delayTime ?? 0, 0)
+        }, infoMt))
+    end
+})
+
+local function isInfo(value: any): boolean
+    return type(value) == "table" and getmetatable(value) == infoMt
+end
+
+-- INTERPOLATION -----------------------------------------------------------
+
+local function lerp(a: any, b: any, t: number): any
+    local kind = type(a)
+    if kind == "number" then return a + (b - a) * t end
+    if Vector3.is(a) or Color3.is(a) or Vector2.is(a) or CFrame.is(a) then
+        return a:Lerp(b, t)
+    end
+    if UDim.is(a) then
+        return UDim.new(a.Scale + (b.Scale - a.Scale) * t, a.Offset + (b.Offset - a.Offset) * t)
+    end
+    if UDim2.is(a) then
+        return UDim2.new(
+            a.X.Scale + (b.X.Scale - a.X.Scale) * t, a.X.Offset + (b.X.Offset - a.X.Offset) * t,
+            a.Y.Scale + (b.Y.Scale - a.Y.Scale) * t, a.Y.Offset + (b.Y.Offset - a.Y.Offset) * t)
+    end
+    if t >= 1 then return b end
+    return a
+end
+
+-- TWEENS ------------------------------------------------------------------
+
+local active = {}
+
+Instance.defineClass({
+    name = "TweenBase",
+    super = "Instance",
+    properties = {
+        -- "Begin", "Delayed", "Playing", "Paused", "Completed", "Cancelled"
+        PlaybackState = { default = "Begin", check = checks.string }
+    },
+    signals = { "Completed" }
+})
+
+local function finish(tween: any, state: string)
+    active[tween] = nil
+    tween.PlaybackState = state
+    Instance.fire(tween, "Completed", state)
+end
+
+Instance.defineClass({
+    name = "Tween",
+    super = "TweenBase",
+    derived = {
+        Instance = { get = function(self) return self._target end },
+        TweenInfo = { get = function(self) return self._info end }
+    },
+    methods = {
+        Play = function(self)
+            local state = self._props.PlaybackState
+            if state == "Playing" or state == "Delayed" then return end
+            if state != "Paused" then
+                -- Starting values are read now, so a tween played twice
+                -- starts from wherever the property is.
+                local from = {}
+                for key, _ in self._goals do
+                    from[key] = self._target[key]
+                end
+                self._from = from
+                self._elapsed = 0
+                self._loop = 0
+            end
+            active[self] = true
+            self.PlaybackState = (self._elapsed < self._info.DelayTime) and "Delayed" or "Playing"
+        end,
+
+        Pause = function(self)
+            if active[self] then
+                active[self] = nil
+                self.PlaybackState = "Paused"
+            end
+        end,
+
+        Cancel = function(self)
+            if active[self] or self._props.PlaybackState == "Paused" then
+                self._elapsed = 0
+                finish(self, "Cancelled")
+            end
+        end
+    }
+})
+
+local function advance(tween: any, dt: number)
+    if tween._target._destroyed then
+        finish(tween, "Cancelled")
+        return
+    end
+    local info = tween._info
+    tween._elapsed += dt
+    local t = tween._elapsed - info.DelayTime
+    if t < 0 then return end
+    if tween._props.PlaybackState == "Delayed" then tween.PlaybackState = "Playing" end
+
+    local span = info.Time
+    local cycle = info.Reverses and span * 2 or span
+    local done = false
+    local local_t = t
+    if cycle <= 0 then
+        local_t = span
+        done = true
+    elseif info.RepeatCount >= 0 and t >= cycle * (info.RepeatCount + 1) then
+        done = true
+        local_t = info.Reverses and 0 or span
+    else
+        local_t = t % cycle
+    end
+
+    local alpha = span > 0 and math.clamp(local_t / span, 0, 1) or 1
+    if info.Reverses and local_t > span then alpha = math.clamp(2 - local_t / span, 0, 1) end
+    if done then alpha = info.Reverses and 0 or 1 end
+
+    local eased = Tween.ease(alpha, info.EasingStyle, info.EasingDirection)
+    for key, goal in tween._goals do
+        local value = lerp(tween._from[key], goal, eased)
+        local ok, err = pcall(function() tween._target[key] = value end)
+        if not ok then
+            print("khione: tween could not set " .. key .. ": " .. tostring(err))
+            finish(tween, "Cancelled")
+            return
+        end
+    end
+    if done then finish(tween, "Completed") end
+end
+
+-- Advances every playing tween and pending Debris item by `dt`.
+local debris = {}
+
+function Tween.step(dt: number)
+    if next(active) != nil then
+        local list = {}
+        for tween, _ in active do table.insert(list, tween) end
+        for _, tween in list do
+            if active[tween] then advance(tween, dt) end
+        end
+    end
+    if #debris > 0 then
+        local keep = {}
+        for _, item in debris do
+            item.left -= dt
+            if item.left <= 0 then
+                if not item.instance._destroyed then item.instance:Destroy() end
+            else
+                table.insert(keep, item)
+            end
+        end
+        debris = keep
+    end
+end
+
+function Tween.activeCount(): number
+    local n = 0
+    for _ in active do n += 1 end
+    return n
+end
+
+-- SERVICES ----------------------------------------------------------------
+
+Instance.defineClass({
+    name = "TweenService",
+    super = "Instance",
+    methods = {
+        -- `goals` maps property names to final values. Every name is
+        -- checked now, so a typo fails here rather than mid-animation.
+        Create = function(self, target: any, info: any, goals: {any})
+            if not Instance.is(target) then error("TweenService:Create expects an Instance") end
+            if not isInfo(info) then error("TweenService:Create expects a TweenInfo") end
+            if type(goals) != "table" then error("TweenService:Create expects a table of goals") end
+            local copy = {}
+            for key, value in goals do
+                local current = target[key]
+                if type(current) != type(value) and current != nil then
+                    error("TweenService:Create: " .. key .. " is a " .. type(current)
+                        .. ", the goal is a " .. type(value))
+                end
+                copy[key] = value
+            end
+            local tween = Instance.new("Tween")
+            tween._target = target
+            tween._info = info
+            tween._goals = copy
+            tween._elapsed = 0
+            return tween
+        end,
+
+        GetValue = function(self, alpha: number, style: any, direction: any): number
+            return Tween.ease(alpha, enumName(style, "Linear"), enumName(direction, "In"))
+        end
+    }
+})
+
+Instance.defineClass({
+    name = "Debris",
+    super = "Instance",
+    properties = {
+        MaxItems = { default = 1000, check = checks.number }
+    },
+    methods = {
+        -- Destroys `instance` after `lifetime` seconds (10 by default).
+        AddItem = function(self, instance: any, lifetime: number?)
+            if not Instance.is(instance) then error("Debris:AddItem expects an Instance") end
+            table.insert(debris, { instance = instance, left = lifetime ?? 10 })
+        end
+    }
+})
+
+Tween.styles = table.freeze(STYLES)
+
+return table.freeze(Tween)

@@ -1,0 +1,462 @@
+--!importall
+-- What holds parts together and what pushes them, for engine/physics.nyk.
+--
+--   Attachment            a frame on a part, for constraints to grab
+--   WeldConstraint        two parts as one, as they are now
+--   Weld, ManualWeld,     two parts as one, at C0 and C1:
+--   Snap, Motor6D           Part1 = Part0 * C0 * C1:Inverse()
+--   BallSocketConstraint  two attachments pinned together, free to turn
+--   HingeConstraint       ... turning only about Attachment0's X axis,
+--                         with an optional motor or servo
+--   RopeConstraint        at most Length apart
+--   RodConstraint         exactly Length apart
+--   SpringConstraint      pulled towards FreeLength apart
+--   VectorForce, Torque   a constant push or twist
+--   LinearVelocity,       drive a velocity, with a force limit
+--   AngularVelocity
+--   AlignPosition,        drive towards a position or orientation
+--   AlignOrientation
+--   BodyVelocity, BodyPosition, BodyGyro, BodyForce, BodyAngularVelocity
+--                         the legacy movers, parented to the part itself
+--
+-- Welds and their properties are structural (Instance.structureVersion):
+-- the physics step rebuilds assemblies when one changes. Constraints and
+-- movers are read afresh every step, so changing a motor's speed or a
+-- force every frame costs nothing extra.
+
+local Instance = require("@pkg/janis/khione/engine/instance")
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+local CFrame = require("@pkg/janis/khione/engine/cframe")
+local Color3 = require("@pkg/janis/khione/engine/color3")
+
+local checks = Instance.checks
+
+local function partOf(attachment: any)
+    local parent = attachment._parent
+    if parent != nil and parent._class.ancestry.BasePart then return parent end
+    return nil
+end
+
+-- ATTACHMENT --------------------------------------------------------------
+
+Instance.defineClass({
+    name = "Attachment",
+    super = "Instance",
+    properties = {
+        -- Relative to the parent part. X is the Axis a hinge turns about,
+        -- Y the SecondaryAxis its angle is measured from.
+        CFrame = { default = CFrame.identity, check = checks.CFrame },
+        Visible = { default = false, check = checks.boolean }
+    },
+    derived = {
+        Position = {
+            get = function(self) return self._props.CFrame.Position end,
+            set = function(self, value)
+                checks.Vector3(value, "Attachment.Position")
+                self.CFrame = self._props.CFrame.Rotation + value
+            end
+        },
+        Orientation = {
+            get = function(self)
+                local rx, ry, rz = self._props.CFrame:ToEulerAnglesXYZ()
+                return Vector3.new(math.deg(rx), math.deg(ry), math.deg(rz))
+            end,
+            set = function(self, value)
+                checks.Vector3(value, "Attachment.Orientation")
+                self.CFrame = CFrame.new(self._props.CFrame.Position)
+                    * CFrame.fromEulerAnglesXYZ(math.rad(value.X), math.rad(value.Y), math.rad(value.Z))
+            end
+        },
+        Axis = {
+            get = function(self) return self._props.CFrame.RightVector end,
+            set = function(self, value)
+                checks.Vector3(value, "Attachment.Axis")
+                local secondary = self._props.CFrame.UpVector
+                local x = value.Unit
+                local z = x:Cross(secondary).Unit
+                if z.Magnitude == 0 then z = x:Cross(Vector3.new(0, 0, 1)).Unit end
+                local y = z:Cross(x)
+                self.CFrame = CFrame.fromMatrix(self._props.CFrame.Position, x, y, z)
+            end
+        },
+        SecondaryAxis = {
+            get = function(self) return self._props.CFrame.UpVector end,
+            set = function(self, value)
+                checks.Vector3(value, "Attachment.SecondaryAxis")
+                local x = self._props.CFrame.RightVector
+                local z = x:Cross(value.Unit).Unit
+                if z.Magnitude == 0 then error("SecondaryAxis cannot be parallel to Axis") end
+                local y = z:Cross(x)
+                self.CFrame = CFrame.fromMatrix(self._props.CFrame.Position, x, y, z)
+            end
+        },
+        WorldCFrame = {
+            get = function(self)
+                local part = partOf(self)
+                if part == nil then return self._props.CFrame end
+                return part._props.CFrame * self._props.CFrame
+            end,
+            set = function(self, value)
+                checks.CFrame(value, "Attachment.WorldCFrame")
+                local part = partOf(self)
+                if part == nil then
+                    self.CFrame = value
+                else
+                    self.CFrame = part._props.CFrame:Inverse() * value
+                end
+            end
+        },
+        WorldPosition = {
+            get = function(self)
+                local part = partOf(self)
+                if part == nil then return self._props.CFrame.Position end
+                return part._props.CFrame * self._props.CFrame.Position
+            end,
+            set = function(self, value)
+                checks.Vector3(value, "Attachment.WorldPosition")
+                local part = partOf(self)
+                local localPosition = value
+                if part != nil then localPosition = part._props.CFrame:PointToObjectSpace(value) end
+                self.CFrame = self._props.CFrame.Rotation + localPosition
+            end
+        },
+        WorldAxis = {
+            get = function(self)
+                local part = partOf(self)
+                local axis = self._props.CFrame.RightVector
+                if part == nil then return axis end
+                return part._props.CFrame:VectorToWorldSpace(axis)
+            end
+        },
+        WorldSecondaryAxis = {
+            get = function(self)
+                local part = partOf(self)
+                local axis = self._props.CFrame.UpVector
+                if part == nil then return axis end
+                return part._props.CFrame:VectorToWorldSpace(axis)
+            end
+        }
+    }
+})
+
+-- Bones animate meshes in Roblox; here they are attachments with names.
+Instance.defineClass({ name = "Bone", super = "Attachment" })
+
+-- WELDS -------------------------------------------------------------------
+
+Instance.defineClass({
+    name = "JointInstance",
+    super = "Instance",
+    properties = {
+        Part0 = { default = nil, check = checks.instance("BasePart"), structural = true },
+        Part1 = { default = nil, check = checks.instance("BasePart"), structural = true },
+        C0 = { default = CFrame.identity, check = checks.CFrame, structural = true },
+        C1 = { default = CFrame.identity, check = checks.CFrame, structural = true },
+        Enabled = { default = true, check = checks.boolean, structural = true }
+    },
+    derived = {
+        -- Whether it holds anything: enabled, with both parts.
+        Active = {
+            get = function(self)
+                local props = self._props
+                return props.Enabled and props.Part0 != nil and props.Part1 != nil
+            end
+        }
+    }
+})
+
+Instance.defineClass({ name = "Weld", super = "JointInstance" })
+Instance.defineClass({ name = "ManualWeld", super = "JointInstance" })
+Instance.defineClass({ name = "Snap", super = "JointInstance" })
+Instance.defineClass({ name = "Glue", super = "JointInstance" })
+
+-- A Motor6D is a weld whose Transform animations rewrite every frame. It
+-- sits between C0 and C1: Part1 = Part0 * C0 * Transform * C1:Inverse().
+-- DesiredAngle and MaxVelocity turn it about C0's Z axis, as Roblox's
+-- legacy Motor did, when MaxVelocity is above zero.
+Instance.defineClass({ name = "Motor", super = "JointInstance",
+    properties = {
+        DesiredAngle = { default = 0, check = checks.number },
+        MaxVelocity = { default = 0, check = checks.number },
+        CurrentAngle = { default = 0, check = checks.number }
+    }
+})
+
+Instance.defineClass({
+    name = "Motor6D",
+    super = "Motor",
+    properties = {
+        Transform = { default = CFrame.identity, check = checks.CFrame }
+    }
+})
+
+-- Holds Part1 where it is relative to Part0 when the weld is first seen.
+Instance.defineClass({
+    name = "WeldConstraint",
+    super = "Instance",
+    properties = {
+        Part0 = { default = nil, check = checks.instance("BasePart"), structural = true },
+        Part1 = { default = nil, check = checks.instance("BasePart"), structural = true },
+        Enabled = { default = true, check = checks.boolean, structural = true }
+    },
+    derived = {
+        Active = {
+            get = function(self)
+                local props = self._props
+                return props.Enabled and props.Part0 != nil and props.Part1 != nil
+            end
+        }
+    },
+    -- A weld re-measures the offset when its parts change, as Roblox does
+    -- when one is re-pointed.
+    propertyChanged = function(self, key: string)
+        if key == "Part0" or key == "Part1" or key == "Enabled" then
+            rawset(self, "_offset", nil)
+            local p0, p1 = self._props.Part0, self._props.Part1
+            if p0 != nil and p1 != nil then
+                rawset(self, "_offset", p0._props.CFrame:Inverse() * p1._props.CFrame)
+                rawset(self, "_offsetFor0", p0)
+                rawset(self, "_offsetFor1", p1)
+            end
+        end
+    end
+})
+
+-- CONSTRAINTS -------------------------------------------------------------
+
+local function attachmentCheck(value: any, where: string)
+    return checks.instance("Attachment")(value, where)
+end
+
+Instance.defineClass({
+    name = "Constraint",
+    super = "Instance",
+    properties = {
+        Attachment0 = { default = nil, check = attachmentCheck },
+        Attachment1 = { default = nil, check = attachmentCheck },
+        Enabled = { default = true, check = checks.boolean },
+        Visible = { default = false, check = checks.boolean },
+        Color = { default = Color3.fromRGB(13, 105, 172), check = checks.Color3 }
+    },
+    derived = {
+        Active = {
+            get = function(self)
+                local props = self._props
+                return props.Enabled and props.Attachment0 != nil and props.Attachment1 != nil
+            end
+        }
+    }
+})
+
+-- Joints between two bodies; the physics step reads these as rows.
+Instance.defineClass({ name = "PhysicsConstraint", super = "Constraint" })
+
+Instance.defineClass({
+    name = "BallSocketConstraint",
+    super = "PhysicsConstraint",
+    properties = {
+        -- Recorded; the socket turns freely.
+        LimitsEnabled = { default = false, check = checks.boolean },
+        UpperAngle = { default = 45, check = checks.number },
+        TwistLimitsEnabled = { default = false, check = checks.boolean },
+        Radius = { default = 0.15, check = checks.number }
+    }
+})
+
+Instance.defineClass({
+    name = "HingeConstraint",
+    super = "PhysicsConstraint",
+    properties = {
+        -- None turns freely; Motor drives AngularVelocity with up to
+        -- MotorMaxTorque; Servo turns to TargetAngle at up to AngularSpeed
+        -- with up to ServoMaxTorque.
+        ActuatorType = { default = "None", check = checks.enum({ "None", "Motor", "Servo" }) },
+        AngularVelocity = { default = 0, check = checks.number },
+        MotorMaxTorque = { default = 0, check = checks.range(0, math.huge) },
+        MotorMaxAcceleration = { default = math.huge, check = checks.number },
+        AngularSpeed = { default = 0, check = checks.range(0, math.huge) },
+        ServoMaxTorque = { default = 0, check = checks.range(0, math.huge) },
+        TargetAngle = { default = 0, check = checks.number },
+        LimitsEnabled = { default = false, check = checks.boolean },
+        LowerAngle = { default = -45, check = checks.number },
+        UpperAngle = { default = 45, check = checks.number },
+        Restitution = { default = 0, check = checks.range(0, 1) }
+    },
+    derived = {
+        -- Degrees, as of the last physics step.
+        CurrentAngle = { get = function(self) return self._angle ?? 0 end }
+    }
+})
+
+Instance.defineClass({
+    name = "RopeConstraint",
+    super = "PhysicsConstraint",
+    properties = {
+        Length = { default = 5, check = checks.range(0, math.huge) },
+        Restitution = { default = 0, check = checks.range(0, 1) },
+        Thickness = { default = 0.1, check = checks.number }
+    },
+    derived = {
+        CurrentDistance = { get = function(self) return self._currentDistance ?? 0 end }
+    }
+})
+
+Instance.defineClass({
+    name = "RodConstraint",
+    super = "PhysicsConstraint",
+    properties = {
+        Length = { default = 5, check = checks.range(0, math.huge) },
+        Thickness = { default = 0.1, check = checks.number }
+    },
+    derived = {
+        CurrentDistance = { get = function(self) return self._currentDistance ?? 0 end }
+    }
+})
+
+Instance.defineClass({
+    name = "SpringConstraint",
+    super = "PhysicsConstraint",
+    properties = {
+        -- Force per stud of stretch, and per stud per second of stretching.
+        Stiffness = { default = 0, check = checks.range(0, math.huge) },
+        Damping = { default = 0, check = checks.range(0, math.huge) },
+        FreeLength = { default = 1, check = checks.range(0, math.huge) },
+        MaxForce = { default = math.huge, check = checks.range(0, math.huge) },
+        Coils = { default = 3, check = checks.number },
+        Radius = { default = 0.4, check = checks.number },
+        Thickness = { default = 0.1, check = checks.number }
+    },
+    derived = {
+        CurrentLength = { get = function(self) return self._currentLength ?? 0 end }
+    }
+})
+
+-- Kept so places that use them load; not simulated.
+Instance.defineClass({ name = "PrismaticConstraint", super = "PhysicsConstraint" })
+Instance.defineClass({ name = "CylindricalConstraint", super = "PhysicsConstraint" })
+Instance.defineClass({ name = "NoCollisionConstraint", super = "Instance",
+    properties = {
+        Part0 = { default = nil, check = checks.instance("BasePart") },
+        Part1 = { default = nil, check = checks.instance("BasePart") },
+        Enabled = { default = true, check = checks.boolean }
+    }
+})
+
+-- MOVERS ------------------------------------------------------------------
+
+local RELATIVE = checks.enum({ "World", "Attachment0", "Attachment1" })
+
+Instance.defineClass({
+    name = "PhysicsMover",
+    super = "Constraint",
+    properties = {
+        RelativeTo = { default = "World", check = RELATIVE }
+    }
+})
+
+Instance.defineClass({
+    name = "VectorForce",
+    super = "PhysicsMover",
+    properties = {
+        Force = { default = Vector3.new(1000, 0, 0), check = checks.Vector3 },
+        ApplyAtCenterOfMass = { default = false, check = checks.boolean },
+        RelativeTo = { default = "Attachment0", check = RELATIVE }
+    }
+})
+
+Instance.defineClass({
+    name = "Torque",
+    super = "PhysicsMover",
+    properties = {
+        Torque = { default = Vector3.zero, check = checks.Vector3 },
+        RelativeTo = { default = "Attachment0", check = RELATIVE }
+    }
+})
+
+Instance.defineClass({
+    name = "LinearVelocity",
+    super = "PhysicsMover",
+    properties = {
+        VectorVelocity = { default = Vector3.zero, check = checks.Vector3 },
+        MaxForce = { default = 1000, check = checks.range(0, math.huge) },
+        ForceLimitsEnabled = { default = true, check = checks.boolean },
+        VelocityConstraintMode = { default = "Vector", check = checks.string }
+    }
+})
+
+Instance.defineClass({
+    name = "AngularVelocity",
+    super = "PhysicsMover",
+    properties = {
+        AngularVelocity = { default = Vector3.zero, check = checks.Vector3 },
+        MaxTorque = { default = 0, check = checks.range(0, math.huge) }
+    }
+})
+
+local MODE = checks.enum({ "OneAttachment", "TwoAttachment" })
+
+Instance.defineClass({
+    name = "AlignPosition",
+    super = "PhysicsMover",
+    properties = {
+        Mode = { default = "TwoAttachment", check = MODE },
+        Position = { default = Vector3.zero, check = checks.Vector3 },
+        MaxForce = { default = 10000, check = checks.range(0, math.huge) },
+        MaxVelocity = { default = math.huge, check = checks.range(0, math.huge) },
+        -- How quickly it closes the gap: the target velocity is the gap
+        -- times this.
+        Responsiveness = { default = 10, check = checks.range(0, 200) },
+        RigidityEnabled = { default = false, check = checks.boolean }
+    }
+})
+
+Instance.defineClass({
+    name = "AlignOrientation",
+    super = "PhysicsMover",
+    properties = {
+        Mode = { default = "TwoAttachment", check = MODE },
+        CFrame = { default = CFrame.identity, check = checks.CFrame },
+        MaxTorque = { default = 10000, check = checks.range(0, math.huge) },
+        MaxAngularVelocity = { default = math.huge, check = checks.range(0, math.huge) },
+        Responsiveness = { default = 10, check = checks.range(0, 200) },
+        RigidityEnabled = { default = false, check = checks.boolean }
+    }
+})
+
+-- The legacy movers act on the part they are parented to.
+Instance.defineClass({ name = "BodyMover", super = "Instance" })
+-- Marked so the physics step finds them with the newer movers.
+Instance.defineClass({ name = "LegacyPhysicsMover", super = "BodyMover" })
+
+local function legacy(name: string, properties: {any})
+    local class = Instance.defineClass({ name = name, super = "LegacyPhysicsMover", properties = properties })
+    class.ancestry.PhysicsMover = true
+end
+
+legacy("BodyVelocity", {
+    Velocity = { default = Vector3.new(0, 2, 0), check = checks.Vector3 },
+    MaxForce = { default = Vector3.new(4000, 4000, 4000), check = checks.Vector3 },
+    P = { default = 1250, check = checks.number }
+})
+legacy("BodyPosition", {
+    Position = { default = Vector3.new(0, 50, 0), check = checks.Vector3 },
+    MaxForce = { default = Vector3.new(4000, 4000, 4000), check = checks.Vector3 },
+    P = { default = 10000, check = checks.number },
+    D = { default = 1250, check = checks.number }
+})
+legacy("BodyGyro", {
+    CFrame = { default = CFrame.identity, check = checks.CFrame },
+    MaxTorque = { default = Vector3.new(400000, 0, 400000), check = checks.Vector3 },
+    P = { default = 3000, check = checks.number },
+    D = { default = 500, check = checks.number }
+})
+legacy("BodyForce", {
+    Force = { default = Vector3.zero, check = checks.Vector3 }
+})
+legacy("BodyAngularVelocity", {
+    AngularVelocity = { default = Vector3.new(0, 2, 0), check = checks.Vector3 },
+    MaxTorque = { default = Vector3.new(4000, 4000, 4000), check = checks.Vector3 },
+    P = { default = 1250, check = checks.number }
+})
+
+return table.freeze({})

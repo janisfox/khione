@@ -7,22 +7,30 @@ local Instance = require("@pkg/janis/khione/engine/instance")
 local Vector3 = require("@pkg/janis/khione/engine/vector3")
 
 local checks = Instance.checks
+local normalizeKey = require("@pkg/janis/khione/engine/enum").normalizeKey
 
--- Once per frame:
+-- Once per frame, in this order:
 --
---   PreRender(dt)   move things -- the last chance to change the world
---                   before it is measured for drawing
+--   PreRender(dt), RenderStepped(dt), BindToRenderStep callbacks
+--                   move things -- the camera above all -- before the
+--                   world is measured for drawing
+--   PreAnimation(dt)
+--   Stepped(time, dt), PreSimulation(dt)
+--                   the last word before physics
+--   physics runs (Workspace.PhysicsSubsteps substeps of 1/240 s each)
+--   PostSimulation(dt)
 --   the renderer draws
 --   Heartbeat(dt)   react to what happened
 --
--- Two signals in that order because "change the world" and "respond to the
--- world" want opposite sides of the draw. A script that moves the camera in
--- Heartbeat is one frame behind forever, and the symptom looks like a
--- smoothing bug rather than an ordering one.
+-- "Change the world" and "respond to the world" want opposite sides of the
+-- draw. A script that moves the camera in Heartbeat is one frame behind
+-- forever, and the symptom looks like a smoothing bug rather than an
+-- ordering one.
 Instance.defineClass({
     name = "RunService",
     super = "Instance",
-    signals = { "PreRender", "Heartbeat" },
+    signals = { "PreRender", "RenderStepped", "PreAnimation", "Stepped",
+        "PreSimulation", "PostSimulation", "Heartbeat" },
 
     derived = {
         FrameTime = {
@@ -33,6 +41,11 @@ Instance.defineClass({
         -- by tens of frames at 60 fps and is unreadable on screen.
         FPS = {
             get = function(self) return self._fps ?? 0 end
+        },
+
+        -- Seconds since the game started running.
+        ElapsedTime = {
+            get = function(self) return self._elapsed ?? 0 end
         }
     },
 
@@ -40,6 +53,7 @@ Instance.defineClass({
         -- Called by the engine loop, not by scripts.
         Step = function(self, dt: number)
             self._frameTime = dt
+            self._elapsed = (self._elapsed ?? 0) + dt
 
             local elapsed = (self._fpsElapsed ?? 0) + dt
             local frames = (self._fpsFrames ?? 0) + 1
@@ -49,7 +63,55 @@ Instance.defineClass({
             end
             self._fpsElapsed = elapsed
             self._fpsFrames = frames
-        end
+        end,
+
+        -- Runs `fn(dt)` every frame before drawing, ordered by priority
+        -- (lower first: Enum.RenderPriority.Camera is 200, Character 300).
+        BindToRenderStep = function(self, name: string, priority: number, fn: (number) -> ())
+            checks.string(name, "BindToRenderStep")
+            checks.number(priority, "BindToRenderStep")
+            if type(fn) != "function" then
+                error("BindToRenderStep expects a function")
+            end
+            local binds = self._renderBinds
+            if binds == nil then
+                binds = {}
+                self._renderBinds = binds
+            end
+            for i = #binds, 1, -1 do
+                if binds[i].name == name then table.remove(binds, i) end
+            end
+            table.insert(binds, { name = name, priority = priority, fn = fn })
+            table.sort(binds, function(a, b) return a.priority < b.priority end)
+        end,
+
+        UnbindFromRenderStep = function(self, name: string)
+            local binds = self._renderBinds
+            if binds == nil then return end
+            for i = #binds, 1, -1 do
+                if binds[i].name == name then table.remove(binds, i) end
+            end
+        end,
+
+        -- Called by the engine loop.
+        RunRenderBinds = function(self, dt: number)
+            local binds = self._renderBinds
+            if binds == nil then return end
+            for _, bind in table.clone(binds) do
+                local ok, err = pcall(bind.fn, dt)
+                if not ok then
+                    print("khione: error in render step " .. bind.name .. ": " .. tostring(err))
+                end
+            end
+        end,
+
+        -- One process plays every role.
+        IsRunning = function(self) return true end,
+        IsClient = function(self) return true end,
+        IsServer = function(self) return true end,
+        IsStudio = function(self) return false end,
+        IsRunMode = function(self) return true end,
+        IsEdit = function(self) return false end
     }
 })
 
@@ -100,7 +162,8 @@ Instance.defineClass({
         IsKeyDown = function(self, key: string): boolean
             checks.string(key, "IsKeyDown")
             local down = self._down
-            return down != nil and down[key] == true
+            if down == nil then return false end
+            return down[key] == true or down[normalizeKey(key)] == true
         end,
 
         IsMouseButtonDown = function(self, button: string): boolean

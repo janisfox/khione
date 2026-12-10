@@ -1,0 +1,606 @@
+--!importall
+-- The solid shapes a part can be, described once and used three ways: as
+-- convex hulls by the physics step, as ray targets by Workspace:Raycast,
+-- and as meshes by the renderer.
+--
+--   Block        the full box
+--   Wedge        a ramp: full bottom and back (+Z), sloping down to the
+--                front (-Z), as Roblox's WedgePart
+--   CornerWedge  a box corner: full bottom, one vertical edge at (+X, -Z)
+--                at full height, two slopes falling from it
+--   Cylinder     along the part's X axis, diameter the smaller of Y and Z
+--   Ball         a sphere, diameter the smallest of the three
+--
+-- A hull is vertices plus faces as vertex loops. Everything else -- each
+-- face's outward normal, the edges, which normals and edge directions are
+-- distinct for the separating-axis test -- is derived here from those two
+-- lists, including the winding: a loop that comes out facing inwards is
+-- reversed. So a new shape is a list of corners and faces and cannot be
+-- wound wrong.
+--
+-- Hull coordinates are -1..1 times the part's half size; render meshes
+-- -0.5..0.5 times its full size, as the renderer's cube always was.
+
+local Shapes = {}
+
+local KINDS = { "Block", "Ball", "Cylinder", "Wedge", "CornerWedge" }
+Shapes.kinds = table.freeze(KINDS)
+
+-- The shape a part is drawn and simulated as. Classes that are a shape by
+-- type (WedgePart) say so in their class; a Part says so in its Shape.
+function Shapes.kindOf(part: any): string
+    local props = part._props
+    local class = part._class
+    if class.shape != nil then return class.shape end
+    return props.Shape ?? "Block"
+end
+
+-- Half extents of what is actually solid. A Ball is round whatever its
+-- Size says, and a Cylinder round across its axis.
+function Shapes.halfExtents(kind: string, size: any): (number, number, number)
+    local hx, hy, hz = size.X / 2, size.Y / 2, size.Z / 2
+    if kind == "Ball" then
+        local r = math.min(hx, hy, hz)
+        return r, r, r
+    elseif kind == "Cylinder" then
+        local r = math.min(hy, hz)
+        return hx, r, r
+    end
+    return hx, hy, hz
+end
+
+function Shapes.volume(kind: string, size: any): number
+    local hx, hy, hz = Shapes.halfExtents(kind, size)
+    if kind == "Ball" then return 4 / 3 * math.pi * hx * hx * hx end
+    if kind == "Cylinder" then return math.pi * hy * hy * hx * 2 end
+    local box = 8 * hx * hy * hz
+    if kind == "Wedge" then return box / 2 end
+    if kind == "CornerWedge" then return box / 3 end
+    return box
+end
+
+-- Principal moments about the part's own axes through its centre, for a
+-- part of `mass`. Wedges use their box's: the error is small and they are
+-- rarely spun freely.
+function Shapes.inertia(kind: string, size: any, mass: number): (number, number, number)
+    local hx, hy, hz = Shapes.halfExtents(kind, size)
+    if kind == "Ball" then
+        local i = 0.4 * mass * hx * hx
+        return i, i, i
+    elseif kind == "Cylinder" then
+        local r2 = hy * hy
+        local l2 = 4 * hx * hx
+        local across = mass * (3 * r2 + l2) / 12
+        return 0.5 * mass * r2, across, across
+    end
+    local x2, y2, z2 = 4 * hx * hx, 4 * hy * hy, 4 * hz * hz
+    return mass * (y2 + z2) / 12, mass * (x2 + z2) / 12, mass * (x2 + y2) / 12
+end
+
+-- TEMPLATES ---------------------------------------------------------------
+
+local CYLINDER_SIDES = 12
+
+local function cylinderTemplate(sides: number)
+    local verts = {}
+    for i = 0, sides - 1 do
+        local a = (i + 0.5) / sides * math.pi * 2
+        table.insert(verts, { -1, math.cos(a), math.sin(a) })
+    end
+    for i = 0, sides - 1 do
+        local a = (i + 0.5) / sides * math.pi * 2
+        table.insert(verts, { 1, math.cos(a), math.sin(a) })
+    end
+    local faces = {}
+    local capA, capB = {}, {}
+    for i = 1, sides do
+        table.insert(capA, i)
+        table.insert(capB, sides + i)
+        local j = i % sides + 1
+        table.insert(faces, { i, j, sides + j, sides + i })
+    end
+    table.insert(faces, capA)
+    table.insert(faces, capB)
+    return verts, faces
+end
+
+local RAW = {
+    Block = {
+        verts = {
+            { -1, -1, -1 }, { 1, -1, -1 }, { 1, 1, -1 }, { -1, 1, -1 },
+            { -1, -1, 1 }, { 1, -1, 1 }, { 1, 1, 1 }, { -1, 1, 1 }
+        },
+        faces = {
+            { 5, 6, 7, 8 }, { 2, 1, 4, 3 }, { 6, 2, 3, 7 },
+            { 1, 5, 8, 4 }, { 8, 7, 3, 4 }, { 1, 2, 6, 5 }
+        }
+    },
+    Wedge = {
+        verts = {
+            { -1, -1, -1 }, { 1, -1, -1 }, { 1, -1, 1 }, { -1, -1, 1 },
+            { -1, 1, 1 }, { 1, 1, 1 }
+        },
+        faces = {
+            { 1, 2, 3, 4 }, { 4, 3, 6, 5 }, { 1, 2, 6, 5 }, { 1, 4, 5 }, { 2, 3, 6 }
+        }
+    },
+    CornerWedge = {
+        verts = {
+            { -1, -1, -1 }, { 1, -1, -1 }, { 1, -1, 1 }, { -1, -1, 1 },
+            { 1, 1, -1 }
+        },
+        faces = {
+            { 1, 2, 3, 4 }, { 1, 2, 5 }, { 2, 3, 5 }, { 3, 4, 5 }, { 4, 1, 5 }
+        }
+    }
+}
+
+do
+    local verts, faces = cylinderTemplate(CYLINDER_SIDES)
+    RAW.Cylinder = { verts = verts, faces = faces }
+end
+
+local function sub(a, b) return a[1] - b[1], a[2] - b[2], a[3] - b[3] end
+
+local function cross(ax, ay, az, bx, by, bz)
+    return ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx
+end
+
+-- Fixes each face's winding to counter-clockwise seen from outside, and
+-- finds the edges and the distinct face normals and edge directions. The
+-- distinctness is decided in unit space, which is safe: scaling keeps
+-- parallel lines parallel.
+local function prepare(raw: {any})
+    local verts = raw.verts
+    local n = #verts
+    local cx, cy, cz = 0, 0, 0
+    for i = 1, n do
+        cx += verts[i][1]; cy += verts[i][2]; cz += verts[i][3]
+    end
+    cx, cy, cz = cx / n, cy / n, cz / n
+
+    local faces = {}
+    for f = 1, #raw.faces do
+        local loop = table.clone(raw.faces[f])
+        local a, b, c = verts[loop[1]], verts[loop[2]], verts[loop[3]]
+        local ux, uy, uz = sub(b, a)
+        local vx, vy, vz = sub(c, a)
+        local nx, ny, nz = cross(ux, uy, uz, vx, vy, vz)
+        -- Outward means away from the centroid, which is inside a convex
+        -- shape.
+        local fx, fy, fz = 0, 0, 0
+        for i = 1, #loop do
+            fx += verts[loop[i]][1]; fy += verts[loop[i]][2]; fz += verts[loop[i]][3]
+        end
+        fx, fy, fz = fx / #loop - cx, fy / #loop - cy, fz / #loop - cz
+        if nx * fx + ny * fy + nz * fz < 0 then
+            local reversed = {}
+            for i = #loop, 1, -1 do table.insert(reversed, loop[i]) end
+            loop = reversed
+        end
+        table.insert(faces, loop)
+    end
+
+    -- Unit-space normals, only to decide which faces share an axis.
+    local function faceNormal(loop)
+        local a, b, c = verts[loop[1]], verts[loop[2]], verts[loop[3]]
+        local ux, uy, uz = sub(b, a)
+        local vx, vy, vz = sub(c, a)
+        local nx, ny, nz = cross(ux, uy, uz, vx, vy, vz)
+        local len = math.sqrt(nx * nx + ny * ny + nz * nz)
+        return nx / len, ny / len, nz / len
+    end
+
+    local axes = {}
+    local axisNormals = {}
+    for f = 1, #faces do
+        local nx, ny, nz = faceNormal(faces[f])
+        local fresh = true
+        for i = 1, #axisNormals do
+            local m = axisNormals[i]
+            if math.abs(m[1] * nx + m[2] * ny + m[3] * nz) > 0.9999 then
+                fresh = false
+                break
+            end
+        end
+        if fresh then
+            table.insert(axes, f)
+            table.insert(axisNormals, { nx, ny, nz })
+        end
+    end
+
+    local edges = {}
+    local seen = {}
+    for f = 1, #faces do
+        local loop = faces[f]
+        for i = 1, #loop do
+            local a, b = loop[i], loop[i % #loop + 1]
+            local lo, hi = math.min(a, b), math.max(a, b)
+            local key = lo * 1000 + hi
+            if not seen[key] then
+                seen[key] = true
+                table.insert(edges, { lo, hi })
+            end
+        end
+    end
+
+    -- Each edge's direction class, and one representative per class.
+    local dirs = {}
+    local dirEdge = {}
+    local edgeDir = {}
+    for e = 1, #edges do
+        local a, b = verts[edges[e][1]], verts[edges[e][2]]
+        local dx, dy, dz = sub(b, a)
+        local len = math.sqrt(dx * dx + dy * dy + dz * dz)
+        dx, dy, dz = dx / len, dy / len, dz / len
+        local found = nil
+        for i = 1, #dirs do
+            local m = dirs[i]
+            if math.abs(m[1] * dx + m[2] * dy + m[3] * dz) > 0.9999 then
+                found = i
+                break
+            end
+        end
+        if found == nil then
+            table.insert(dirs, { dx, dy, dz })
+            table.insert(dirEdge, e)
+            found = #dirs
+        end
+        edgeDir[e] = found
+    end
+
+    return table.freeze({
+        verts = verts,
+        faces = faces,
+        axes = axes,
+        edges = edges,
+        dirEdge = dirEdge,
+        edgeDir = edgeDir
+    })
+end
+
+local TEMPLATES = {}
+for name, raw in RAW do TEMPLATES[name] = prepare(raw) end
+
+function Shapes.template(kind: string): {any}?
+    return TEMPLATES[kind]
+end
+
+-- A part's hull in its own frame, at its size: vertex coordinates, face
+-- normals and plane offsets. Cached on the part against the Size value and
+-- shape it was built for, so it is rebuilt only when either changes.
+-- nil for a Ball, which is handled as a sphere everywhere.
+function Shapes.localHull(part: any): {any}?
+    local props = part._props
+    local size = props.Size
+    local kind = Shapes.kindOf(part)
+    local cached = part._hull
+    if cached != nil and rawequal(cached.size, size) and cached.kind == kind then
+        return cached
+    end
+    if kind == "Ball" then
+        rawset(part, "_hull", { size = size, kind = kind, ball = true })
+        return part._hull
+    end
+
+    local template = TEMPLATES[kind]
+    local hx, hy, hz = Shapes.halfExtents(kind, size)
+    local verts = template.verts
+    local n = #verts
+    local x, y, z = {}, {}, {}
+    local radius = 0
+    for i = 1, n do
+        x[i] = verts[i][1] * hx
+        y[i] = verts[i][2] * hy
+        z[i] = verts[i][3] * hz
+        local r = x[i] * x[i] + y[i] * y[i] + z[i] * z[i]
+        if r > radius then radius = r end
+    end
+
+    local faces = template.faces
+    local nx, ny, nz, d = {}, {}, {}, {}
+    for f = 1, #faces do
+        local loop = faces[f]
+        local a, b, c = loop[1], loop[2], loop[3]
+        local ux, uy, uz = x[b] - x[a], y[b] - y[a], z[b] - z[a]
+        local vx, vy, vz = x[c] - x[a], y[c] - y[a], z[c] - z[a]
+        local cx, cy, cz = cross(ux, uy, uz, vx, vy, vz)
+        local len = math.sqrt(cx * cx + cy * cy + cz * cz)
+        nx[f], ny[f], nz[f] = cx / len, cy / len, cz / len
+        d[f] = nx[f] * x[a] + ny[f] * y[a] + nz[f] * z[a]
+    end
+
+    local hull = {
+        size = size,
+        kind = kind,
+        ball = false,
+        n = n,
+        x = x, y = y, z = z,
+        faces = faces,
+        nx = nx, ny = ny, nz = nz, d = d,
+        axes = template.axes,
+        edges = template.edges,
+        dirEdge = template.dirEdge,
+        edgeDir = template.edgeDir,
+        radius = math.sqrt(radius)
+    }
+    rawset(part, "_hull", hull)
+    return hull
+end
+
+-- The radius of a sphere about the part's centre that holds all of it.
+function Shapes.boundingRadius(part: any): number
+    local size = part._props.Size
+    local kind = Shapes.kindOf(part)
+    local hx, hy, hz = Shapes.halfExtents(kind, size)
+    return math.sqrt(hx * hx + hy * hy + hz * hz)
+end
+
+-- RAYS --------------------------------------------------------------------
+
+-- Where a ray in the part's own frame first enters its solid, as
+-- (t, nx, ny, nz) with the outward normal there, or nil. `ox..` is the
+-- origin, `dx..` the direction (any length; t is in its units), and only
+-- 0 <= t <= maxT counts. A ray starting inside reports nil: it never
+-- crosses the surface inwards, which is what a ray cast from inside a part
+-- should see, as in Roblox.
+function Shapes.rayLocal(part: any, ox: number, oy: number, oz: number,
+                         dx: number, dy: number, dz: number, maxT: number)
+    local kind = Shapes.kindOf(part)
+    local size = part._props.Size
+
+    if kind == "Ball" then
+        local r = math.min(size.X, size.Y, size.Z) / 2
+        local a = dx * dx + dy * dy + dz * dz
+        local b = ox * dx + oy * dy + oz * dz
+        local c = ox * ox + oy * oy + oz * oz - r * r
+        if c < 0 then return nil end
+        local disc = b * b - a * c
+        if disc < 0 or a == 0 then return nil end
+        local t = (-b - math.sqrt(disc)) / a
+        if t < 0 or t > maxT then return nil end
+        local px, py, pz = ox + dx * t, oy + dy * t, oz + dz * t
+        return t, px / r, py / r, pz / r
+    end
+
+    if kind == "Cylinder" then
+        local hx = size.X / 2
+        local r = math.min(size.Y, size.Z) / 2
+        local best, bnx, bny, bnz = nil, 0, 0, 0
+        -- Inside already: nothing is entered.
+        if math.abs(ox) <= hx and oy * oy + oz * oz <= r * r then return nil end
+        -- The round side.
+        local a = dy * dy + dz * dz
+        if a > 1e-12 then
+            local b = oy * dy + oz * dz
+            local c = oy * oy + oz * oz - r * r
+            local disc = b * b - a * c
+            if disc >= 0 then
+                local t = (-b - math.sqrt(disc)) / a
+                if t >= 0 and t <= maxT then
+                    local px = ox + dx * t
+                    if math.abs(px) <= hx then
+                        best = t
+                        bnx, bny, bnz = 0, (oy + dy * t) / r, (oz + dz * t) / r
+                    end
+                end
+            end
+        end
+        -- The two flat ends.
+        if math.abs(dx) > 1e-12 then
+            for _, side in { -1, 1 } do
+                local t = (side * hx - ox) / dx
+                if t >= 0 and t <= maxT and (best == nil or t < best) and dx * side < 0 then
+                    local py, pz = oy + dy * t, oz + dz * t
+                    if py * py + pz * pz <= r * r then
+                        best = t
+                        bnx, bny, bnz = side, 0, 0
+                    end
+                end
+            end
+        end
+        if best == nil then return nil end
+        return best, bnx, bny, bnz
+    end
+
+    -- A convex polyhedron: the segment is clipped by every face plane, as
+    -- in Cyrus-Beck. Entering planes push the start up, leaving planes pull
+    -- the end down; the last plane entered is the face that was hit.
+    local hull = Shapes.localHull(part)
+    local enter, leave = 0, maxT
+    local hitFace = nil
+    local nx, ny, nz, d = hull.nx, hull.ny, hull.nz, hull.d
+    for f = 1, #hull.faces do
+        local denom = nx[f] * dx + ny[f] * dy + nz[f] * dz
+        local dist = d[f] - (nx[f] * ox + ny[f] * oy + nz[f] * oz)
+        if math.abs(denom) < 1e-12 then
+            if dist < 0 then return nil end
+        else
+            local t = dist / denom
+            if denom < 0 then
+                if t > enter then
+                    enter = t
+                    hitFace = f
+                end
+            else
+                if t < leave then leave = t end
+            end
+            if enter > leave then return nil end
+        end
+    end
+    if hitFace == nil then return nil end
+    return enter, nx[hitFace], ny[hitFace], nz[hitFace]
+end
+
+-- MESHES ------------------------------------------------------------------
+--
+-- position vec3 + normal vec3 per vertex, u16 indices, counter-clockwise
+-- seen from outside. Polyhedra are flat shaded from their hull, so a wedge
+-- and its collision shape can never disagree; the round shapes are smooth.
+
+local function meshFromTemplate(template: {any})
+    local positions, normals, indices = {}, {}, {}
+    local verts = template.verts
+    for f = 1, #template.faces do
+        local loop = template.faces[f]
+        local a, b, c = verts[loop[1]], verts[loop[2]], verts[loop[3]]
+        local ux, uy, uz = sub(b, a)
+        local vx, vy, vz = sub(c, a)
+        local nx, ny, nz = cross(ux, uy, uz, vx, vy, vz)
+        local len = math.sqrt(nx * nx + ny * ny + nz * nz)
+        nx, ny, nz = nx / len, ny / len, nz / len
+        local base = #positions
+        for i = 1, #loop do
+            local v = verts[loop[i]]
+            table.insert(positions, { v[1] * 0.5, v[2] * 0.5, v[3] * 0.5 })
+            table.insert(normals, { nx, ny, nz })
+        end
+        for i = 2, #loop - 1 do
+            table.insert(indices, base)
+            table.insert(indices, base + i - 1)
+            table.insert(indices, base + i)
+        end
+    end
+    return positions, normals, indices
+end
+
+local function sphereMesh(rings: number, segments: number)
+    local positions, normals, indices = {}, {}, {}
+    for r = 0, rings do
+        local phi = r / rings * math.pi
+        local y = math.cos(phi)
+        local s = math.sin(phi)
+        for g = 0, segments do
+            local theta = g / segments * math.pi * 2
+            local x, z = s * math.cos(theta), -s * math.sin(theta)
+            table.insert(positions, { x * 0.5, y * 0.5, z * 0.5 })
+            table.insert(normals, { x, y, z })
+        end
+    end
+    local stride = segments + 1
+    for r = 0, rings - 1 do
+        for g = 0, segments - 1 do
+            local a = r * stride + g
+            local b = a + stride
+            -- Rings run top to bottom and segments anticlockwise seen from
+            -- above, so (a, b, b+1) faces out.
+            table.insert(indices, a)
+            table.insert(indices, b)
+            table.insert(indices, b + 1)
+            table.insert(indices, a)
+            table.insert(indices, b + 1)
+            table.insert(indices, a + 1)
+        end
+    end
+    return positions, normals, indices
+end
+
+local function cylinderMesh(segments: number)
+    local positions, normals, indices = {}, {}, {}
+    -- The side, smooth.
+    for g = 0, segments do
+        local a = g / segments * math.pi * 2
+        local y, z = math.cos(a), math.sin(a)
+        table.insert(positions, { -0.5, y * 0.5, z * 0.5 })
+        table.insert(normals, { 0, y, z })
+        table.insert(positions, { 0.5, y * 0.5, z * 0.5 })
+        table.insert(normals, { 0, y, z })
+    end
+    for g = 0, segments - 1 do
+        local a = g * 2
+        -- Going round from +Y towards +Z, the outward side of the quad
+        -- (left at x=-0.5, right at x=+0.5) is counter-clockwise as
+        -- (a, a+2, a+3), (a, a+3, a+1).
+        table.insert(indices, a)
+        table.insert(indices, a + 2)
+        table.insert(indices, a + 3)
+        table.insert(indices, a)
+        table.insert(indices, a + 3)
+        table.insert(indices, a + 1)
+    end
+    -- The two ends, flat, as fans.
+    for _, side in { -1, 1 } do
+        local centre = #positions
+        table.insert(positions, { side * 0.5, 0, 0 })
+        table.insert(normals, { side, 0, 0 })
+        for g = 0, segments do
+            local a = g / segments * math.pi * 2
+            table.insert(positions, { side * 0.5, math.cos(a) * 0.5, math.sin(a) * 0.5 })
+            table.insert(normals, { side, 0, 0 })
+        end
+        for g = 0, segments - 1 do
+            if side > 0 then
+                table.insert(indices, centre)
+                table.insert(indices, centre + 1 + g)
+                table.insert(indices, centre + 2 + g)
+            else
+                table.insert(indices, centre)
+                table.insert(indices, centre + 2 + g)
+                table.insert(indices, centre + 1 + g)
+            end
+        end
+    end
+    return positions, normals, indices
+end
+
+-- Checks each triangle against its vertices' normals and flips the ones
+-- that face inwards. The generators above are written to be right; this is
+-- what makes "right" something the code keeps true rather than something
+-- a comment claims.
+local function orient(positions, normals, indices)
+    for t = 1, #indices, 3 do
+        local i0, i1, i2 = indices[t] + 1, indices[t + 1] + 1, indices[t + 2] + 1
+        local a, b, c = positions[i0], positions[i1], positions[i2]
+        local ux, uy, uz = sub(b, a)
+        local vx, vy, vz = sub(c, a)
+        local nx, ny, nz = cross(ux, uy, uz, vx, vy, vz)
+        local m = normals[i0]
+        if nx * m[1] + ny * m[2] + nz * m[3] < 0 then
+            indices[t + 1], indices[t + 2] = indices[t + 2], indices[t + 1]
+        end
+    end
+end
+
+local function pack(positions, normals, indices)
+    orient(positions, normals, indices)
+    local vertexBytes = buffer.create(#positions * 24)
+    for i = 1, #positions do
+        local o = (i - 1) * 24
+        local p, n = positions[i], normals[i]
+        buffer.writef32(vertexBytes, o, p[1])
+        buffer.writef32(vertexBytes, o + 4, p[2])
+        buffer.writef32(vertexBytes, o + 8, p[3])
+        buffer.writef32(vertexBytes, o + 12, n[1])
+        buffer.writef32(vertexBytes, o + 16, n[2])
+        buffer.writef32(vertexBytes, o + 20, n[3])
+    end
+    -- An even number of u16 indices keeps the buffer a multiple of 4
+    -- bytes, which GPU writes require.
+    local count = #indices
+    local indexBytes = buffer.create(((count * 2 + 3) // 4) * 4)
+    for i = 1, count do
+        buffer.writeu16(indexBytes, (i - 1) * 2, indices[i])
+    end
+    return { vertices = vertexBytes, indices = indexBytes, count = count, vertexCount = #positions }
+end
+
+local meshCache = {}
+
+-- The render mesh for a shape kind, built on first use.
+function Shapes.mesh(kind: string): {any}
+    local cached = meshCache[kind]
+    if cached != nil then return cached end
+    local positions, normals, indices
+    if kind == "Ball" then
+        positions, normals, indices = sphereMesh(16, 24)
+    elseif kind == "Cylinder" then
+        positions, normals, indices = cylinderMesh(32)
+    else
+        positions, normals, indices = meshFromTemplate(TEMPLATES[kind])
+    end
+    local mesh = pack(positions, normals, indices)
+    meshCache[kind] = mesh
+    return mesh
+end
+
+return table.freeze(Shapes)

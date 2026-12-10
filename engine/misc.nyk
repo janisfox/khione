@@ -1,0 +1,469 @@
+--!importall
+-- The rest of what a Roblox place is made of: value objects, scripts, the
+-- storage services, characters, decals, sounds and effects.
+--
+-- Most of these are DATA here. Khione runs Neyuki, not Luau, so a Script's
+-- Source is kept but not run; a Sound is kept but not played (there is no
+-- audio dependency); a ParticleEmitter is kept but not drawn. They exist so
+-- an imported place keeps its whole tree, a script can find and read them,
+-- and a game built on Khione can give them behaviour of its own.
+--
+-- What does behave: value objects fire Changed with their new value, as in
+-- Roblox; CollectionService finds tagged instances; PhysicsService manages
+-- collision groups.
+
+local Instance = require("@pkg/janis/khione/engine/instance")
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+local CFrame = require("@pkg/janis/khione/engine/cframe")
+local Color3 = require("@pkg/janis/khione/engine/color3")
+local BrickColor = require("@pkg/janis/khione/engine/brickcolor")
+local Physics = require("@pkg/janis/khione/engine/physics")
+local Signal = require("@pkg/janis/khione/engine/signal")
+
+-- Registers TweenService and Debris.
+require("@pkg/janis/khione/engine/tween")
+
+local checks = Instance.checks
+
+-- VALUES ------------------------------------------------------------------
+
+-- Roblox's value objects fire Changed with the new VALUE, not the property
+-- name, so `value.Changed:Connect(function(new) ... end)` works as there.
+local function valueClass(name: string, default: any, check: any)
+    local class = Instance.defineClass({
+        name = name,
+        super = "ValueBase",
+        properties = {
+            Value = { default = default, check = check }
+        },
+        signals = { "Changed" },
+        propertyChanged = function(self, key: string)
+            -- The generic Changed already fired with the name; Roblox's
+            -- value objects report the value. ValueChanged carries the
+            -- value for listeners that want it unambiguously.
+            if key == "Value" then
+                Instance.fire(self, "ValueChanged", self._props.Value)
+            end
+        end
+    })
+    class.valueChanged = true
+end
+
+Instance.defineClass({ name = "ValueBase", super = "Instance", signals = { "ValueChanged" } })
+
+local function brickCheck(value: any, where: string)
+    if not BrickColor.is(value) then error(where .. " expects a BrickColor") end
+    return value
+end
+
+valueClass("StringValue", "", checks.string)
+valueClass("NumberValue", 0, checks.number)
+valueClass("IntValue", 0, function(v, where) return math.floor(checks.number(v, where)) end)
+valueClass("BoolValue", false, checks.boolean)
+valueClass("Vector3Value", Vector3.zero, checks.Vector3)
+valueClass("CFrameValue", CFrame.identity, checks.CFrame)
+valueClass("Color3Value", Color3.black, checks.Color3)
+valueClass("BrickColorValue", BrickColor.new(194), brickCheck)
+valueClass("ObjectValue", nil, checks.instance())
+valueClass("RayValue", nil, function(v) return v end)
+
+-- SCRIPTS -----------------------------------------------------------------
+
+Instance.defineClass({
+    name = "LuaSourceContainer",
+    super = "Instance",
+    properties = {
+        Source = { default = "", check = checks.string }
+    }
+})
+Instance.defineClass({
+    name = "BaseScript",
+    super = "LuaSourceContainer",
+    properties = {
+        Enabled = { default = true, check = checks.boolean },
+        Disabled = { default = false, check = checks.boolean },
+        RunContext = { default = "Legacy", check = checks.string }
+    }
+})
+Instance.defineClass({ name = "Script", super = "BaseScript" })
+Instance.defineClass({ name = "LocalScript", super = "Script" })
+Instance.defineClass({ name = "ModuleScript", super = "LuaSourceContainer" })
+
+-- CONTAINERS AND SERVICES -------------------------------------------------
+
+for _, name in {
+    "ReplicatedStorage", "ReplicatedFirst", "ServerStorage", "ServerScriptService",
+    "StarterGui", "StarterPack", "Teams", "SoundService", "Chat", "TextService",
+    "HttpService", "ContextActionService", "GuiService", "Backpack",
+    "StarterCharacterScripts", "StarterPlayerScripts", "Configuration", "Accoutrement"
+} do
+    Instance.defineClass({ name = name, super = "Instance" })
+end
+
+Instance.defineClass({
+    name = "StarterPlayer",
+    super = "Instance",
+    properties = {
+        CharacterWalkSpeed = { default = 16, check = checks.number },
+        CharacterJumpPower = { default = 50, check = checks.number },
+        CharacterJumpHeight = { default = 7.2, check = checks.number },
+        CameraMaxZoomDistance = { default = 128, check = checks.number },
+        CameraMinZoomDistance = { default = 0.5, check = checks.number }
+    }
+})
+
+Instance.defineClass({
+    name = "Players",
+    super = "Instance",
+    properties = {
+        MaxPlayers = { default = 1, check = checks.number },
+        CharacterAutoLoads = { default = true, check = checks.boolean }
+    },
+    derived = {
+        -- No players: Khione is single-player and has no avatar service.
+        LocalPlayer = { get = function(self) return nil end }
+    },
+    methods = {
+        GetPlayers = function(self) return {} end
+    },
+    signals = { "PlayerAdded", "PlayerRemoving" }
+})
+
+Instance.defineClass({
+    name = "Team",
+    super = "Instance",
+    properties = {
+        TeamColor = { default = BrickColor.new(1), check = brickCheck },
+        AutoAssignable = { default = true, check = checks.boolean }
+    }
+})
+
+Instance.defineClass({
+    name = "PhysicsService",
+    super = "Instance",
+    methods = {
+        RegisterCollisionGroup = function(self, name: string)
+            Physics.registerCollisionGroup(name)
+            Instance.bumpStructure()
+        end,
+        UnregisterCollisionGroup = function(self, name: string)
+            Physics.unregisterCollisionGroup(name)
+            Instance.bumpStructure()
+        end,
+        RenameCollisionGroup = function(self, from: string, to: string)
+            Physics.renameCollisionGroup(from, to)
+            Instance.bumpStructure()
+        end,
+        IsCollisionGroupRegistered = function(self, name: string): boolean
+            return Physics.isCollisionGroupRegistered(name)
+        end,
+        CollisionGroupSetCollidable = function(self, a: string, b: string, collidable: boolean)
+            checks.boolean(collidable, "PhysicsService:CollisionGroupSetCollidable")
+            Physics.setCollidable(a, b, collidable)
+        end,
+        CollisionGroupsAreCollidable = function(self, a: string, b: string): boolean
+            return Physics.groupsCollide(a, b)
+        end,
+        GetRegisteredCollisionGroups = function(self): {any}
+            local out = {}
+            for i, name in Physics.collisionGroups() do
+                table.insert(out, { id = i - 1, name = name })
+            end
+            return out
+        end,
+        GetMaxCollisionGroups = function(self): number return 32 end
+    }
+})
+
+-- TAGS --------------------------------------------------------------------
+--
+-- Tags live on the instance (Instance:AddTag), so cloning keeps them and a
+-- destroyed instance takes its tags with it. CollectionService finds them
+-- by walking its DataModel.
+
+local tagSignals = { added = {}, removed = {} }
+
+local function tagSignal(kind: string, tag: string)
+    local list = tagSignals[kind]
+    local signal = list[tag]
+    if signal == nil then
+        signal = Signal.new("CollectionService." .. kind .. "." .. tag)
+        list[tag] = signal
+    end
+    return signal
+end
+
+Instance.defineClass({
+    name = "CollectionService",
+    super = "Instance",
+    methods = {
+        AddTag = function(self, instance: any, tag: string) instance:AddTag(tag) end,
+        RemoveTag = function(self, instance: any, tag: string) instance:RemoveTag(tag) end,
+        HasTag = function(self, instance: any, tag: string): boolean return instance:HasTag(tag) end,
+        GetTags = function(self, instance: any): {string} return instance:GetTags() end,
+
+        -- Every tagged instance in this DataModel.
+        GetTagged = function(self, tag: string): {any}
+            checks.string(tag, "CollectionService:GetTagged")
+            local root = self._parent
+            local out = {}
+            if root == nil then return out end
+            for _, node in root:GetDescendants() do
+                local tags = node._tags
+                if tags != nil and tags[tag] then table.insert(out, node) end
+            end
+            return out
+        end,
+
+        GetAllTags = function(self): {string}
+            local root = self._parent
+            local seen = {}
+            local out = {}
+            if root == nil then return out end
+            for _, node in root:GetDescendants() do
+                if node._tags != nil then
+                    for tag, _ in node._tags do
+                        if not seen[tag] then
+                            seen[tag] = true
+                            table.insert(out, tag)
+                        end
+                    end
+                end
+            end
+            table.sort(out)
+            return out
+        end,
+
+        GetInstanceAddedSignal = function(self, tag: string) return tagSignal("added", tag) end,
+        GetInstanceRemovedSignal = function(self, tag: string) return tagSignal("removed", tag) end
+    }
+})
+
+-- Wired into every Instance from here, so the tree module stays free of
+-- the services that use it.
+Instance.onTag(function(instance: any, tag: string, added: boolean)
+    local signal = tagSignals[added and "added" or "removed"][tag]
+    if signal != nil then signal:Fire(instance) end
+end)
+
+-- CHARACTERS --------------------------------------------------------------
+
+-- A Humanoid's numbers, for scripts and imported characters. There is no
+-- character controller: Health and the speeds are data a game can act on.
+Instance.defineClass({
+    name = "Humanoid",
+    super = "Instance",
+    properties = {
+        Health = { default = 100, check = checks.number },
+        MaxHealth = { default = 100, check = checks.number },
+        WalkSpeed = { default = 16, check = checks.number },
+        JumpPower = { default = 50, check = checks.number },
+        JumpHeight = { default = 7.2, check = checks.number },
+        UseJumpPower = { default = true, check = checks.boolean },
+        HipHeight = { default = 2, check = checks.number },
+        AutoRotate = { default = true, check = checks.boolean },
+        DisplayName = { default = "", check = checks.string },
+        RigType = { default = "R15", check = checks.string },
+        Sit = { default = false, check = checks.boolean },
+        Jump = { default = false, check = checks.boolean },
+        PlatformStand = { default = false, check = checks.boolean },
+        MoveDirection = { default = Vector3.zero, check = checks.Vector3 },
+        RootPart = { default = nil, check = checks.instance("BasePart") }
+    },
+    signals = { "Died", "HealthChanged", "Running", "Jumping", "MoveToFinished", "Touched" },
+    propertyChanged = function(self, key: string)
+        if key == "Health" then
+            local props = self._props
+            if props.Health > props.MaxHealth then
+                props.Health = props.MaxHealth
+            end
+            Instance.fire(self, "HealthChanged", props.Health)
+            if props.Health <= 0 and not self._died then
+                rawset(self, "_died", true)
+                Instance.fire(self, "Died")
+            end
+        end
+    end,
+    methods = {
+        TakeDamage = function(self, amount: number)
+            checks.number(amount, "Humanoid:TakeDamage")
+            self.Health = math.max(self._props.Health - amount, 0)
+        end,
+        -- Records the request; a game's own controller walks there.
+        MoveTo = function(self, position: any, part: any?)
+            rawset(self, "_moveTarget", position)
+        end,
+        Move = function(self, direction: any, relativeToCamera: boolean?)
+            self.MoveDirection = direction
+        end,
+        GetState = function(self): string
+            if self._props.Health <= 0 then return "Dead" end
+            return "Running"
+        end,
+        ChangeState = function(self, state: string) end
+    }
+})
+
+Instance.defineClass({ name = "Accessory", super = "Accoutrement" })
+Instance.defineClass({ name = "Shirt", super = "Instance",
+    properties = { ShirtTemplate = { default = "", check = checks.string } } })
+Instance.defineClass({ name = "Pants", super = "Instance",
+    properties = { PantsTemplate = { default = "", check = checks.string } } })
+Instance.defineClass({ name = "BodyColors", super = "Instance" })
+Instance.defineClass({ name = "Animator", super = "Instance" })
+Instance.defineClass({ name = "Animation", super = "Instance",
+    properties = { AnimationId = { default = "", check = checks.string } } })
+Instance.defineClass({ name = "AnimationController", super = "Instance" })
+Instance.defineClass({ name = "Tool", super = "Model",
+    properties = {
+        RequiresHandle = { default = true, check = checks.boolean },
+        CanBeDropped = { default = true, check = checks.boolean },
+        ToolTip = { default = "", check = checks.string }
+    },
+    signals = { "Activated", "Deactivated", "Equipped", "Unequipped" }
+})
+Instance.defineClass({ name = "SpecialMesh", super = "Instance",
+    properties = {
+        MeshType = { default = "Head", check = checks.string },
+        MeshId = { default = "", check = checks.string },
+        TextureId = { default = "", check = checks.string },
+        Scale = { default = Vector3.new(1, 1, 1), check = checks.Vector3 },
+        Offset = { default = Vector3.zero, check = checks.Vector3 }
+    }
+})
+Instance.defineClass({ name = "ClickDetector", super = "Instance",
+    properties = { MaxActivationDistance = { default = 32, check = checks.number } },
+    signals = { "MouseClick", "MouseHoverEnter", "MouseHoverLeave", "RightMouseClick" }
+})
+Instance.defineClass({ name = "ProximityPrompt", super = "Instance",
+    properties = {
+        ActionText = { default = "Interact", check = checks.string },
+        ObjectText = { default = "", check = checks.string },
+        HoldDuration = { default = 0, check = checks.number },
+        MaxActivationDistance = { default = 10, check = checks.number },
+        Enabled = { default = true, check = checks.boolean }
+    },
+    signals = { "Triggered", "PromptShown", "PromptHidden" }
+})
+
+-- SURFACES ----------------------------------------------------------------
+
+local FACE = checks.enum({ "Front", "Back", "Top", "Bottom", "Left", "Right" })
+
+-- An image on one face of its part. Recorded, not drawn: images on 3D
+-- surfaces need per-part textures the renderer does not bind yet.
+Instance.defineClass({
+    name = "FaceInstance",
+    super = "Instance",
+    properties = { Face = { default = "Front", check = FACE } }
+})
+Instance.defineClass({
+    name = "Decal",
+    super = "FaceInstance",
+    properties = {
+        Texture = { default = "", check = checks.string },
+        Color3 = { default = Color3.white, check = checks.Color3 },
+        Transparency = { default = 0, check = checks.range(0, 1) },
+        ZIndex = { default = 1, check = checks.number }
+    }
+})
+Instance.defineClass({
+    name = "Texture",
+    super = "Decal",
+    properties = {
+        StudsPerTileU = { default = 2, check = checks.number },
+        StudsPerTileV = { default = 2, check = checks.number },
+        OffsetStudsU = { default = 0, check = checks.number },
+        OffsetStudsV = { default = 0, check = checks.number }
+    }
+})
+Instance.defineClass({ name = "SurfaceAppearance", super = "Instance" })
+
+-- SOUND AND EFFECTS -------------------------------------------------------
+
+Instance.defineClass({
+    name = "Sound",
+    super = "Instance",
+    properties = {
+        SoundId = { default = "", check = checks.string },
+        Volume = { default = 0.5, check = checks.range(0, 10) },
+        PlaybackSpeed = { default = 1, check = checks.number },
+        Looped = { default = false, check = checks.boolean },
+        Playing = { default = false, check = checks.boolean },
+        TimePosition = { default = 0, check = checks.number },
+        RollOffMaxDistance = { default = 10000, check = checks.number }
+    },
+    signals = { "Played", "Ended", "Stopped", "Paused", "Resumed", "Loaded" },
+    methods = {
+        Play = function(self)
+            self.Playing = true
+            Instance.fire(self, "Played", self._props.SoundId)
+        end,
+        Stop = function(self)
+            self.Playing = false
+            self.TimePosition = 0
+            Instance.fire(self, "Stopped", self._props.SoundId)
+        end,
+        Pause = function(self)
+            self.Playing = false
+            Instance.fire(self, "Paused", self._props.SoundId)
+        end,
+        Resume = function(self)
+            self.Playing = true
+            Instance.fire(self, "Resumed", self._props.SoundId)
+        end
+    }
+})
+Instance.defineClass({ name = "SoundGroup", super = "Instance",
+    properties = { Volume = { default = 0.5, check = checks.number } } })
+
+for _, name in { "ParticleEmitter", "Beam", "Trail", "Fire", "Smoke", "Sparkles", "Explosion", "Highlight",
+                  "SelectionBox", "ForceField", "Dialog", "DialogChoice", "Hint", "Message" } do
+    Instance.defineClass({
+        name = name,
+        super = "Instance",
+        properties = {
+            Enabled = { default = true, check = checks.boolean }
+        }
+    })
+end
+
+-- RAY ---------------------------------------------------------------------
+
+local Ray = {}
+local rayMt = { __kind = "Ray" }
+
+rayMt.__index = function(self, key: string)
+    if key == "Unit" then
+        return Ray.new(self.Origin, self.Direction.Unit)
+    end
+    if key == "ClosestPoint" then
+        return function(_, point: any)
+            local d = self.Direction.Unit
+            local t = math.max((point - self.Origin):Dot(d), 0)
+            return self.Origin + d * t
+        end
+    end
+    if key == "Distance" then
+        return function(_, point: any)
+            return (point - self:ClosestPoint(point)).Magnitude
+        end
+    end
+    return nil
+end
+
+rayMt.__tostring = function(r)
+    return "Ray{" .. tostring(r.Origin) .. ", " .. tostring(r.Direction) .. "}"
+end
+
+function Ray.new(origin: any, direction: any)
+    checks.Vector3(origin, "Ray.new")
+    checks.Vector3(direction, "Ray.new")
+    return table.freeze(setmetatable({ Origin = origin, Direction = direction }, rayMt))
+end
+
+function Ray.is(value: any): boolean
+    return type(value) == "table" and getmetatable(value) == rayMt
+end
+
+return table.freeze({ Ray = table.freeze(Ray) })

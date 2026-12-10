@@ -1,0 +1,516 @@
+--!importall
+-- Checks for the rigid-body simulation and spatial queries. Run with:
+--     neyuki run engine/_test_physics.nyk
+--
+-- Every scene is a fresh DataModel stepped with Workspace:StepPhysics, so
+-- no window or GPU is involved. Tolerances are loose on purpose: these pin
+-- behaviour (lands, rests, sleeps, swings, stops at the rope) rather than
+-- the exact numbers of one solver.
+local Instance = require("engine/instance")
+require("engine/classes")
+local Physics = require("engine/physics")
+local Tween = require("engine/tween")
+local Vector3 = require("engine/vector3")
+local CFrame = require("engine/cframe")
+local Color3 = require("engine/color3")
+local PhysicalProperties = require("engine/physicalproperties")
+local BrickColor = require("engine/brickcolor")
+local Shapes = require("engine/shapes")
+local RaycastParams = Physics.RaycastParams
+local OverlapParams = Physics.OverlapParams
+local TweenInfo = Tween.TweenInfo
+
+local failures = 0
+local checks = 0
+
+function check(name: string, ok: boolean, detail: string?)
+    checks += 1
+    if ok then
+        print("  ok   " .. name)
+    else
+        failures += 1
+        print("  FAIL " .. name .. (detail != nil and ("  -> " .. detail) or ""))
+    end
+end
+
+local function near(a: number, b: number, eps: number): boolean
+    return math.abs(a - b) <= eps
+end
+
+local function scene()
+    local game = Instance.new("DataModel")
+    local ws = game.Workspace
+    local base = Instance.new("Part", {
+        Name = "Baseplate", Size = Vector3.new(200, 2, 200), CFrame = CFrame.new(0, -1, 0), Parent = ws
+    })
+    return game, ws, base
+end
+
+local function box(ws, size, cf, props)
+    local part = Instance.new("Part", { Size = size, CFrame = cf, Anchored = false, Parent = ws })
+    if props != nil then
+        for key, value in props do part[key] = value end
+    end
+    return part
+end
+
+local function run(ws, seconds: number)
+    for _ = 1, math.floor(seconds * 60 + 0.5) do ws:StepPhysics(1 / 60) end
+end
+
+print("Properties")
+do
+    local _, ws = scene()
+    local p = box(ws, Vector3.new(2, 2, 2), CFrame.new(0, 10, 0))
+    check("mass is density times volume", near(p:GetMass(), 0.7 * 8, 1e-6), tostring(p:GetMass()))
+    p.Material = "Concrete"
+    check("material changes density", near(p.Mass, 2.4 * 8, 1e-6), tostring(p.Mass))
+    p.CustomPhysicalProperties = PhysicalProperties.new(1, 0.5, 0.2)
+    check("custom physical properties win", near(p.Mass, 8, 1e-6))
+    p.Shape = "Ball"
+    check("ball volume", near(p.Mass, 4 / 3 * math.pi, 1e-6), tostring(p.Mass))
+    check("BrickColor round-trips", p.BrickColor.Name != nil)
+    p.BrickColor = BrickColor.new("Really red")
+    check("setting BrickColor sets Color", p.Color.R > 0.99 and p.Color.G < 0.01)
+    local pp = PhysicalProperties.new("Ice")
+    check("material physical properties", near(pp.Friction, 0.02, 1e-6))
+    check("hull of a wedge has 6 vertices", Shapes.localHull(Instance.new("WedgePart", { Size = Vector3.new(2, 2, 2) })).n == 6)
+end
+
+print("Falling and resting")
+do
+    local _, ws = scene()
+    local p = box(ws, Vector3.new(2, 2, 2), CFrame.new(0, 100, 0))
+    run(ws, 0.5)
+    local expected = 100 - 0.5 * 196.2 * 0.25
+    check("free fall follows gravity", near(p.Position.Y, expected, 0.5),
+        string.format("%.3f vs %.3f", p.Position.Y, expected))
+    check("velocity is g*t", near(p.AssemblyLinearVelocity.Y, -196.2 * 0.5, 1), tostring(p.AssemblyLinearVelocity))
+    run(ws, 3)
+    check("lands on the baseplate", near(p.Position.Y, 1, 0.05), tostring(p.Position))
+    check("comes to rest", p.AssemblyLinearVelocity.Magnitude < 0.05)
+    check("goes to sleep", select(4, Physics.assemblyInfo(p)) == true)
+    check("anchored baseplate never moves", near(ws.Baseplate.Position.Y, -1, 1e-9))
+end
+
+do
+    local _, ws = scene()
+    local p = box(ws, Vector3.new(4, 2, 4), CFrame.new(0, 8, 0) * CFrame.Angles(0.4, 0.3, 0.2))
+    run(ws, 4)
+    local up = p.CFrame.UpVector
+    check("tumbling box settles on a face", near(p.Position.Y, 1, 0.05) or near(p.Position.Y, 2, 0.05),
+        tostring(p.Position))
+    check("settled box sits square", math.abs(up.Y) > 0.99 or math.abs(up.Y) < 0.01, tostring(up))
+end
+
+do
+    local _, ws = scene()
+    ws.Gravity = 0
+    local p = box(ws, Vector3.new(2, 2, 2), CFrame.new(0, 20, 0))
+    run(ws, 1)
+    check("zero gravity floats", near(p.Position.Y, 20, 1e-6))
+    p.AssemblyLinearVelocity = Vector3.new(3, 0, 0)
+    run(ws, 1)
+    check("set velocity carries", near(p.Position.X, 3, 0.05), tostring(p.Position))
+end
+
+print("Stacks")
+do
+    local _, ws = scene()
+    local boxes = {}
+    for i = 1, 6 do
+        table.insert(boxes, box(ws, Vector3.new(2, 2, 2), CFrame.new(0.05 * (i % 2), 1 + (i - 1) * 2, 0)))
+    end
+    run(ws, 6)
+    local top = boxes[6].Position
+    check("six-box stack stands", near(top.Y, 11, 0.1) and math.abs(top.X) < 0.2, tostring(top))
+    local sleeping = true
+    for _, b in boxes do sleeping = sleeping and select(4, Physics.assemblyInfo(b)) end
+    check("the whole stack sleeps", sleeping)
+    -- Knocking the bottom box wakes the island.
+    boxes[1]:ApplyImpulse(Vector3.new(0, 0, 50))
+    check("impulse wakes the body", not select(4, Physics.assemblyInfo(boxes[1])))
+end
+
+do
+    local _, ws = scene()
+    local boxes = {}
+    for row = 0, 3 do
+        for k = 0, 3 - row do
+            table.insert(boxes, box(ws, Vector3.new(2, 2, 2), CFrame.new(k * 2.05 + row * 1.025, 1 + row * 2, 0)))
+        end
+    end
+    run(ws, 5)
+    local apex = boxes[#boxes].Position
+    check("pyramid holds", near(apex.Y, 7, 0.15) and near(apex.X, 3.075, 0.3), tostring(apex))
+end
+
+print("Shapes")
+do
+    local _, ws = scene()
+    local ball = box(ws, Vector3.new(2, 2, 2), CFrame.new(0, 5, 0), { Shape = "Ball" })
+    run(ws, 2)
+    check("ball rests on its radius", near(ball.Position.Y, 1, 0.05), tostring(ball.Position))
+    ball.AssemblyLinearVelocity = Vector3.new(10, 0, 0)
+    run(ws, 0.5)
+    check("ball rolls", ball.AssemblyAngularVelocity.Magnitude > 1, tostring(ball.AssemblyAngularVelocity))
+    check("rolling ball moves", ball.Position.X > 2, tostring(ball.Position))
+end
+
+do
+    local _, ws = scene()
+    local a = box(ws, Vector3.new(2, 2, 2), CFrame.new(0, 3, 0), { Shape = "Ball" })
+    local b = box(ws, Vector3.new(2, 2, 2), CFrame.new(0.3, 6, 0), { Shape = "Ball" })
+    run(ws, 4)
+    check("balls do not interpenetrate", (a.Position - b.Position).Magnitude > 1.95,
+        tostring((a.Position - b.Position).Magnitude))
+end
+
+do
+    local _, ws = scene()
+    local cyl = box(ws, Vector3.new(4, 2, 2), CFrame.new(0, 5, 0), { Shape = "Cylinder" })
+    run(ws, 3)
+    check("cylinder lies on its side", near(cyl.Position.Y, 1, 0.08), tostring(cyl.Position))
+end
+
+do
+    local _, ws = scene()
+    -- A ramp: a wedge rising toward +Z (its sloped face looks forward,
+    -- toward -Z). Ice slides, rough rubber does not.
+    local ramp = Instance.new("WedgePart", {
+        Size = Vector3.new(10, 6, 20), CFrame = CFrame.new(0, 3, 0), Anchored = true, Parent = ws
+    })
+    local slider = box(ws, Vector3.new(2, 2, 2), CFrame.new(-2.5, 3.5, -2.3) * CFrame.Angles(-math.atan2(6, 20), 0, 0),
+        { Material = "Ice" })
+    local sticky = box(ws, Vector3.new(2, 2, 2), CFrame.new(2.5, 3.5, -2.3) * CFrame.Angles(-math.atan2(6, 20), 0, 0),
+        { CustomPhysicalProperties = PhysicalProperties.new(1, 2, 0, 100, 1) })
+    local startSticky = sticky.Position
+    run(ws, 1.5)
+    check("ice slides down the wedge", slider.Position.Z < -6, tostring(slider.Position))
+    check("high friction holds on the wedge", (sticky.Position - startSticky).Magnitude < 0.3,
+        tostring(sticky.Position))
+    check("ramp untouched", ramp.Position == Vector3.new(0, 3, 0))
+end
+
+print("Assemblies")
+do
+    local _, ws = scene()
+    local a = box(ws, Vector3.new(2, 2, 2), CFrame.new(0, 10, 0))
+    local b = box(ws, Vector3.new(2, 2, 2), CFrame.new(3, 10, 0))
+    local weld = Instance.new("WeldConstraint", { Part0 = a, Part1 = b, Parent = a })
+    check("welded parts share a root", a.AssemblyRootPart == b.AssemblyRootPart)
+    check("assembly mass sums", near(a.AssemblyMass, 2 * 5.6, 1e-6), tostring(a.AssemblyMass))
+    check("connected parts", #a:GetConnectedParts() == 2)
+    run(ws, 3)
+    check("weld keeps the offset", near((a.Position - b.Position).Magnitude, 3, 0.01))
+    check("welded pair lands", near(a.Position.Y, 1, 0.05) and near(b.Position.Y, 1, 0.05), tostring(a.Position))
+    weld:Destroy()
+    check("destroying the weld splits", a.AssemblyRootPart != b.AssemblyRootPart)
+end
+
+do
+    local _, ws = scene()
+    local anchor = Instance.new("Part", { Size = Vector3.new(2, 2, 2), CFrame = CFrame.new(0, 10, 0), Anchored = true, Parent = ws })
+    local hang = box(ws, Vector3.new(2, 2, 2), CFrame.new(0, 7, 0))
+    Instance.new("Weld", { Part0 = anchor, Part1 = hang, C0 = CFrame.new(0, -3, 0), Parent = anchor })
+    run(ws, 1)
+    check("welded to an anchored part holds", near(hang.Position.Y, 7, 1e-6), tostring(hang.Position))
+    check("anchored assembly", hang:GetRootPart() == anchor)
+end
+
+do
+    local _, ws = scene()
+    local a = box(ws, Vector3.new(2, 2, 2), CFrame.new(0, 3, 0))
+    local b = box(ws, Vector3.new(2, 2, 2), CFrame.new(3, 3, 0))
+    Instance.new("WeldConstraint", { Part0 = a, Part1 = b, Parent = a })
+    a.CFrame = CFrame.new(0, 20, 0)
+    ws:StepPhysics(1 / 60)
+    check("moving one welded part moves the assembly", b.Position.Y > 19, tostring(b.Position))
+end
+
+do
+    local _, ws = scene()
+    local m = box(ws, Vector3.new(2, 2, 2), CFrame.new(0, 3, 0), { Massless = true })
+    local n = box(ws, Vector3.new(2, 2, 2), CFrame.new(2, 3, 0))
+    Instance.new("WeldConstraint", { Part0 = m, Part1 = n, Parent = m })
+    check("massless part adds no mass", near(n.AssemblyMass, 5.6, 1e-6), tostring(n.AssemblyMass))
+end
+
+print("Impulses")
+do
+    local _, ws = scene()
+    ws.Gravity = 0
+    local p = box(ws, Vector3.new(2, 2, 2), CFrame.new(0, 20, 0))
+    p:ApplyImpulse(Vector3.new(5.6 * 2, 0, 0))
+    check("impulse sets velocity", near(p.AssemblyLinearVelocity.X, 2, 1e-6), tostring(p.AssemblyLinearVelocity))
+    p:ApplyAngularImpulse(Vector3.new(0, 1, 0))
+    check("angular impulse spins", p.AssemblyAngularVelocity.Y > 0)
+    local q = box(ws, Vector3.new(2, 2, 2), CFrame.new(10, 20, 0))
+    q:ApplyImpulseAtPosition(Vector3.new(0, 0, 5), Vector3.new(11, 20, 0))
+    check("off-centre impulse spins too", q.AssemblyAngularVelocity.Magnitude > 0.1)
+    check("velocity at a point", q:GetVelocityAtPosition(q.Position).Magnitude > 0)
+end
+
+print("Touched")
+do
+    local _, ws, base = scene()
+    local p = box(ws, Vector3.new(2, 2, 2), CFrame.new(0, 4, 0))
+    local touched, ended = {}, 0
+    p.Touched:Connect(function(other) table.insert(touched, other) end)
+    p.TouchEnded:Connect(function() ended += 1 end)
+    run(ws, 2)
+    check("Touched fires on landing", #touched >= 1 and touched[1] == base)
+    local settled = #touched
+    run(ws, 1)
+    check("resting contact does not re-fire", #touched == settled, tostring(#touched))
+    check("GetTouchingParts", #p:GetTouchingParts() == 1)
+    local endedBefore = ended
+    p.CFrame = CFrame.new(0, 30, 0)
+    run(ws, 0.1)
+    check("TouchEnded fires on leaving", ended == endedBefore + 1, tostring(ended))
+
+    local ghost = box(ws, Vector3.new(4, 4, 4), CFrame.new(10, 2, 0), { Anchored = true, CanCollide = false })
+    local hits = 0
+    ghost.Touched:Connect(function() hits += 1 end)
+    local faller = box(ws, Vector3.new(1, 1, 1), CFrame.new(10, 10, 0))
+    run(ws, 1)
+    check("non-colliding parts still touch", hits >= 1)
+    check("and let things through", faller.Position.Y < 1.6, tostring(faller.Position))
+    local quiet = box(ws, Vector3.new(1, 1, 1), CFrame.new(20, 10, 0), { CanTouch = false })
+    local qh = 0
+    quiet.Touched:Connect(function() qh += 1 end)
+    run(ws, 1)
+    check("CanTouch false never fires", qh == 0)
+end
+
+print("Collision groups")
+do
+    local _, ws = scene()
+    Physics.registerCollisionGroup("Ghosts")
+    Physics.setCollidable("Ghosts", "Default", false)
+    local g = box(ws, Vector3.new(2, 2, 2), CFrame.new(0, 3, 0), { CollisionGroup = "Ghosts" })
+    run(ws, 0.5)
+    check("non-colliding group falls through", g.Position.Y < -2, tostring(g.Position))
+    check("groups query", not Physics.groupsCollide("Ghosts", "Default"))
+    Physics.setCollidable("Ghosts", "Default", true)
+    check("groups re-enabled", Physics.groupsCollide("Ghosts", "Default"))
+    Physics.unregisterCollisionGroup("Ghosts")
+end
+
+print("Queries")
+do
+    local _, ws, base = scene()
+    local target = Instance.new("Part", { Size = Vector3.new(4, 4, 4), CFrame = CFrame.new(0, 2, -20), Anchored = true, Parent = ws })
+    local hit = ws:Raycast(Vector3.new(0, 2, 0), Vector3.new(0, 0, -100))
+    check("raycast hits", hit != nil and hit.Instance == target)
+    check("raycast position", hit != nil and near(hit.Position.Z, -18, 1e-6), hit and tostring(hit.Position))
+    check("raycast normal", hit != nil and hit.Normal:FuzzyEq(Vector3.new(0, 0, 1), 1e-6))
+    check("raycast distance", hit != nil and near(hit.Distance, 18, 1e-6))
+    check("raycast material", hit != nil and hit.Material == "Plastic")
+    check("short ray misses", ws:Raycast(Vector3.new(0, 2, 0), Vector3.new(0, 0, -10)) == nil)
+    local params = RaycastParams.new()
+    params.FilterDescendantsInstances = { target }
+    check("excluded part is skipped", ws:Raycast(Vector3.new(0, 2, 0), Vector3.new(0, 0, -100), params) == nil)
+    params.FilterType = "Include"
+    check("included part is hit", ws:Raycast(Vector3.new(0, 2, 0), Vector3.new(0, 0, -100), params) != nil)
+    local down = ws:Raycast(Vector3.new(5, 10, 5), Vector3.new(0, -50, 0))
+    check("ray down hits the baseplate", down != nil and down.Instance == base and near(down.Position.Y, 0, 1e-6))
+
+    local ball = Instance.new("Part", { Shape = "Ball", Size = Vector3.new(4, 4, 4), CFrame = CFrame.new(20, 2, 0), Anchored = true, Parent = ws })
+    local bh = ws:Raycast(Vector3.new(10, 2, 0), Vector3.new(20, 0, 0))
+    check("ray hits a ball at its radius", bh != nil and bh.Instance == ball and near(bh.Position.X, 18, 1e-6))
+
+    local sc = ws:Spherecast(Vector3.new(0, 2, 0), 1, Vector3.new(0, 0, -100))
+    check("spherecast stops a radius early", sc != nil and sc.Instance == target and near(sc.Distance, 17, 0.05),
+        sc and tostring(sc.Position))
+
+    local inBox = ws:GetPartBoundsInBox(CFrame.new(0, 2, -20), Vector3.new(1, 1, 1))
+    check("bounds in box", #inBox == 1 and inBox[1] == target)
+    local inRadius = ws:GetPartBoundsInRadius(Vector3.new(20, 2, 0), 3)
+    local sawBall = false
+    for _, p in inRadius do if p == ball then sawBall = true end end
+    check("bounds in radius", sawBall)
+    local probe = Instance.new("Part", { Size = Vector3.new(2, 2, 2), CFrame = CFrame.new(0, 2, -17.5), Anchored = true, CanCollide = false, Parent = ws })
+    local overlaps = ws:GetPartsInPart(probe)
+    local sawTarget = false
+    for _, p in overlaps do if p == target then sawTarget = true end end
+    check("parts in part", sawTarget)
+    local op = OverlapParams.new()
+    op.FilterDescendantsInstances = { target }
+    check("overlap params filter", #ws:GetPartsInPart(probe, op) == 0 or ws:GetPartsInPart(probe, op)[1] != target)
+end
+
+print("Constraints")
+do
+    local _, ws = scene()
+    ws.Gravity = 196.2
+    local anchor = Instance.new("Part", { Size = Vector3.new(1, 1, 1), CFrame = CFrame.new(0, 30, 0), Anchored = true, Parent = ws })
+    local bob = box(ws, Vector3.new(1, 1, 1), CFrame.new(10, 30, 0))
+    local a0 = Instance.new("Attachment", { Parent = anchor })
+    local a1 = Instance.new("Attachment", { Parent = bob })
+    Instance.new("RodConstraint", { Attachment0 = a0, Attachment1 = a1, Length = 10, Parent = anchor })
+    local lowest = 30
+    for _ = 1, 60 do
+        ws:StepPhysics(1 / 60)
+        lowest = math.min(lowest, bob.Position.Y)
+    end
+    check("rod keeps its length", near((bob.Position - anchor.Position).Magnitude, 10, 0.1),
+        tostring((bob.Position - anchor.Position).Magnitude))
+    check("pendulum swings through the bottom", near(lowest, 20, 0.3), tostring(lowest))
+end
+
+do
+    local _, ws = scene()
+    local anchor = Instance.new("Part", { Size = Vector3.new(1, 1, 1), CFrame = CFrame.new(0, 30, 0), Anchored = true, Parent = ws })
+    local bob = box(ws, Vector3.new(1, 1, 1), CFrame.new(0, 28, 0))
+    local a0 = Instance.new("Attachment", { Parent = anchor })
+    local a1 = Instance.new("Attachment", { Parent = bob })
+    Instance.new("RopeConstraint", { Attachment0 = a0, Attachment1 = a1, Length = 8, Parent = anchor })
+    run(ws, 2)
+    check("rope catches at its length", near(bob.Position.Y, 22, 0.15), tostring(bob.Position))
+end
+
+do
+    local _, ws = scene()
+    local anchor = Instance.new("Part", { Size = Vector3.new(1, 1, 1), CFrame = CFrame.new(0, 30, 0), Anchored = true, Parent = ws })
+    local bob = box(ws, Vector3.new(1, 1, 1), CFrame.new(0, 25, 0))
+    local a0 = Instance.new("Attachment", { Parent = anchor })
+    local a1 = Instance.new("Attachment", { Parent = bob, Position = Vector3.new(0, 5, 0) })
+    Instance.new("BallSocketConstraint", { Attachment0 = a0, Attachment1 = a1, Parent = anchor })
+    bob.AssemblyLinearVelocity = Vector3.new(20, 0, 0)
+    run(ws, 1)
+    check("ball socket keeps the pivot", (a1.WorldPosition - a0.WorldPosition).Magnitude < 0.1,
+        tostring((a1.WorldPosition - a0.WorldPosition).Magnitude))
+end
+
+do
+    local _, ws = scene()
+    ws.Gravity = 0
+    local frame = Instance.new("Part", { Size = Vector3.new(1, 1, 1), CFrame = CFrame.new(0, 10, 0), Anchored = true, Parent = ws })
+    local wheel = box(ws, Vector3.new(1, 4, 4), CFrame.new(1, 10, 0), { Shape = "Cylinder" })
+    local a0 = Instance.new("Attachment", { Parent = frame, Position = Vector3.new(1, 0, 0) })
+    local a1 = Instance.new("Attachment", { Parent = wheel })
+    local hinge = Instance.new("HingeConstraint", {
+        Attachment0 = a0, Attachment1 = a1, ActuatorType = "Motor",
+        AngularVelocity = 5, MotorMaxTorque = 1e6, Parent = frame
+    })
+    run(ws, 1)
+    check("hinge motor spins the wheel", near(wheel.AssemblyAngularVelocity.X, 5, 0.2), tostring(wheel.AssemblyAngularVelocity))
+    check("hinge keeps the axle", (wheel.Position - Vector3.new(1, 10, 0)).Magnitude < 0.05, tostring(wheel.Position))
+    hinge.ActuatorType = "Servo"
+    hinge.TargetAngle = 90
+    hinge.ServoMaxTorque = 1e6
+    hinge.AngularSpeed = 10
+    run(ws, 2)
+    check("servo reaches its angle", near(hinge.CurrentAngle, 90, 3), tostring(hinge.CurrentAngle))
+end
+
+do
+    local _, ws = scene()
+    local anchor = Instance.new("Part", { Size = Vector3.new(1, 1, 1), CFrame = CFrame.new(0, 30, 0), Anchored = true, Parent = ws })
+    local bob = box(ws, Vector3.new(1, 1, 1), CFrame.new(0, 25, 0))
+    local a0 = Instance.new("Attachment", { Parent = anchor })
+    local a1 = Instance.new("Attachment", { Parent = bob })
+    Instance.new("SpringConstraint", { Attachment0 = a0, Attachment1 = a1, FreeLength = 5, Stiffness = 2000, Damping = 50, Parent = anchor })
+    run(ws, 4)
+    -- Equilibrium: k * stretch = m * g.
+    local expected = 25 - 0.7 * 196.2 / 2000
+    check("spring settles at its equilibrium", near(bob.Position.Y, expected, 0.1), tostring(bob.Position))
+end
+
+print("Movers")
+do
+    local _, ws = scene()
+    local p = box(ws, Vector3.new(2, 2, 2), CFrame.new(0, 20, 0))
+    local att = Instance.new("Attachment", { Parent = p })
+    Instance.new("VectorForce", { Attachment0 = att, Force = Vector3.new(0, p.AssemblyMass * 196.2, 0), RelativeTo = "World", Parent = p })
+    run(ws, 1)
+    check("vector force cancels gravity", near(p.Position.Y, 20, 0.05), tostring(p.Position))
+end
+
+do
+    local _, ws = scene()
+    local p = box(ws, Vector3.new(2, 2, 2), CFrame.new(0, 1, 0))
+    local att = Instance.new("Attachment", { Parent = p })
+    Instance.new("LinearVelocity", { Attachment0 = att, VectorVelocity = Vector3.new(0, 0, -10), MaxForce = 1e6, Parent = p })
+    run(ws, 1)
+    check("linear velocity drives", near(p.AssemblyLinearVelocity.Z, -10, 0.5), tostring(p.AssemblyLinearVelocity))
+end
+
+do
+    local _, ws = scene()
+    local p = box(ws, Vector3.new(2, 2, 2), CFrame.new(0, 10, 0))
+    local att = Instance.new("Attachment", { Parent = p })
+    Instance.new("AlignPosition", { Attachment0 = att, Mode = "OneAttachment", Position = Vector3.new(5, 15, 0),
+        RigidityEnabled = true, Parent = p })
+    run(ws, 2)
+    check("align position reaches its target", (p.Position - Vector3.new(5, 15, 0)).Magnitude < 0.2, tostring(p.Position))
+end
+
+do
+    local _, ws = scene()
+    ws.Gravity = 0
+    local p = box(ws, Vector3.new(2, 2, 2), CFrame.new(0, 10, 0))
+    local bv = Instance.new("BodyVelocity", { Velocity = Vector3.new(4, 0, 0), MaxForce = Vector3.new(1e6, 1e6, 1e6), Parent = p })
+    run(ws, 1)
+    check("legacy BodyVelocity drives", near(p.AssemblyLinearVelocity.X, 4, 0.2))
+    bv:Destroy()
+    local bg = Instance.new("BodyGyro", { CFrame = CFrame.Angles(0, math.pi / 2, 0), MaxTorque = Vector3.new(1e6, 1e6, 1e6), P = 3000, D = 100, Parent = p })
+    run(ws, 3)
+    check("legacy BodyGyro turns", p.CFrame.LookVector:FuzzyEq(Vector3.new(-1, 0, 0), 0.1), tostring(p.CFrame.LookVector))
+end
+
+print("Housekeeping")
+do
+    local _, ws = scene()
+    ws.FallenPartsDestroyHeight = -50
+    local p = box(ws, Vector3.new(2, 2, 2), CFrame.new(500, 0, 0))
+    run(ws, 2)
+    check("fallen parts are destroyed", p.Parent == nil)
+    local stats = Physics.worldOf(ws).stats
+    check("stats are kept", stats.substeps == 4 and stats.bodies >= 1, tostring(stats.substeps))
+end
+
+do
+    local _, ws = scene()
+    local p = box(ws, Vector3.new(2, 2, 2), CFrame.new(0, 10, 0))
+    local changes = 0
+    p:GetPropertyChangedSignal("CFrame"):Connect(function() changes += 1 end)
+    run(ws, 0.5)
+    check("simulation does not fire Changed", changes == 0)
+    p.Anchored = true
+    local y = p.Position.Y
+    run(ws, 0.5)
+    check("anchoring stops it dead", p.Position.Y == y)
+end
+
+print("Tweens")
+do
+    local game = Instance.new("DataModel")
+    local TweenService = game:GetService("TweenService")
+    local part = Instance.new("Part", { Parent = game.Workspace })
+    local tween = TweenService:Create(part, TweenInfo.new(1, "Linear"), { Position = Vector3.new(10, 0, 0), Transparency = 1 })
+    local done = false
+    tween.Completed:Connect(function(state) done = state == "Completed" end)
+    tween:Play()
+    Tween.step(0.5)
+    check("tween halfway", near(part.Position.X, 5, 1e-6) and near(part.Transparency, 0.5, 1e-6), tostring(part.Position))
+    Tween.step(0.6)
+    check("tween finishes on the target", part.Position.X == 10 and part.Transparency == 1)
+    check("Completed fires", done)
+    check("eased midpoint", near(Tween.ease(0.5, "Quad", "In"), 0.25, 1e-9))
+    check("ease out mirrors", near(Tween.ease(0.5, "Quad", "Out"), 0.75, 1e-9))
+    local colorTween = TweenService:Create(part, TweenInfo.new(1), { Color = Color3.new(1, 0, 0) })
+    colorTween:Play()
+    colorTween:Cancel()
+    check("cancelled tween reports", colorTween.PlaybackState == "Cancelled")
+    local Debris = game:GetService("Debris")
+    local temp = Instance.new("Part", { Parent = game.Workspace })
+    Debris:AddItem(temp, 0.2)
+    Tween.step(0.3)
+    check("Debris removes on time", temp.Parent == nil)
+end
+
+print("")
+print(string.format("%d checks, %d failures", checks, failures))
+if failures > 0 then error("physics tests failed") end

@@ -1,0 +1,75 @@
+--!importall
+-- Enum: Roblox's enumerations, as the strings Khione's properties take.
+--
+--     part.Material = Enum.Material.Neon            -- "Neon"
+--     part.Shape = Enum.PartType.Ball               -- "Ball"
+--     UserInputService:IsKeyDown(Enum.KeyCode.W)    -- "w"
+--
+-- Khione stores enum-valued properties as plain strings, so an enum item IS
+-- its name: `Enum.Material.Neon == "Neon"`, and code written either way
+-- works. Any `Enum.Whatever.Item` reads as "Item" -- the engine checks the
+-- value where it is used, so a misspelt item fails at the property with a
+-- list of the valid ones, rather than here with none.
+--
+-- The one exception is KeyCode, whose items are spelt the way the window
+-- reports keys ("w", "space", "arrowleft"), since that is what
+-- UserInputService compares against.
+
+local KEYCODES = {
+    Space = "space", Return = "enter", Escape = "escape", Tab = "tab",
+    Backspace = "backspace", Delete = "delete", Insert = "insert",
+    Home = "home", End = "end", PageUp = "pageup", PageDown = "pagedown",
+    Left = "arrowleft", Right = "arrowright", Up = "arrowup", Down = "arrowdown",
+    LeftShift = "shift", RightShift = "shift", LeftControl = "control",
+    RightControl = "control", LeftAlt = "alt", RightAlt = "alt",
+    LeftSuper = "meta", RightSuper = "meta", CapsLock = "capslock",
+    Zero = "0", One = "1", Two = "2", Three = "3", Four = "4",
+    Five = "5", Six = "6", Seven = "7", Eight = "8", Nine = "9",
+    Minus = "-", Equals = "=", Comma = ",", Period = ".", Slash = "/",
+    Semicolon = ";", Quote = "'", LeftBracket = "[", RightBracket = "]",
+    BackSlash = "\\", Backquote = "`", Unknown = ""
+}
+
+local function keyName(item: string): string
+    local mapped = KEYCODES[item]
+    if mapped != nil then return mapped end
+    -- Letters and F-keys: "W" -> "w", "F1" -> "f1".
+    return string.lower(item)
+end
+
+-- Turns whatever a script passes for a key -- Enum.KeyCode.W, "W", "w" --
+-- into the window's spelling.
+local function normalizeKey(key: string): string
+    if KEYCODES[key] != nil then return KEYCODES[key] end
+    return string.lower(key)
+end
+
+local enumCache = {}
+
+local function enumOf(name: string)
+    local cached = enumCache[name]
+    if cached != nil then return cached end
+    local items = {}
+    local enum = setmetatable({}, {
+        __index = function(_, item: string)
+            local value = items[item]
+            if value == nil then
+                value = name == "KeyCode" and keyName(item) or item
+                items[item] = value
+            end
+            return value
+        end,
+        __newindex = function() error("Enum." .. name .. " is read-only") end,
+        __tostring = function() return "Enum." .. name end
+    })
+    enumCache[name] = enum
+    return enum
+end
+
+local Enum = setmetatable({}, {
+    __index = function(_, name: string) return enumOf(name) end,
+    __newindex = function() error("Enum is read-only") end,
+    __tostring = function() return "Enum" end
+})
+
+return table.freeze({ Enum = Enum, normalizeKey = normalizeKey })

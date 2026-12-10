@@ -58,13 +58,18 @@ local Vector2 = require("@pkg/janis/khione/engine/vector2")
 local UDims = require("@pkg/janis/khione/engine/udim")
 local Gui = require("@pkg/janis/khione/engine/gui")
 local GuiRenderer = require("@pkg/janis/khione/engine/guirenderer")
+local Physics = require("@pkg/janis/khione/engine/physics")
+local Tween = require("@pkg/janis/khione/engine/tween")
+local BrickColor = require("@pkg/janis/khione/engine/brickcolor")
+local PhysicalProperties = require("@pkg/janis/khione/engine/physicalproperties")
+local Materials = require("@pkg/janis/khione/engine/materials")
 
 -- Registers Part, Camera, Lighting, Workspace, DataModel and the services.
 require("@pkg/janis/khione/engine/classes")
 
 local khione = {}
 
-khione.version = "0.2.0"
+khione.version = "0.3.0"
 
 khione.Vector3 = Vector3
 khione.Color3 = Color3
@@ -74,6 +79,15 @@ khione.Signal = Signal
 khione.Vector2 = Vector2
 khione.UDim = UDims.UDim
 khione.UDim2 = UDims.UDim2
+khione.BrickColor = BrickColor
+khione.PhysicalProperties = PhysicalProperties
+khione.RaycastParams = Physics.RaycastParams
+khione.OverlapParams = Physics.OverlapParams
+khione.TweenInfo = Tween.TweenInfo
+khione.Materials = Materials
+khione.Physics = Physics
+khione.Enum = require("@pkg/janis/khione/engine/enum").Enum
+khione.Ray = require("@pkg/janis/khione/engine/misc").Ray
 -- Exposed because a script writing its own shader pass needs the same
 -- matrix conventions the renderer uses, and guessing them is how scenes end
 -- up mirrored.
@@ -194,9 +208,15 @@ step = function(game: {any}, events: {any}, dt: number, read: boolean?)
     input:Step(events, consumed)
     run:Step(dt)
 
+    -- Tweens and Debris first: they are scheduled changes, and a script
+    -- reading a tweened value this frame should see this frame's value.
+    Tween.step(dt)
+
     -- Scripts move the world first, so the renderer measures it after every
     -- change. A camera updated after the draw is a frame behind forever.
     Instance.fire(run, "PreRender", dt)
+    Instance.fire(run, "RenderStepped", dt)
+    run:RunRenderBinds(dt)
 
     local binds = game._frameBinds
     if binds != nil then
@@ -213,11 +233,26 @@ step = function(game: {any}, events: {any}, dt: number, read: boolean?)
         end
     end
 
+    -- The simulation: scripts get the last word before it, and see its
+    -- result after.
+    local workspace = game._workspace
+    Instance.fire(run, "PreAnimation", dt)
+    Instance.fire(run, "Stepped", workspace.DistributedGameTime, dt)
+    Instance.fire(run, "PreSimulation", dt)
+    local ok, err = pcall(Physics.step, workspace, dt)
+    if not ok then
+        -- Reported once: a broken world reports the same error every frame.
+        if not game._warnedPhysics then
+            game._warnedPhysics = true
+            print("khione: physics error: " .. tostring(err))
+        end
+    end
+    Instance.fire(run, "PostSimulation", dt)
+
     local presented, pixels, pixelWidth, pixelHeight = true, nil, 0, 0
 
     local renderer = game._renderer
     if renderer != nil then
-        local workspace = game._workspace
         local camera = workspace.CurrentCamera
 
         -- Laid out after the scripts ran, so the GUI shows this frame's

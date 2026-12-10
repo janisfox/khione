@@ -1,0 +1,185 @@
+--!importall
+-- Light sources and the look of the world, read by engine/renderer.nyk.
+--
+--   PointLight     in a part (or an Attachment): light in every direction,
+--                  fading to nothing at Range
+--   SpotLight      a cone from one face of its part
+--   SurfaceLight   a wide cone from one face, the whole face glowing
+--   Sky            in Lighting: a sky with a sun disc, instead of SkyColor
+--   Atmosphere     in Lighting: haze that thickens with distance
+--   Clouds         recorded
+--   ColorCorrectionEffect, BloomEffect, BlurEffect, SunRaysEffect,
+--   DepthOfFieldEffect
+--                  in Lighting or the Camera: post effects. Colour
+--                  correction is applied; the others are recorded, since
+--                  they need render targets @nyk/gpu does not have yet.
+
+local Instance = require("@pkg/janis/khione/engine/instance")
+local Color3 = require("@pkg/janis/khione/engine/color3")
+
+local checks = Instance.checks
+
+local FACES = checks.enum({ "Front", "Back", "Top", "Bottom", "Left", "Right" })
+
+Instance.defineClass({
+    name = "Light",
+    super = "Instance",
+    properties = {
+        Enabled = { default = true, check = checks.boolean },
+        -- A multiplier, 1 being Roblox's normal strength.
+        Brightness = { default = 1, check = checks.range(0, 100) },
+        Color = { default = Color3.fromRGB(255, 255, 255), check = checks.Color3 },
+        -- Whether parts between the light and a surface shade it. Costs a
+        -- ray per pixel per shadowed light, so few lights should have it.
+        Shadows = { default = false, check = checks.boolean }
+    }
+})
+
+Instance.defineClass({
+    name = "PointLight",
+    super = "Light",
+    properties = {
+        -- Studs. Light fades smoothly to nothing here.
+        Range = { default = 8, check = checks.range(0, 60) }
+    }
+})
+
+Instance.defineClass({
+    name = "SpotLight",
+    super = "Light",
+    properties = {
+        Range = { default = 16, check = checks.range(0, 60) },
+        -- The full width of the cone, in degrees.
+        Angle = { default = 90, check = checks.range(0, 180) },
+        -- Which face of the part it shines from.
+        Face = { default = "Front", check = FACES }
+    }
+})
+
+Instance.defineClass({
+    name = "SurfaceLight",
+    super = "Light",
+    properties = {
+        Range = { default = 16, check = checks.range(0, 60) },
+        Angle = { default = 90, check = checks.range(0, 180) },
+        Face = { default = "Front", check = FACES }
+    }
+})
+
+-- Drawn instead of Lighting.SkyColor when it is in Lighting: a gradient
+-- from the horizon up, coloured by where the sun is, with the sun's disc.
+Instance.defineClass({
+    name = "Sky",
+    super = "Instance",
+    properties = {
+        CelestialBodiesShown = { default = true, check = checks.boolean },
+        -- Degrees across the sun's disc.
+        SunAngularSize = { default = 21, check = checks.range(0, 60) },
+        MoonAngularSize = { default = 11, check = checks.range(0, 60) },
+        StarCount = { default = 3000, check = checks.range(0, 5000) },
+        -- The zenith and horizon colours by day; night darkens them.
+        -- Khione's own: Roblox paints its sky from the six skybox images
+        -- below, which are recorded but not loaded.
+        SkyTopColor = { default = Color3.fromRGB(64, 124, 205), check = checks.Color3 },
+        SkyHorizonColor = { default = Color3.fromRGB(184, 210, 236), check = checks.Color3 },
+        SkyboxBk = { default = "", check = checks.string },
+        SkyboxDn = { default = "", check = checks.string },
+        SkyboxFt = { default = "", check = checks.string },
+        SkyboxLf = { default = "", check = checks.string },
+        SkyboxRt = { default = "", check = checks.string },
+        SkyboxUp = { default = "", check = checks.string },
+        SunTextureId = { default = "", check = checks.string },
+        MoonTextureId = { default = "", check = checks.string }
+    }
+})
+
+-- Haze. Density is how thick (0 none, 1 a wall a few hundred studs away),
+-- Color the colour it fades to, Haze how much it veils even near things,
+-- Glare how much it brightens towards the sun.
+Instance.defineClass({
+    name = "Atmosphere",
+    super = "Instance",
+    properties = {
+        Density = { default = 0.3, check = checks.range(0, 1) },
+        Offset = { default = 0, check = checks.range(0, 1) },
+        Color = { default = Color3.fromRGB(199, 199, 199), check = checks.Color3 },
+        Decay = { default = Color3.fromRGB(106, 112, 125), check = checks.Color3 },
+        Glare = { default = 0, check = checks.range(0, 10) },
+        Haze = { default = 0, check = checks.range(0, 10) }
+    }
+})
+
+Instance.defineClass({
+    name = "Clouds",
+    super = "Instance",
+    properties = {
+        Enabled = { default = true, check = checks.boolean },
+        Cover = { default = 0.5, check = checks.range(0, 1) },
+        Density = { default = 0.7, check = checks.range(0, 1) },
+        Color = { default = Color3.fromRGB(255, 255, 255), check = checks.Color3 }
+    }
+})
+
+Instance.defineClass({
+    name = "PostEffect",
+    super = "Instance",
+    properties = {
+        Enabled = { default = true, check = checks.boolean }
+    }
+})
+
+Instance.defineClass({
+    name = "ColorCorrectionEffect",
+    super = "PostEffect",
+    properties = {
+        -- Added to every channel, -1..1.
+        Brightness = { default = 0, check = checks.range(-1, 1) },
+        -- Pushes channels away from (positive) or towards (negative) the
+        -- middle grey.
+        Contrast = { default = 0, check = checks.range(-1, 1) },
+        -- -1 is grey, 0 unchanged, positive more vivid.
+        Saturation = { default = 0, check = checks.range(-1, 1) },
+        -- Multiplied in.
+        TintColor = { default = Color3.fromRGB(255, 255, 255), check = checks.Color3 }
+    }
+})
+
+Instance.defineClass({
+    name = "BloomEffect",
+    super = "PostEffect",
+    properties = {
+        Intensity = { default = 1, check = checks.number },
+        Size = { default = 24, check = checks.number },
+        Threshold = { default = 2, check = checks.number }
+    }
+})
+
+Instance.defineClass({
+    name = "BlurEffect",
+    super = "PostEffect",
+    properties = {
+        Size = { default = 24, check = checks.number }
+    }
+})
+
+Instance.defineClass({
+    name = "SunRaysEffect",
+    super = "PostEffect",
+    properties = {
+        Intensity = { default = 0.25, check = checks.number },
+        Spread = { default = 1, check = checks.number }
+    }
+})
+
+Instance.defineClass({
+    name = "DepthOfFieldEffect",
+    super = "PostEffect",
+    properties = {
+        FarIntensity = { default = 0.75, check = checks.number },
+        FocusDistance = { default = 0.05, check = checks.number },
+        InFocusRadius = { default = 10, check = checks.number },
+        NearIntensity = { default = 0.75, check = checks.number }
+    }
+})
+
+return table.freeze({ FACES = { "Front", "Back", "Top", "Bottom", "Left", "Right" } })

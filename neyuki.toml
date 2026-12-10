@@ -1,6 +1,6 @@
 [package]
 name = "@janis/khione"
-version = "0.2.0"
+version = "0.3.0"
 description = "A Roblox-shaped 3D engine: a tree of Parts, a camera, a sun, and a ScreenGui HUD on top"
 entry = "main.nyk"
 keywords = ["gpu", "3d", "engine", "game", "gui"]

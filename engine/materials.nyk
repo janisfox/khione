@@ -1,0 +1,103 @@
+--!importall
+-- Every Roblox material, and what each one means to the engine: how heavy,
+-- how grippy and how bouncy it is (the physics step), how it shines and
+-- which surface pattern it gets (the renderer), and the number Roblox files
+-- store it as (the place importer).
+--
+-- One table, so the three never disagree about which materials exist. The
+-- physical numbers are Roblox's own defaults: a 4x1x2 Plastic part weighs
+-- 5.6, as it does there, so a script ported across behaves the same.
+--
+-- `pattern` picks the procedural detail the fragment shader adds, from
+-- engine/renderer.nyk's list:
+--   0 none   1 grain (wood)   2 speckle (stone, sand, concrete)
+--   3 planks 4 bricks         5 diamond plate   6 fabric weave
+--   7 tiles  8 grass blades
+
+local Materials = {}
+
+-- name = { density, friction, elasticity, id, shine, pattern }
+local DATA = {
+    Plastic       = { 0.7,   0.3,  0.5,  256, 0.15, 0 },
+    SmoothPlastic = { 0.7,   0.2,  0.5,  272, 0.35, 0 },
+    Neon          = { 0.7,   0.3,  0.2,  288, -1,   0 },
+    Wood          = { 0.35,  0.48, 0.2,  512, 0.05, 1 },
+    WoodPlanks    = { 0.35,  0.48, 0.2,  528, 0.05, 3 },
+    Marble        = { 2.56,  0.2,  0.17, 784, 0.5,  2 },
+    Basalt        = { 2.69,  0.7,  0.15, 788, 0.05, 2 },
+    Slate         = { 2.69,  0.4,  0.2,  800, 0.08, 2 },
+    CrackedLava   = { 2.69,  0.65, 0.15, 804, 0.05, 2 },
+    Concrete      = { 2.4,   0.7,  0.2,  816, 0.02, 2 },
+    Limestone     = { 2.69,  0.5,  0.15, 820, 0.04, 2 },
+    Granite       = { 2.69,  0.4,  0.2,  832, 0.12, 2 },
+    Pavement      = { 2.69,  0.5,  0.17, 836, 0.03, 7 },
+    Brick         = { 1.92,  0.8,  0.15, 848, 0.02, 4 },
+    Pebble        = { 2.4,   0.4,  0.17, 864, 0.06, 2 },
+    Cobblestone   = { 2.69,  0.5,  0.17, 880, 0.05, 7 },
+    Rock          = { 2.69,  0.5,  0.17, 896, 0.04, 2 },
+    Sandstone     = { 2.69,  0.5,  0.15, 912, 0.03, 2 },
+    CorrodedMetal = { 7.85,  0.7,  0.2,  1040, 0.3, 2 },
+    DiamondPlate  = { 7.85,  0.35, 0.25, 1056, 0.7, 5 },
+    Foil          = { 2.7,   0.4,  0.25, 1072, 0.9, 0 },
+    Metal         = { 7.85,  0.4,  0.25, 1088, 0.8, 0 },
+    Grass         = { 0.9,   0.4,  0.1,  1280, 0.02, 8 },
+    LeafyGrass    = { 0.9,   0.4,  0.1,  1284, 0.02, 8 },
+    Sand          = { 1.6,   0.5,  0.05, 1296, 0.02, 2 },
+    Fabric        = { 0.7,   0.35, 0.05, 1312, 0.01, 6 },
+    Snow          = { 0.9,   0.3,  0.03, 1328, 0.1,  2 },
+    Mud           = { 0.9,   0.3,  0.07, 1344, 0.15, 2 },
+    Ground        = { 0.9,   0.45, 0.1,  1360, 0.02, 2 },
+    Asphalt       = { 2.36,  0.8,  0.2,  1376, 0.03, 2 },
+    Salt          = { 2.16,  0.5,  0.05, 1392, 0.1,  2 },
+    Ice           = { 0.919, 0.02, 0.15, 1536, 0.7,  0 },
+    Glacier       = { 0.919, 0.05, 0.15, 1552, 0.6,  0 },
+    Glass         = { 2.4,   0.25, 0.2,  1568, 0.6,  0 },
+    ForceField    = { 2.4,   0.25, 0.2,  1584, -1,   0 },
+    Air           = { 0.01,  0.01, 0.01, 1792, 0,    0 },
+    Water         = { 1,     0,    0,    2048, 0.6,  0 },
+    Cardboard     = { 0.7,   0.5,  0.05, 1286, 0.02, 6 },
+    Carpet        = { 1.1,   0.4,  0.25, 1287, 0.01, 6 },
+    CeramicTiles  = { 2.4,   0.51, 0.2,  1288, 0.4,  7 },
+    ClayRoofTiles = { 2,     0.51, 0.2,  1289, 0.1,  7 },
+    RoofShingles  = { 2.36,  0.4,  0.2,  1290, 0.05, 7 },
+    Leather       = { 0.86,  0.35, 0.25, 1291, 0.2,  6 },
+    Plaster       = { 0.75,  0.6,  0.2,  1292, 0.03, 2 },
+    Rubber        = { 1.3,   1.5,  0.95, 1293, 0.1,  0 }
+}
+
+local NAMES = {}
+local BY_ID = {}
+local INFO = {}
+for name, row in DATA do
+    table.insert(NAMES, name)
+    local info = table.freeze({
+        Name = name,
+        Density = row[1],
+        Friction = row[2],
+        Elasticity = row[3],
+        Id = row[4],
+        Shine = row[5],
+        Pattern = row[6]
+    })
+    INFO[name] = info
+    BY_ID[row[4]] = name
+end
+table.sort(NAMES)
+
+Materials.names = table.freeze(NAMES)
+
+-- The record for a material name, or Plastic's for anything else.
+function Materials.get(name: string): {any}
+    return INFO[name] ?? INFO.Plastic
+end
+
+function Materials.exists(name: string): boolean
+    return INFO[name] != nil
+end
+
+-- The material a Roblox file's number stands for, or nil.
+function Materials.fromId(id: number): string?
+    return BY_ID[id]
+end
+
+return table.freeze(Materials)

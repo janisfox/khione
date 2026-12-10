@@ -109,6 +109,22 @@ function checks.enum(allowed: {string})
     end
 end
 
+-- A reference to another Instance, or nil. `className` narrows it, so a
+-- weld's Part0 refuses a Folder at the assignment rather than in the
+-- physics step.
+function checks.instance(className: string?)
+    return function(value: any, where: string)
+        if value == nil then return nil end
+        if not Instance.is(value) then
+            error(where .. " expects an Instance or nil, got " .. type(value))
+        end
+        if className != nil and not value._class.ancestry[className] then
+            error(where .. " expects a " .. className .. ", got " .. value._class.name)
+        end
+        return value
+    end
+end
+
 Instance.checks = checks
 
 -- Fires a signal without creating it if nobody has touched it.
@@ -126,6 +142,23 @@ function Instance.fire(instance: any, name: string, ...)
 end
 
 local fire = Instance.fire
+
+-- Bumped by every reparent and by every write to a property declared
+-- `structural = true`. The physics step compares it with the value it last
+-- built its assemblies at, so it rebuilds them only when something that
+-- could change them -- a weld, a size, an Anchored flag, a part entering or
+-- leaving the world -- actually happened, and never has to subscribe to
+-- every part's Changed signal.
+local structure = { version = 0 }
+
+function Instance.structureVersion(): number
+    return structure.version
+end
+
+-- For code that changes something structural behind the property system.
+function Instance.bumpStructure()
+    structure.version += 1
+end
 
 -- One metatable for every instance of every class: the class is a field on
 -- the instance, so __index and __newindex exist once and class lookup is a
@@ -240,7 +273,20 @@ mt.__newindex = function(self, key: string, value: any)
     if checked == previous then return end
 
     self._props[key] = checked
-    fire(self, "Changed", key)
+    if spec.structural then structure.version += 1 end
+    if class.valueChanged then
+        -- Value objects report the new value, as Roblox's do.
+        if key == "Value" then fire(self, "Changed", checked) end
+    else
+        fire(self, "Changed", key)
+    end
+    local watchers = self._propSignals
+    if watchers != nil then
+        local signal = watchers[key]
+        if signal != nil then signal:Fire() end
+    end
+    local changed = class.propertyChanged
+    if changed != nil then changed(self, key) end
 end
 
 mt.__tostring = function(self)
@@ -280,7 +326,12 @@ function Instance.defineClass(definition: {any})
         -- not have to repeat what its parent sets up. Khione hit this at
         -- once: `Game` extends `DataModel` only to add a window, and a
         -- single init left it with no Workspace and no services.
-        inits = {}
+        inits = {},
+        -- Called after every accepted property write, with the name. For
+        -- a class whose instances must react to their own properties
+        -- whether or not anyone connected to Changed. Inherited unless a
+        -- subclass names its own.
+        propertyChanged = nil
     }
 
     if super != nil then
@@ -290,6 +341,11 @@ function Instance.defineClass(definition: {any})
         for key, value in super.signals do class.signals[key] = value end
         for key, value in super.ancestry do class.ancestry[key] = value end
         for i = 1, #super.inits do class.inits[i] = super.inits[i] end
+        class.propertyChanged = super.propertyChanged
+    end
+
+    if definition.propertyChanged != nil then
+        class.propertyChanged = definition.propertyChanged
     end
 
     class.ancestry[name] = true
@@ -434,6 +490,7 @@ function methods.SetParent(self, newParent: any?)
     end
 
     rawset(self, "_parent", newParent)
+    structure.version += 1
 
     if newParent != nil then
         table.insert(newParent._children, self)
@@ -448,6 +505,7 @@ function methods.SetParent(self, newParent: any?)
         fire(newParent, "ChildAdded", self)
     end
     fire(self, "Changed", "Parent")
+    if self._propSignals != nil and self._propSignals.Parent != nil then self._propSignals.Parent:Fire() end
 
     -- Reaches the whole subtree: moving a group changes the ancestry of
     -- everything inside it, not just the node that moved.
@@ -583,9 +641,8 @@ function methods.Destroy(self)
     methods.SetParent(self, nil)
     rawset(self, "_destroyed", true)
 
-    local signals = self._signals
-    if signals != nil then
-        for _, signal in signals do
+    for _, slot in { self._signals, self._propSignals, self._attrSignals } do
+        for _, signal in slot do
             signal:DisconnectAll()
         end
     end
@@ -604,25 +661,173 @@ end
 -- Vector3, CFrame and Color3 are frozen. A mutable property type would have
 -- to teach this function about itself.
 function methods.Clone(self)
-    local copy = Instance.new(self._class.name)
-    for key, value in self._props do
-        copy._props[key] = value
+    -- Original -> copy for the whole subtree, so a reference from inside it
+    -- to inside it (a weld's Part0, a constraint's Attachment1) is pointed
+    -- at the copy, as Roblox does. References out of the subtree are kept.
+    local map = {}
+    local function copyNode(node)
+        local copy = Instance.new(node._class.name)
+        map[node] = copy
+        for key, value in node._props do
+            copy._props[key] = value
+        end
+        if node._attributes != nil then
+            local attributes = {}
+            for key, value in node._attributes do attributes[key] = value end
+            rawset(copy, "_attributes", attributes)
+        end
+        if node._tags != nil then
+            rawset(copy, "_tags", table.clone(node._tags))
+        end
+        local children = node._children
+        for i = 1, #children do
+            methods.SetParent(copyNode(children[i]), copy)
+        end
+        return copy
     end
-    if self._attributes != nil then
-        local attributes = {}
-        for key, value in self._attributes do attributes[key] = value end
-        rawset(copy, "_attributes", attributes)
+    local root = copyNode(self)
+    for _, copy in map do
+        local props = copy._props
+        for key, value in props do
+            if type(value) == "table" and map[value] != nil then
+                props[key] = map[value]
+            end
+        end
     end
-    local children = self._children
-    for i = 1, #children do
-        methods.SetParent(methods.Clone(children[i]), copy)
+    return root
+end
+
+-- TAGS --------------------------------------------------------------------
+--
+-- Strings attached to an instance, for CollectionService. A set, so
+-- adding a tag twice is one tag.
+
+local tagListeners = {}
+
+-- Called with (instance, tag, added) whenever a tag is added or removed.
+function Instance.onTag(listener: (any, string, boolean) -> ())
+    table.insert(tagListeners, listener)
+end
+
+function methods.AddTag(self, tag: string)
+    checks.string(tag, "AddTag")
+    local tags = self._tags
+    if tags == nil then
+        tags = {}
+        rawset(self, "_tags", tags)
     end
-    return copy
+    if tags[tag] then return end
+    tags[tag] = true
+    for _, listener in tagListeners do listener(self, tag, true) end
+end
+
+function methods.RemoveTag(self, tag: string)
+    checks.string(tag, "RemoveTag")
+    local tags = self._tags
+    if tags == nil or not tags[tag] then return end
+    tags[tag] = nil
+    for _, listener in tagListeners do listener(self, tag, false) end
+end
+
+function methods.HasTag(self, tag: string): boolean
+    local tags = self._tags
+    return tags != nil and tags[tag] == true
+end
+
+function methods.GetTags(self): {string}
+    local out = {}
+    if self._tags != nil then
+        for tag, _ in self._tags do table.insert(out, tag) end
+    end
+    table.sort(out)
+    return out
+end
+
+-- The first descendant with this name, as FindFirstChild(name, true).
+function methods.FindFirstDescendant(self, name: string)
+    return methods.FindFirstChild(self, name, true)
+end
+
+-- Runs while a child of this name does not exist yet. Khione has no
+-- replication, so a child that is not there now is only coming if a task
+-- adds it: this waits up to `timeout` seconds (5 by default) with
+-- task.wait, and returns nil if it never comes.
+function methods.WaitForChild(self, name: string, timeout: number?)
+    checks.string(name, "WaitForChild")
+    local found = methods.FindFirstChild(self, name)
+    if found != nil then return found end
+    local limit = timeout ?? 5
+    local waited = 0
+    while waited < limit do
+        local ok = pcall(task.wait, 0.03)
+        if not ok then break end
+        waited += 0.03
+        found = methods.FindFirstChild(self, name)
+        if found != nil then return found end
+    end
+    return nil
+end
+
+function methods.IsAncestorOf(self, other: any): boolean
+    if not Instance.is(other) then return false end
+    return methods.IsDescendantOf(other, self)
 end
 
 -- The sanctioned place for script data, which is what lets unknown property
 -- names stay an error: `part.Health = 100` is a typo trap,
 -- `part:SetAttribute("Health", 100)` is a statement of intent.
+-- A signal for one property. Derived properties (Position, Orientation,
+-- BrickColor...) are stored as another property; theirs fires when that
+-- one does, so `GetPropertyChangedSignal("Position")` works as in Roblox.
+local DERIVED_SOURCES = {
+    Position = "CFrame", Orientation = "CFrame", Rotation = "CFrame",
+    BrickColor = "Color", Velocity = "AssemblyLinearVelocity",
+    RotVelocity = "AssemblyAngularVelocity", WorldCFrame = "CFrame",
+    WorldPosition = "CFrame", Axis = "CFrame", SecondaryAxis = "CFrame"
+}
+
+function methods.GetPropertyChangedSignal(self, name: string)
+    checks.string(name, "GetPropertyChangedSignal")
+    local class = self._class
+    local key = name
+    if class.properties[name] == nil then
+        if name == "Parent" or name == "Name" then
+            key = name
+        elseif class.derived[name] != nil then
+            local derived = class.derived[name]
+            key = derived.from ?? DERIVED_SOURCES[name] ?? name
+        else
+            error(name .. " is not a valid property name of " .. class.name)
+        end
+    end
+    local watchers = self._propSignals
+    if watchers == nil then
+        watchers = {}
+        rawset(self, "_propSignals", watchers)
+    end
+    local signal = watchers[key]
+    if signal == nil then
+        signal = Signal.new(class.name .. "." .. key .. " changed")
+        watchers[key] = signal
+    end
+    return signal
+end
+
+function methods.GetAttributeChangedSignal(self, name: string)
+    checks.string(name, "GetAttributeChangedSignal")
+    local watchers = self._attrSignals
+    if watchers == nil then
+        watchers = {}
+        rawset(self, "_attrSignals", watchers)
+    end
+    local signal = watchers[name]
+    if signal == nil then
+        signal = Signal.new("attribute " .. name .. " changed")
+        watchers[name] = signal
+    end
+    return signal
+end
+
 function methods.SetAttribute(self, name: string, value: any)
     checks.string(name, "SetAttribute")
     local attributes = self._attributes
@@ -633,6 +838,8 @@ function methods.SetAttribute(self, name: string, value: any)
     if attributes[name] == value then return end
     attributes[name] = value
     fire(self, "AttributeChanged", name)
+    local watchers = self._attrSignals
+    if watchers != nil and watchers[name] != nil then watchers[name]:Fire() end
 end
 
 function methods.GetAttribute(self, name: string): any

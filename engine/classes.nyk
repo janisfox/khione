@@ -6,23 +6,32 @@
 -- what they mean. Adding a Ball or a SpotLight later is a declaration here
 -- plus whatever the renderer needs, not a new object system.
 --
---   Instance        the tree node (engine/instance.nyk)
---     Folder        grouping, no behaviour of its own
---     Model         grouping that moves as a unit
---     BasePart      anything with a size, a place and a surface
---       Part        a box
---     Camera        a point of view
---     Lighting      the one sun and the sky
---     Workspace     the container the renderer draws
---     DataModel     the root, holds the services
+--   Instance          the tree node (engine/instance.nyk)
+--     Folder          grouping, no behaviour of its own
+--     Model           grouping that moves as a unit
+--     BasePart        anything with a size, a place and a surface
+--       Part          a Block, Ball, Cylinder, Wedge or CornerWedge
+--       WedgePart, CornerWedgePart, TrussPart, MeshPart, UnionOperation,
+--       SpawnLocation, Seat
+--     Camera          a point of view
+--     Lighting        the sun, the sky, ambient light and fog
+--     Workspace       the container the renderer draws and physics moves
+--     DataModel       the root, holds the services
 --
--- The 2D interface classes (PlayerGui, ScreenGui, Frame, TextLabel, ...)
--- are in engine/gui.nyk.
+-- Elsewhere: the 2D interface (engine/gui.nyk); attachments, welds,
+-- constraints and movers (engine/joints.nyk); lights, sky, atmosphere and
+-- post effects (engine/environment.nyk); value objects, scripts and the
+-- other plain containers a Roblox place is made of (engine/misc.nyk).
 
 local Instance = require("@pkg/janis/khione/engine/instance")
 local Vector3 = require("@pkg/janis/khione/engine/vector3")
 local CFrame = require("@pkg/janis/khione/engine/cframe")
 local Color3 = require("@pkg/janis/khione/engine/color3")
+local BrickColor = require("@pkg/janis/khione/engine/brickcolor")
+local Materials = require("@pkg/janis/khione/engine/materials")
+local PhysicalProperties = require("@pkg/janis/khione/engine/physicalproperties")
+local Physics = require("@pkg/janis/khione/engine/physics")
+local Shapes = require("@pkg/janis/khione/engine/shapes")
 
 -- For its side effect: it registers RunService and UserInputService, which
 -- the DataModel creates below. Acyclic, since services only knows about
@@ -69,7 +78,9 @@ Instance.defineClass({
         -- to call every frame: asking the caller for both the old and the
         -- new frame means forgetting the old one makes the motion
         -- accumulate, and the model flies off instead of oscillating.
-        WorldPivot = { default = CFrame.identity, check = checks.CFrame }
+        WorldPivot = { default = CFrame.identity, check = checks.CFrame },
+        -- The part the model is measured from: GetBoundingBox aligns to it.
+        PrimaryPart = { default = nil, check = checks.instance("BasePart") }
     },
     methods = {
         GetParts = function(self): {any}
@@ -107,6 +118,56 @@ Instance.defineClass({
 
         GetPivot = function(self)
             return self._props.WorldPivot
+        end,
+
+        -- Moves the model so its bounding box's centre lands on
+        -- `position`, as Roblox's MoveTo (which also climbs out of
+        -- whatever is in the way; this does not).
+        MoveTo = function(self, position: any)
+            checks.Vector3(position, "Model:MoveTo")
+            local box = self:GetBoundingBox()
+            self:TranslateBy(position - box.Position)
+        end,
+
+        -- The box around every part, aligned with the PrimaryPart if there
+        -- is one and with the world otherwise: (CFrame, Size).
+        GetBoundingBox = function(self)
+            local parts = self:GetParts()
+            local frame = CFrame.identity
+            local primary = self._props.PrimaryPart
+            if primary != nil then frame = primary._props.CFrame.Rotation end
+            if #parts == 0 then return frame + self._props.WorldPivot.Position, Vector3.zero end
+            local lo = Vector3.new(math.huge, math.huge, math.huge)
+            local hi = Vector3.new(-math.huge, -math.huge, -math.huge)
+            local inverse = frame:Inverse()
+            for _, part in parts do
+                local corners = part:GetCorners()
+                for _, corner in corners do
+                    local p = inverse * corner
+                    lo = lo:Min(p)
+                    hi = hi:Max(p)
+                end
+            end
+            local centre = frame * ((lo + hi) / 2)
+            return CFrame.new(centre) * frame, hi - lo
+        end,
+
+        GetExtentsSize = function(self)
+            local _, size = self:GetBoundingBox()
+            return size
+        end,
+
+        GetPrimaryPartCFrame = function(self)
+            local primary = self._props.PrimaryPart
+            if primary == nil then return self._props.WorldPivot end
+            return primary._props.CFrame
+        end,
+
+        SetPrimaryPartCFrame = function(self, target: any)
+            local primary = self._props.PrimaryPart
+            if primary == nil then error("Model:SetPrimaryPartCFrame needs a PrimaryPart") end
+            self.WorldPivot = primary._props.CFrame
+            self:PivotTo(target)
         end
     }
 })
@@ -126,30 +187,70 @@ Instance.defineClass({
 
         Color = { default = Color3.fromRGB(163, 162, 165), check = checks.Color3 },
 
-        -- Picks how sharp the highlight is, and whether the part is lit at
-        -- all: Neon ignores the lighting and emits its own colour.
+        -- Every Roblox material (engine/materials.nyk). It picks the
+        -- highlight and surface pattern, and -- unless
+        -- CustomPhysicalProperties says otherwise -- the density, friction
+        -- and bounce. Neon ignores the lighting and emits its own colour.
         Material = {
             default = "Plastic",
-            check = checks.enum({
-                "Plastic", "SmoothPlastic", "Metal", "Wood",
-                "Concrete", "Glass", "Neon"
-            })
+            check = checks.enum(Materials.names),
+            structural = true
         },
 
         Transparency = { default = 0, check = checks.range(0, 1) },
+        -- How much of the sky the surface mirrors.
+        Reflectance = { default = 0, check = checks.range(0, 1) },
 
-        -- Nothing simulates yet, so these only record intent -- but they
-        -- are the flags the physics step will read, so parts built now will
-        -- mean the right thing then.
-        Anchored = { default = true, check = checks.boolean },
-        CanCollide = { default = true, check = checks.boolean },
-        Velocity = { default = Vector3.zero, check = checks.Vector3 },
+        -- An anchored part never moves on its own, and nothing welded to it
+        -- does either. Unanchored parts fall, collide and are pushed.
+        Anchored = { default = true, check = checks.boolean, structural = true },
+        -- Whether other parts bump into it. Independent of CanTouch: a
+        -- trigger zone is CanCollide false, CanTouch true.
+        CanCollide = { default = true, check = checks.boolean, structural = true },
+        -- Whether it fires Touched and TouchEnded.
+        CanTouch = { default = true, check = checks.boolean, structural = true },
+        -- Whether raycasts and spatial queries see it.
+        CanQuery = { default = true, check = checks.boolean },
+        -- Whether it blocks the sun (engine/renderer.nyk).
+        CastShadow = { default = true, check = checks.boolean },
+        -- Adds nothing to its assembly's mass, unless it is the root.
+        Massless = { default = false, check = checks.boolean, structural = true },
+        -- Which part of a welded assembly is its root: the highest wins.
+        RootPriority = { default = 0, check = checks.number, structural = true },
+        -- Overrides the Material's density, friction and elasticity; nil
+        -- for the material's own.
+        CustomPhysicalProperties = {
+            default = nil,
+            check = function(value: any, where: string)
+                if value == nil then return nil end
+                if not PhysicalProperties.is(value) then
+                    error(where .. " expects PhysicalProperties or nil")
+                end
+                return value
+            end,
+            structural = true
+        },
+        -- Registered with PhysicsService; parts in groups set not to
+        -- collide pass through each other.
+        CollisionGroup = { default = "Default", check = checks.string, structural = true },
+
+        -- The assembly's velocity, studs per second, and spin, radians per
+        -- second. Written by the physics step every frame the part moves;
+        -- write it to launch an assembly. On an anchored part it is a
+        -- conveyor belt: things resting on it are carried along.
+        AssemblyLinearVelocity = { default = Vector3.zero, check = checks.Vector3 },
+        AssemblyAngularVelocity = { default = Vector3.zero, check = checks.Vector3 },
+
+        -- Kept for Roblox compatibility: Studio's lock against selection.
+        Locked = { default = false, check = checks.boolean },
 
         -- Distinct from Transparency = 1: an invisible part is skipped
         -- before any per-part work, where a fully transparent one would
         -- still cost a sort and a draw.
         Visible = { default = true, check = checks.boolean }
     },
+
+    signals = { "Touched", "TouchEnded" },
 
     derived = {
         -- Writing it keeps the orientation, which is what you almost always
@@ -184,7 +285,59 @@ Instance.defineClass({
 
         LookVector = { get = function(self) return self._props.CFrame.LookVector end },
         RightVector = { get = function(self) return self._props.CFrame.RightVector end },
-        UpVector = { get = function(self) return self._props.CFrame.UpVector end }
+        UpVector = { get = function(self) return self._props.CFrame.UpVector end },
+
+        -- The legacy names. Velocity is the assembly's linear velocity.
+        Velocity = {
+            get = function(self) return self._props.AssemblyLinearVelocity end,
+            set = function(self, value) self.AssemblyLinearVelocity = value end
+        },
+        RotVelocity = {
+            get = function(self) return self._props.AssemblyAngularVelocity end,
+            set = function(self, value) self.AssemblyAngularVelocity = value end
+        },
+
+        -- A view onto Color: the nearest palette entry when read.
+        BrickColor = {
+            get = function(self) return BrickColor.nearest(self._props.Color) end,
+            set = function(self, value)
+                if type(value) == "string" or type(value) == "number" then
+                    value = BrickColor.new(value)
+                end
+                if not BrickColor.is(value) then
+                    error("BasePart.BrickColor expects a BrickColor")
+                end
+                self.Color = value.Color
+            end
+        },
+
+        Mass = { get = function(self) return Physics.partMass(self) end },
+        AssemblyMass = {
+            get = function(self)
+                local mass = Physics.assemblyInfo(self)
+                return mass
+            end
+        },
+        AssemblyCenterOfMass = {
+            get = function(self)
+                local _, com = Physics.assemblyInfo(self)
+                return com
+            end
+        },
+        AssemblyRootPart = {
+            get = function(self)
+                local _, _, root = Physics.assemblyInfo(self)
+                return root
+            end
+        },
+        CenterOfMass = { get = function(self) return self._props.CFrame.Position end },
+        -- The part's real solid: a Ball's Size is not its shape.
+        ExtentsSize = {
+            get = function(self)
+                local hx, hy, hz = Shapes.halfExtents(Shapes.kindOf(self), self._props.Size)
+                return Vector3.new(hx * 2, hy * 2, hz * 2)
+            end
+        }
     },
 
     methods = {
@@ -209,7 +362,96 @@ Instance.defineClass({
 
         MoveTo = function(self, position: any)
             self.Position = position
-        end
+        end,
+
+        GetMass = function(self): number
+            return Physics.partMass(self)
+        end,
+
+        -- A change of momentum, in mass times studs per second, through
+        -- the assembly's centre of mass.
+        ApplyImpulse = function(self, impulse: any)
+            checks.Vector3(impulse, "BasePart:ApplyImpulse")
+            Physics.applyImpulse(self, impulse)
+        end,
+
+        -- The same, at a world point, so it spins the assembly too.
+        ApplyImpulseAtPosition = function(self, impulse: any, position: any)
+            checks.Vector3(impulse, "BasePart:ApplyImpulseAtPosition")
+            checks.Vector3(position, "BasePart:ApplyImpulseAtPosition")
+            Physics.applyImpulse(self, impulse, position)
+        end,
+
+        ApplyAngularImpulse = function(self, impulse: any)
+            checks.Vector3(impulse, "BasePart:ApplyAngularImpulse")
+            Physics.applyAngularImpulse(self, impulse)
+        end,
+
+        GetRootPart = function(self)
+            local _, _, root = Physics.assemblyInfo(self)
+            return root
+        end,
+
+        -- Every part welded into the same assembly, this one included.
+        GetConnectedParts = function(self, recursive: boolean?): {any}
+            return Physics.connectedParts(self)
+        end,
+
+        -- The welds and constraints that name this part or its
+        -- attachments.
+        GetJoints = function(self): {any}
+            local out = {}
+            local root = self:FindFirstAncestorOfClass("Workspace") ?? self._parent
+            if root == nil then return out end
+            local attachments = {}
+            for _, child in self._children do
+                if child._class.name == "Attachment" then attachments[child] = true end
+            end
+            for _, node in root:GetDescendants() do
+                local props = node._props
+                if node._class.ancestry.JointInstance or node._class.name == "WeldConstraint" then
+                    if props.Part0 == self or props.Part1 == self then table.insert(out, node) end
+                elseif node._class.ancestry.Constraint then
+                    if attachments[props.Attachment0] or attachments[props.Attachment1] then
+                        table.insert(out, node)
+                    end
+                end
+            end
+            return out
+        end,
+
+        -- What this part was touching at the end of the last physics step.
+        GetTouchingParts = function(self): {any}
+            return Physics.touchingParts(self)
+        end,
+
+        GetVelocityAtPosition = function(self, position: any)
+            checks.Vector3(position, "BasePart:GetVelocityAtPosition")
+            local _, com = Physics.assemblyInfo(self)
+            local w = self._props.AssemblyAngularVelocity
+            return self._props.AssemblyLinearVelocity + w:Cross(position - com)
+        end,
+
+        CanCollideWith = function(self, other: any): boolean
+            if not Instance.is(other) or not other._class.ancestry.BasePart then
+                error("BasePart:CanCollideWith expects a BasePart")
+            end
+            return self._props.CanCollide and other._props.CanCollide
+                and Physics.groupsCollide(self._props.CollisionGroup, other._props.CollisionGroup)
+        end,
+
+        IsGrounded = function(self): boolean
+            for _, part in Physics.connectedParts(self) do
+                if part._props.Anchored then return true end
+            end
+            return false
+        end,
+
+        -- Network ownership is a multiplayer idea; here every part is the
+        -- local machine's, so these only keep ported scripts running.
+        SetNetworkOwner = function(self, owner: any?) end,
+        GetNetworkOwner = function(self) return nil end,
+        SetNetworkOwnershipAuto = function(self) end
     }
 })
 
@@ -217,10 +459,93 @@ Instance.defineClass({
     name = "Part",
     super = "BasePart",
     properties = {
-        -- Only Block is drawn today. The property exists now so scenes
-        -- written against this API keep working when the renderer learns
-        -- the other meshes.
-        Shape = { default = "Block", check = checks.enum({ "Block" }) }
+        -- What the part is drawn and collides as; see engine/shapes.nyk.
+        -- A Ball is as wide as the smallest of its Size, and a Cylinder
+        -- runs along X, as wide as the smaller of Y and Z.
+        Shape = {
+            default = "Block",
+            check = checks.enum({ "Block", "Ball", "Cylinder", "Wedge", "CornerWedge" }),
+            structural = true
+        }
+    }
+})
+
+-- Parts that are one shape by class, as Roblox has them.
+Instance.defineClass({ name = "FormFactorPart", super = "BasePart" })
+local wedge = Instance.defineClass({ name = "WedgePart", super = "FormFactorPart" })
+wedge.shape = "Wedge"
+local cornerWedge = Instance.defineClass({ name = "CornerWedgePart", super = "BasePart" })
+cornerWedge.shape = "CornerWedge"
+
+-- Drawn as plain boxes: a truss's lattice, a mesh's triangles and a
+-- union's CSG result are not loaded, so these keep their size, place,
+-- colour and physics and show their bounding box.
+Instance.defineClass({
+    name = "TrussPart",
+    super = "BasePart",
+    properties = {
+        Style = { default = "AlternatingSupports",
+            check = checks.enum({ "AlternatingSupports", "BridgeStyleSupports", "NoSupports" }) }
+    }
+})
+
+Instance.defineClass({
+    name = "MeshPart",
+    super = "BasePart",
+    properties = {
+        MeshId = { default = "", check = checks.string },
+        TextureID = { default = "", check = checks.string },
+        DoubleSided = { default = false, check = checks.boolean }
+    }
+})
+
+Instance.defineClass({
+    name = "PartOperation",
+    super = "BasePart",
+    properties = {
+        UsePartColor = { default = false, check = checks.boolean }
+    }
+})
+Instance.defineClass({ name = "UnionOperation", super = "PartOperation" })
+Instance.defineClass({ name = "NegateOperation", super = "PartOperation" })
+
+-- Where a player would appear. There are no players, so it is a Part a
+-- script can look for: game.Workspace:FindFirstChildOfClass("SpawnLocation").
+Instance.defineClass({
+    name = "SpawnLocation",
+    super = "Part",
+    properties = {
+        Neutral = { default = true, check = checks.boolean },
+        AllowTeamChangeOnTouch = { default = false, check = checks.boolean },
+        Duration = { default = 10, check = checks.number },
+        Enabled = { default = true, check = checks.boolean },
+        TeamColor = { default = BrickColor.new(194), check = function(v, where)
+            if not BrickColor.is(v) then error(where .. " expects a BrickColor") end
+            return v
+        end }
+    }
+})
+
+Instance.defineClass({
+    name = "Seat",
+    super = "Part",
+    properties = {
+        Disabled = { default = false, check = checks.boolean },
+        Occupant = { default = nil, check = checks.instance() }
+    }
+})
+
+Instance.defineClass({
+    name = "VehicleSeat",
+    super = "BasePart",
+    properties = {
+        Disabled = { default = false, check = checks.boolean },
+        MaxSpeed = { default = 25, check = checks.number },
+        Torque = { default = 10, check = checks.number },
+        TurnSpeed = { default = 1, check = checks.number },
+        Throttle = { default = 0, check = checks.number },
+        Steer = { default = 0, check = checks.number },
+        Occupant = { default = nil, check = checks.instance() }
     }
 })
 
@@ -242,7 +567,13 @@ Instance.defineClass({
         -- distant surfaces z-fight. Raise NearPlane before lowering
         -- FarPlane if it ever flickers.
         NearPlane = { default = 0.1, check = checks.range(0.001, 100) },
-        FarPlane = { default = 1000, check = checks.range(1, 100000) }
+        FarPlane = { default = 1000, check = checks.range(1, 100000) },
+
+        -- Recorded for Roblox scripts; the camera only moves when a script
+        -- moves it.
+        CameraType = { default = "Custom", check = checks.string },
+        CameraSubject = { default = nil, check = checks.instance() },
+        Focus = { default = CFrame.identity, check = checks.CFrame }
     },
 
     derived = {
@@ -256,10 +587,65 @@ Instance.defineClass({
                     Vector3.new(current.R02, current.R12, current.R22))
             end
         },
-        LookVector = { get = function(self) return self._props.CFrame.LookVector end }
+        LookVector = { get = function(self) return self._props.CFrame.LookVector end },
+        -- The size of the window it draws into, in pixels, as of the last
+        -- frame drawn.
+        ViewportSize = {
+            get = function(self)
+                local Vector2 = require("@pkg/janis/khione/engine/vector2")
+                return Vector2.new(self._viewportW ?? 1280, self._viewportH ?? 720)
+            end
+        }
     },
 
     methods = {
+        -- Where a world point lands on screen: (Vector3(x, y, depth),
+        -- onScreen), x and y in pixels from the top left, depth in studs
+        -- in front of the camera.
+        WorldToViewportPoint = function(self, point: any)
+            checks.Vector3(point, "Camera:WorldToViewportPoint")
+            local props = self._props
+            local w, h = self._viewportW ?? 1280, self._viewportH ?? 720
+            local p = props.CFrame:PointToObjectSpace(point)
+            local depth = -p.Z
+            local f = 1 / math.tan(math.rad(props.FieldOfView) / 2)
+            local aspect = w / h
+            if depth <= 1e-6 then
+                return Vector3.new(0, 0, depth), false
+            end
+            local nx = (p.X * f / aspect) / depth
+            local ny = (p.Y * f) / depth
+            local sx = (nx + 1) / 2 * w
+            local sy = (1 - ny) / 2 * h
+            local onScreen = nx >= -1 and nx <= 1 and ny >= -1 and ny <= 1
+            return Vector3.new(sx, sy, depth), onScreen
+        end,
+
+        WorldToScreenPoint = function(self, point: any)
+            return self:WorldToViewportPoint(point)
+        end,
+
+        -- A unit ray from the camera through a pixel, `depth` studs from
+        -- the eye along it: the start of every mouse pick.
+        --     local ray = camera:ViewportPointToRay(mouse.X, mouse.Y)
+        --     workspace:Raycast(ray.Origin, ray.Direction * 500)
+        ViewportPointToRay = function(self, x: number, y: number, depth: number?)
+            local props = self._props
+            local w, h = self._viewportW ?? 1280, self._viewportH ?? 720
+            local f = math.tan(math.rad(props.FieldOfView) / 2)
+            local aspect = w / h
+            local nx = (x / w) * 2 - 1
+            local ny = 1 - (y / h) * 2
+            local direction = props.CFrame:VectorToWorldSpace(
+                Vector3.new(nx * f * aspect, ny * f, -1)).Unit
+            local origin = props.CFrame.Position + direction * (depth ?? 0)
+            return table.freeze({ Origin = origin, Direction = direction })
+        end,
+
+        ScreenPointToRay = function(self, x: number, y: number, depth: number?)
+            return self:ViewportPointToRay(x, y, depth)
+        end,
+
         PointAt = function(self, target: any, up: any?)
             checks.Vector3(target, "Camera:PointAt")
             self.CFrame = CFrame.lookAt(self._props.CFrame.Position, target, up)
@@ -273,9 +659,26 @@ Instance.defineClass({
     }
 })
 
--- One directional light and an ambient term: enough to make solid shapes
--- read as solid. Everything beyond it needs machinery the renderer does not
--- have yet.
+-- The sun, the ambient light, the fog and the clock.
+--
+-- SunDirection is the direction sunlight travels. Setting ClockTime or
+-- GeographicLatitude moves the sun along its day, as in Roblox, by
+-- rewriting SunDirection; setting SunDirection directly leaves the clock
+-- alone, for a scene that wants a light exactly there.
+--
+-- Children add to it: a Sky draws a sky instead of the flat SkyColor, an
+-- Atmosphere adds haze, and the post effects (engine/environment.nyk)
+-- change the whole picture.
+local function sunFromClock(clock: number, latitude: number)
+    -- 6:00 rises in the east (-X), noon is overhead at the equator, 18:00
+    -- sets in the west; latitude tips the path towards the south (+Z).
+    local h = (clock / 24) * math.pi * 2 - math.pi
+    local x, y = math.sin(h), math.cos(h)
+    local lat = math.rad(latitude)
+    local towards = Vector3.new(x, y * math.cos(lat), y * math.sin(lat))
+    return -towards
+end
+
 Instance.defineClass({
     name = "Lighting",
     super = "Instance",
@@ -284,6 +687,10 @@ Instance.defineClass({
         -- else. Without it, faces turned from the sun are pure black and
         -- the scene looks like a cardboard cutout.
         Ambient = { default = Color3.fromRGB(70, 80, 95), check = checks.Color3 },
+        -- More ambient light on faces that see the open sky, less on those
+        -- facing the ground: added to Ambient, weighted by how far up a
+        -- surface faces.
+        OutdoorAmbient = { default = Color3.fromRGB(0, 0, 0), check = checks.Color3 },
 
         SunColor = { default = Color3.fromRGB(255, 246, 224), check = checks.Color3 },
         Brightness = { default = 1, check = checks.range(0, 10) },
@@ -292,7 +699,85 @@ Instance.defineClass({
         -- distinguishable faces.
         SunDirection = { default = Vector3.new(-0.45, -1, -0.35), check = checks.Vector3 },
 
-        SkyColor = { default = Color3.fromRGB(22, 26, 36), check = checks.Color3 }
+        -- Hours, 0 to 24. Moves the sun; see above.
+        ClockTime = {
+            default = 14,
+            check = function(value: any, where: string)
+                return checks.number(value, where) % 24
+            end
+        },
+        GeographicLatitude = { default = 41.733, check = checks.number },
+
+        -- The background behind everything when there is no Sky.
+        SkyColor = { default = Color3.fromRGB(22, 26, 36), check = checks.Color3 },
+
+        -- Linear fog: none before FogStart studs from the camera, all
+        -- FogColor by FogEnd.
+        FogColor = { default = Color3.fromRGB(192, 192, 192), check = checks.Color3 },
+        FogStart = { default = 0, check = checks.number },
+        FogEnd = { default = 100000, check = checks.number },
+
+        -- Whether parts cast shadows from the sun at all. Each part also
+        -- has CastShadow.
+        GlobalShadows = { default = true, check = checks.boolean },
+        -- 0 for hard edges; more blurs the edge of every sun shadow.
+        ShadowSoftness = { default = 0.2, check = checks.range(0, 1) },
+        -- Stops, as a camera's: each +1 doubles the light.
+        ExposureCompensation = { default = 0, check = checks.range(-5, 5) },
+        -- Tints faces lit by the sun (Top) and those turned away (Bottom).
+        ColorShift_Top = { default = Color3.fromRGB(0, 0, 0), check = checks.Color3 },
+        ColorShift_Bottom = { default = Color3.fromRGB(0, 0, 0), check = checks.Color3 },
+        EnvironmentDiffuseScale = { default = 0, check = checks.range(0, 1) },
+        EnvironmentSpecularScale = { default = 0, check = checks.range(0, 1) },
+        -- Roblox's lighting technology. Recorded; Khione always lights per
+        -- pixel with up to 32 local lights and ray-traced sun shadows.
+        Technology = { default = "Future", check = checks.string }
+    },
+
+    derived = {
+        -- "14:30:00".
+        TimeOfDay = {
+            get = function(self)
+                local clock = self._props.ClockTime
+                local hours = math.floor(clock)
+                local minutes = math.floor((clock - hours) * 60)
+                local seconds = math.floor(((clock - hours) * 60 - minutes) * 60 + 0.5)
+                if seconds >= 60 then seconds = 59 end
+                return string.format("%02d:%02d:%02d", hours, minutes, seconds)
+            end,
+            set = function(self, value)
+                checks.string(value, "Lighting.TimeOfDay")
+                local h, m, sec = string.match(value, "^(%d+):?(%d*):?(%d*)$")
+                if h == nil then error("Lighting.TimeOfDay expects \"hh:mm:ss\"") end
+                self.ClockTime = tonumber(h) + (tonumber(m) ?? 0) / 60 + (tonumber(sec) ?? 0) / 3600
+            end
+        }
+    },
+
+    -- The clock drives the sun.
+    propertyChanged = function(self, key: string)
+        if key == "ClockTime" or key == "GeographicLatitude" then
+            local props = self._props
+            self.SunDirection = sunFromClock(props.ClockTime, props.GeographicLatitude)
+        end
+    end,
+
+    methods = {
+        -- Towards the sun, as Roblox reports it: the opposite of
+        -- SunDirection.
+        GetSunDirection = function(self)
+            return (-self._props.SunDirection).Unit
+        end,
+        GetMoonDirection = function(self)
+            return self._props.SunDirection.Unit
+        end,
+        GetMinutesAfterMidnight = function(self): number
+            return self._props.ClockTime * 60
+        end,
+        SetMinutesAfterMidnight = function(self, minutes: number)
+            checks.number(minutes, "Lighting:SetMinutesAfterMidnight")
+            self.ClockTime = minutes / 60
+        end
     }
 })
 
@@ -301,11 +786,20 @@ Instance.defineClass({
 -- world, which is how you hold one ready without showing it.
 Instance.defineClass({
     name = "Workspace",
-    super = "Instance",
+    super = "Model",
     properties = {
-        -- Studs per second squared. Unused until there is a physics step;
-        -- here because it belongs to the world, not to the simulator.
-        Gravity = { default = 196.2, check = checks.number }
+        -- Studs per second squared, pulling down -Y. Roblox's default:
+        -- about 9.81 m/s^2 at its scale of 20 studs to the metre.
+        Gravity = { default = 196.2, check = checks.number },
+        -- Physics substeps per sixtieth of a second. More is steadier for
+        -- tall stacks and fast spinning things, and slower.
+        PhysicsSubsteps = { default = 4, check = checks.range(1, 8) },
+        -- An unanchored part that falls below this height is destroyed,
+        -- so a part knocked off the world does not fall forever. Set to
+        -- -math.huge to keep them.
+        FallenPartsDestroyHeight = { default = -500, check = checks.number },
+        -- Recorded for Roblox places; the renderer does not stream.
+        StreamingEnabled = { default = false, check = checks.boolean }
     },
 
     derived = {
@@ -315,9 +809,90 @@ Instance.defineClass({
             get = function(self)
                 return self:FindFirstChildOfClass("Camera")
             end
+        },
+        -- Seconds of simulated time.
+        DistributedGameTime = {
+            get = function(self)
+                local world = self._physics
+                return world != nil and world.time or 0
+            end
         }
+    },
+
+    methods = {
+        -- The first part a ray hits: `direction`'s length is how far it
+        -- reaches. A RaycastResult (Instance, Position, Normal, Distance,
+        -- Material) or nil.
+        Raycast = function(self, origin: any, direction: any, params: any?)
+            return Physics.raycast(self, origin, direction, params)
+        end,
+
+        -- A ball of `radius` swept along `direction`.
+        Spherecast = function(self, origin: any, radius: number, direction: any, params: any?)
+            checks.number(radius, "Workspace:Spherecast")
+            return Physics.spherecast(self, origin, radius, direction, params)
+        end,
+
+        -- Every part whose solid overlaps `part`'s.
+        GetPartsInPart = function(self, part: any, params: any?): {any}
+            if not Instance.is(part) or not part._class.ancestry.BasePart then
+                error("Workspace:GetPartsInPart expects a BasePart")
+            end
+            return Physics.partsInPart(self, part, params)
+        end,
+
+        -- Every part whose bounding box meets the box.
+        GetPartBoundsInBox = function(self, cframe: any, size: any, params: any?): {any}
+            checks.CFrame(cframe, "Workspace:GetPartBoundsInBox")
+            checks.Vector3(size, "Workspace:GetPartBoundsInBox")
+            return Physics.partBoundsInBox(self, cframe, size, params)
+        end,
+
+        -- Every part whose bounding box meets the sphere.
+        GetPartBoundsInRadius = function(self, position: any, radius: number, params: any?): {any}
+            checks.Vector3(position, "Workspace:GetPartBoundsInRadius")
+            checks.number(radius, "Workspace:GetPartBoundsInRadius")
+            return Physics.partBoundsInRadius(self, position, radius, params)
+        end,
+
+        -- Runs the simulation by `dt` seconds, as the frame loop does
+        -- every frame. For tests and tools that drive a world by hand.
+        StepPhysics = function(self, dt: number)
+            checks.number(dt, "Workspace:StepPhysics")
+            return Physics.step(self, dt)
+        end,
+
+        -- The legacy ray: a Ray value from Ray.new, and parts to ignore.
+        -- Returns part, position, normal, material.
+        FindPartOnRayWithIgnoreList = function(self, ray: any, ignore: {any}?)
+            local params = Physics.RaycastParams.new()
+            params.FilterDescendantsInstances = ignore ?? {}
+            local result = Physics.raycast(self, ray.Origin, ray.Direction, params)
+            if result == nil then
+                return nil, ray.Origin + ray.Direction, Vector3.zero, "Air"
+            end
+            return result.Instance, result.Position, result.Normal, result.Material
+        end,
+
+        FindPartOnRay = function(self, ray: any, ignore: any?)
+            return self:FindPartOnRayWithIgnoreList(ray, ignore != nil and { ignore } or {})
+        end,
+
+        GetServerTimeNow = function(self): number
+            return os.clock()
+        end
     }
 })
+
+-- The services a place may ask for. The first column is created with the
+-- DataModel; the rest are made the first time GetService asks, as Roblox
+-- makes them, so a script written for Roblox finds what it expects.
+local LAZY_SERVICES = {
+    "ReplicatedStorage", "ReplicatedFirst", "ServerStorage", "ServerScriptService",
+    "StarterGui", "StarterPack", "StarterPlayer", "Players", "Teams", "SoundService",
+    "Chat", "TweenService", "Debris", "PhysicsService", "CollectionService",
+    "TextService", "HttpService", "ContextActionService", "GuiService"
+}
 
 Instance.defineClass({
     name = "DataModel",
@@ -339,20 +914,41 @@ Instance.defineClass({
         Instance.new("Camera", { Name = "Camera", Parent = workspace })
     end,
 
+    derived = {
+        -- `workspace` in Roblox scripts; game.Workspace works too.
+        workspace = {
+            get = function(self) return self:FindFirstChildOfClass("Workspace") end
+        }
+    },
+
     methods = {
-        -- Raises for a missing service rather than returning nil: asking
-        -- for one that does not exist is a programming error, not a
-        -- condition to branch on.
+        -- Raises for a service that does not exist rather than returning
+        -- nil: asking for one is a programming error, not a condition to
+        -- branch on. Services Roblox creates on demand are created here on
+        -- demand too.
         GetService = function(self, className: string)
             checks.string(className, "GetService")
             local found = self:FindFirstChildOfClass(className)
-            if found == nil then
-                error(className .. " is not a service of this DataModel")
+            if found != nil then return found end
+            for _, name in LAZY_SERVICES do
+                if name == className then
+                    return Instance.new(className, { Name = className, Parent = self })
+                end
             end
-            return found
+            error(className .. " is not a service of this DataModel")
+        end,
+
+        FindService = function(self, className: string)
+            checks.string(className, "FindService")
+            return self:FindFirstChildOfClass(className)
         end
     }
 })
+
+-- After Model and BasePart exist, since some of these extend them.
+require("@pkg/janis/khione/engine/joints")
+require("@pkg/janis/khione/engine/environment")
+require("@pkg/janis/khione/engine/misc")
 
 return table.freeze({
     MIN_EXTENT = MIN_EXTENT

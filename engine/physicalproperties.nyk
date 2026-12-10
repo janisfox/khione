@@ -1,0 +1,67 @@
+--!importall
+-- PhysicalProperties: how heavy, grippy and bouncy a part is, overriding
+-- what its Material would give it. Immutable, like every value type here.
+--
+--     part.CustomPhysicalProperties = PhysicalProperties.new(0.7, 0.9, 0)
+--     part.CustomPhysicalProperties = PhysicalProperties.new("Ice")
+--
+-- When two parts touch, friction is the average of the two weighted by
+-- FrictionWeight, and bounce the average weighted by ElasticityWeight, as
+-- in Roblox. So a weight of 100 on a sticky floor makes everything stick to
+-- it, whatever it is made of.
+
+local Materials = require("@pkg/janis/khione/engine/materials")
+
+local PhysicalProperties = {}
+local mt = { __kind = "PhysicalProperties" }
+
+local function new(density: number, friction: number, elasticity: number,
+                   frictionWeight: number, elasticityWeight: number)
+    return table.freeze(setmetatable({
+        Density = density,
+        Friction = friction,
+        Elasticity = elasticity,
+        FrictionWeight = frictionWeight,
+        ElasticityWeight = elasticityWeight
+    }, mt))
+end
+
+-- `PhysicalProperties.new("Wood")` is that material's defaults; otherwise
+-- density, friction, elasticity and the two optional weights (1 each).
+-- Clamped to Roblox's ranges, since a negative density or friction would
+-- make the solver add energy rather than take it away.
+function PhysicalProperties.new(density: any, friction: number?, elasticity: number?,
+                                frictionWeight: number?, elasticityWeight: number?)
+    if type(density) == "string" then
+        local info = Materials.get(density)
+        return new(info.Density, info.Friction, info.Elasticity, 1, 1)
+    end
+    if type(density) != "number" then
+        error("PhysicalProperties.new expects a material name or numbers")
+    end
+    return new(
+        math.clamp(density, 0.0001, 100),
+        math.clamp(friction ?? 0.3, 0, 2),
+        math.clamp(elasticity ?? 0.5, 0, 1),
+        math.clamp(frictionWeight ?? 1, 0, 100),
+        math.clamp(elasticityWeight ?? 1, 0, 100))
+end
+
+function PhysicalProperties.is(value: any): boolean
+    if type(value) != "table" then return false end
+    local meta = getmetatable(value)
+    return meta != nil and meta.__kind == "PhysicalProperties"
+end
+
+mt.__eq = function(a, b)
+    return a.Density == b.Density and a.Friction == b.Friction
+        and a.Elasticity == b.Elasticity and a.FrictionWeight == b.FrictionWeight
+        and a.ElasticityWeight == b.ElasticityWeight
+end
+
+mt.__tostring = function(a)
+    return string.format("%g, %g, %g, %g, %g",
+        a.Density, a.Friction, a.Elasticity, a.FrictionWeight, a.ElasticityWeight)
+end
+
+return table.freeze(PhysicalProperties)

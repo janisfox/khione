@@ -1,0 +1,2704 @@
+--!importall
+-- Rigid-body physics for the Workspace.
+--
+-- WHAT IS SIMULATED
+--
+-- Parts joined by welds (WeldConstraint, Weld, ManualWeld, Motor6D, Snap)
+-- move as one rigid ASSEMBLY, as in Roblox. An assembly with any Anchored
+-- part does not move at all; every other one falls under Workspace.Gravity,
+-- collides with what it touches, and is pushed by the constraints and
+-- movers attached to it. Assemblies are rebuilt from the tree only when
+-- Instance.structureVersion() says something structural changed, so a
+-- steady world pays nothing for having been built out of welds.
+--
+-- A FRAME
+--
+-- Time is consumed in fixed substeps (Workspace.PhysicsSubsteps per 1/60 s)
+-- so behaviour does not depend on the frame rate. Each substep:
+--
+--   1. forces: gravity, VectorForce, Torque, the legacy Body* movers
+--   2. broadphase: sort-and-sweep over world bounding boxes, grown by how
+--      far each body could move this substep
+--   3. narrowphase: spheres analytically; everything else as convex hulls
+--      (engine/shapes.nyk) through the separating-axis test, with the
+--      contact points found by clipping the incident face against the
+--      reference face -- up to four points per pair, which is what lets a
+--      box rest flat instead of rocking on one corner
+--   4. a sequential-impulse solver: normal impulses clamped to push, never
+--      pull; friction clamped to the friction cone; restitution above a
+--      speed threshold; joints and velocity movers as more rows. Impulses
+--      from the last substep warm-start this one, which is what makes a
+--      stack of boxes settle instead of jittering
+--   5. integration, and sleeping for bodies that stayed still for a while
+--
+-- Contacts are SPECULATIVE: a pair that is still apart but closing fast
+-- enough to meet this substep gets a contact that allows exactly the
+-- closing distance. That is what stops a fast part tunnelling through a
+-- thin floor without needing tiny substeps.
+--
+-- After the last substep the new CFrames and velocities are written into
+-- the parts' properties directly, without Changed -- Roblox does not fire
+-- Changed for physics motion either, and a hundred falling parts would
+-- otherwise mean a hundred Changed storms a frame. A script that sets a
+-- simulated part's CFrame or AssemblyLinearVelocity is noticed by identity
+-- at the next step and the assembly is teleported or re-launched.
+
+local Instance = require("@pkg/janis/khione/engine/instance")
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+local CFrame = require("@pkg/janis/khione/engine/cframe")
+local Shapes = require("@pkg/janis/khione/engine/shapes")
+local Materials = require("@pkg/janis/khione/engine/materials")
+
+local Physics = {}
+
+local fire = Instance.fire
+local sqrt, abs, min, max = math.sqrt, math.abs, math.min, math.max
+local huge = math.huge
+
+-- Tuning. Values are in studs and seconds, at Roblox's scale: parts a few
+-- studs across, gravity 196.2.
+local BASE_RATE = 60
+local SOLVER_ITERATIONS = 10
+local BAUMGARTE = 0.2
+local SLOP = 0.01
+local SPECULATIVE = 0.05
+local RESTITUTION_THRESHOLD = 4
+local SLEEP_LINEAR = 0.2
+local SLEEP_ANGULAR = 0.2
+local SLEEP_TIME = 0.6
+local MAX_SUBSTEPS_PER_FRAME = 8
+local JOINT_BIAS = 0.25
+
+Physics.SOLVER_ITERATIONS = SOLVER_ITERATIONS
+
+-- COLLISION GROUPS --------------------------------------------------------
+--
+-- One table for the process, as there is one PhysicsService per place.
+-- Pairs that cannot collide are stored, so the default -- everything
+-- collides with everything -- costs nothing.
+
+local groups = { names = { "Default" }, exists = { Default = true }, apart = {} }
+
+local function groupPair(a: string, b: string): string
+    if a < b then return a .. "\0" .. b end
+    return b .. "\0" .. a
+end
+
+function Physics.registerCollisionGroup(name: string)
+    if type(name) != "string" or name == "" then
+        error("a collision group needs a name")
+    end
+    if groups.exists[name] then return end
+    if #groups.names >= 32 then error("at most 32 collision groups can be registered") end
+    groups.exists[name] = true
+    table.insert(groups.names, name)
+end
+
+function Physics.unregisterCollisionGroup(name: string)
+    if name == "Default" then error("the Default collision group cannot be removed") end
+    if not groups.exists[name] then return end
+    groups.exists[name] = nil
+    for i = 1, #groups.names do
+        if groups.names[i] == name then
+            table.remove(groups.names, i)
+            break
+        end
+    end
+    for key, _ in groups.apart do
+        local a, b = string.match(key, "^(.-)%z(.*)$")
+        if a == name or b == name then groups.apart[key] = nil end
+    end
+end
+
+function Physics.renameCollisionGroup(from: string, to: string)
+    if not groups.exists[from] then error("no collision group called " .. from) end
+    if from == "Default" then error("the Default collision group cannot be renamed") end
+    local apartWith = {}
+    for _, other in groups.names do
+        if groups.apart[groupPair(from, other)] then table.insert(apartWith, other) end
+    end
+    Physics.unregisterCollisionGroup(from)
+    Physics.registerCollisionGroup(to)
+    for _, other in apartWith do
+        groups.apart[groupPair(to, other == from and to or other)] = true
+    end
+end
+
+function Physics.isCollisionGroupRegistered(name: string): boolean
+    return groups.exists[name] == true
+end
+
+function Physics.setCollidable(a: string, b: string, collidable: boolean)
+    if not groups.exists[a] then error("no collision group called " .. tostring(a)) end
+    if not groups.exists[b] then error("no collision group called " .. tostring(b)) end
+    groups.apart[groupPair(a, b)] = (not collidable) or nil
+end
+
+function Physics.groupsCollide(a: string, b: string): boolean
+    if a == b and a == "Default" then return true end
+    return groups.apart[groupPair(a, b)] == nil
+end
+
+function Physics.collisionGroups(): {string}
+    return table.clone(groups.names)
+end
+
+-- QUERY PARAMETERS --------------------------------------------------------
+
+local paramsMethods = {}
+local raycastParamsMt = { __kind = "RaycastParams", __index = paramsMethods }
+local overlapParamsMt = { __kind = "OverlapParams", __index = paramsMethods }
+
+local FILTER_TYPES = { Exclude = "Exclude", Include = "Include",
+                       Blacklist = "Exclude", Whitelist = "Include" }
+
+function paramsMethods.AddToFilter(self, value: any)
+    if Instance.is(value) then
+        table.insert(self.FilterDescendantsInstances, value)
+    elseif type(value) == "table" then
+        for _, item in value do table.insert(self.FilterDescendantsInstances, item) end
+    else
+        error("AddToFilter expects an Instance or a list of them")
+    end
+end
+
+local function newParams(mt: {any}, from: {any}?)
+    local params = setmetatable({
+        FilterType = "Exclude",
+        FilterDescendantsInstances = {},
+        IgnoreWater = false,
+        CollisionGroup = "Default",
+        RespectCanCollide = false,
+        BruteForceAllSlow = false,
+        MaxParts = 0
+    }, mt)
+    if from != nil then
+        for key, value in from do params[key] = value end
+    end
+    return params
+end
+
+Physics.RaycastParams = table.freeze({
+    new = function(from: {any}?) return newParams(raycastParamsMt, from) end
+})
+
+Physics.OverlapParams = table.freeze({
+    new = function(from: {any}?) return newParams(overlapParamsMt, from) end
+})
+
+local function isParams(value: any): boolean
+    if type(value) != "table" then return false end
+    local meta = getmetatable(value)
+    return meta == raycastParamsMt or meta == overlapParamsMt
+end
+
+-- Whether a part passes a query's filter: it is excluded (or, for Include,
+-- included) when it or any ancestor is in the list.
+local function makeFilter(params: any?)
+    if params == nil then
+        return function(part) return part._props.CanQuery end
+    end
+    if not isParams(params) then
+        error("expected RaycastParams or OverlapParams, got " .. type(params))
+    end
+    local listed = {}
+    for _, item in params.FilterDescendantsInstances do listed[item] = true end
+    local include = FILTER_TYPES[params.FilterType] == "Include"
+    local group = params.CollisionGroup ?? "Default"
+    local respectCollide = params.RespectCanCollide
+    return function(part)
+        local props = part._props
+        if not props.CanQuery then return false end
+        if respectCollide and not props.CanCollide then return false end
+        if not Physics.groupsCollide(group, props.CollisionGroup) then return false end
+        local node = part
+        local hit = false
+        while node != nil do
+            if listed[node] then
+                hit = true
+                break
+            end
+            node = node._parent
+        end
+        if include then return hit end
+        return not hit
+    end
+end
+
+-- THE WORLD ---------------------------------------------------------------
+
+local nextPartId = 1
+
+local function partId(part: any): number
+    local id = part._pid
+    if id == nil then
+        id = nextPartId
+        nextPartId += 1
+        rawset(part, "_pid", id)
+    end
+    return id
+end
+
+local function pairKey(a: any, b: any): number
+    local ia, ib = partId(a), partId(b)
+    if ia < ib then return ia * 4194304 + ib end
+    return ib * 4194304 + ia
+end
+
+local JOINTS = {
+    WeldConstraint = true, Weld = true, ManualWeld = true, Motor = true, Motor6D = true,
+    Snap = true, Glue = true
+}
+
+-- The world for a Workspace, made on first use.
+local function worldOf(workspace: any)
+    local world = workspace._physics
+    if world == nil then
+        world = {
+            workspace = workspace,
+            version = -1,
+            parts = {},
+            records = {},
+            recordOf = {},
+            bodies = {},
+            bodyOf = {},
+            constraints = {},
+            movers = {},
+            manifolds = {},
+            touching = {},
+            touchStamp = 0,
+            substep = 0,
+            accumulator = 0,
+            time = 0,
+            stats = { bodies = 0, awake = 0, pairs = 0, contacts = 0, substeps = 0 }
+        }
+        rawset(workspace, "_physics", world)
+    end
+    return world
+end
+
+Physics.worldOf = worldOf
+
+-- PART PHYSICAL DATA ------------------------------------------------------
+
+local function physicalOf(part: any)
+    local props = part._props
+    local custom = props.CustomPhysicalProperties
+    if custom != nil then
+        return custom.Density, custom.Friction, custom.Elasticity,
+            custom.FrictionWeight, custom.ElasticityWeight
+    end
+    local info = Materials.get(props.Material)
+    return info.Density, info.Friction, info.Elasticity, 1, 1
+end
+
+-- The mass Roblox would give a part: density times volume, never zero.
+function Physics.partMass(part: any): number
+    local density = physicalOf(part)
+    local kind = Shapes.kindOf(part)
+    return max(density * Shapes.volume(kind, part._props.Size), 1e-4)
+end
+
+-- 3x3 HELPERS -------------------------------------------------------------
+-- Matrices are 9 numbers, row-major, in plain tables.
+
+local function invert3(m: {number}): {number}
+    local a, b, c = m[1], m[2], m[3]
+    local d, e, f = m[4], m[5], m[6]
+    local g, h, i = m[7], m[8], m[9]
+    local A, B, C = e * i - f * h, -(d * i - f * g), d * h - e * g
+    local det = a * A + b * B + c * C
+    if abs(det) < 1e-12 then
+        return { 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    end
+    local inv = 1 / det
+    return {
+        A * inv, -(b * i - c * h) * inv, (b * f - c * e) * inv,
+        B * inv, (a * i - c * g) * inv, -(a * f - c * d) * inv,
+        C * inv, -(a * h - b * g) * inv, (a * e - b * d) * inv
+    }
+end
+
+-- R * M * R^T, for moving an inertia tensor between frames.
+local function rotateTensor(r: {number}, m: {number}): {number}
+    -- t = R * M
+    local t1 = r[1] * m[1] + r[2] * m[4] + r[3] * m[7]
+    local t2 = r[1] * m[2] + r[2] * m[5] + r[3] * m[8]
+    local t3 = r[1] * m[3] + r[2] * m[6] + r[3] * m[9]
+    local t4 = r[4] * m[1] + r[5] * m[4] + r[6] * m[7]
+    local t5 = r[4] * m[2] + r[5] * m[5] + r[6] * m[8]
+    local t6 = r[4] * m[3] + r[5] * m[6] + r[6] * m[9]
+    local t7 = r[7] * m[1] + r[8] * m[4] + r[9] * m[7]
+    local t8 = r[7] * m[2] + r[8] * m[5] + r[9] * m[8]
+    local t9 = r[7] * m[3] + r[8] * m[6] + r[9] * m[9]
+    return {
+        t1 * r[1] + t2 * r[2] + t3 * r[3], t1 * r[4] + t2 * r[5] + t3 * r[6], t1 * r[7] + t2 * r[8] + t3 * r[9],
+        t4 * r[1] + t5 * r[2] + t6 * r[3], t4 * r[4] + t5 * r[5] + t6 * r[6], t4 * r[7] + t5 * r[8] + t6 * r[9],
+        t7 * r[1] + t8 * r[2] + t9 * r[3], t7 * r[4] + t8 * r[5] + t9 * r[6], t7 * r[7] + t8 * r[8] + t9 * r[9]
+    }
+end
+
+local function rotationOf(cf: any): {number}
+    return { cf.R00, cf.R01, cf.R02, cf.R10, cf.R11, cf.R12, cf.R20, cf.R21, cf.R22 }
+end
+
+-- ASSEMBLIES --------------------------------------------------------------
+
+-- The offset from Part0 to Part1 a joint holds them at.
+local function jointOffset(joint: any): any?
+    local props = joint._props
+    local class = joint._class.name
+    if class == "WeldConstraint" then
+        local p0, p1 = props.Part0, props.Part1
+        local stored = joint._offset
+        if stored == nil or joint._offsetFor0 != p0 or joint._offsetFor1 != p1 then
+            -- Recorded when first seen, as Roblox records it when the weld
+            -- is made: from where the parts are then.
+            stored = p0._props.CFrame:Inverse() * p1._props.CFrame
+            rawset(joint, "_offset", stored)
+            rawset(joint, "_offsetFor0", p0)
+            rawset(joint, "_offsetFor1", p1)
+        end
+        return stored
+    end
+    -- Weld, Motor6D, ...: Part1 = Part0 * C0 * Transform * C1^-1, with a
+    -- Motor's CurrentAngle turning about C0's Z axis first.
+    local c0 = props.C0
+    local angle = props.CurrentAngle
+    if angle != nil and angle != 0 then
+        c0 = c0 * CFrame.fromEulerAnglesXYZ(0, 0, angle)
+    end
+    local transform = props.Transform
+    if transform != nil then
+        return c0 * transform * props.C1:Inverse()
+    end
+    return c0 * props.C1:Inverse()
+end
+
+local function inWorld(part: any, workspace: any): boolean
+    local node = part._parent
+    while node != nil do
+        if node == workspace then return true end
+        node = node._parent
+    end
+    return false
+end
+
+local function sortPartsByRootPriority(a, b)
+    local pa, pb = a._props, b._props
+    if pa.Anchored != pb.Anchored then return pa.Anchored end
+    local ra, rb = pa.RootPriority, pb.RootPriority
+    if ra != rb then return ra > rb end
+    if pa.Massless != pb.Massless then return pb.Massless end
+    local sa, sb = pa.Size, pb.Size
+    local va, vb = sa.X * sa.Y * sa.Z, sb.X * sb.Y * sb.Z
+    if va != vb then return va > vb end
+    return a._pid < b._pid
+end
+
+local function setBodyFromRoot(body: any, cf: any)
+    body.r00, body.r01, body.r02 = cf.R00, cf.R01, cf.R02
+    body.r10, body.r11, body.r12 = cf.R10, cf.R11, cf.R12
+    body.r20, body.r21, body.r22 = cf.R20, cf.R21, cf.R22
+    body.px, body.py, body.pz = cf.X, cf.Y, cf.Z
+end
+
+local function bodyCFrame(body: any)
+    return CFrame.fromMatrix(Vector3.new(body.px, body.py, body.pz),
+        Vector3.new(body.r00, body.r10, body.r20),
+        Vector3.new(body.r01, body.r11, body.r21),
+        Vector3.new(body.r02, body.r12, body.r22))
+end
+
+-- The world COM and the world inverse inertia, from the root frame.
+local function refreshBody(body: any)
+    local cx, cy, cz = body.cx, body.cy, body.cz
+    body.comx = body.px + body.r00 * cx + body.r01 * cy + body.r02 * cz
+    body.comy = body.py + body.r10 * cx + body.r11 * cy + body.r12 * cz
+    body.comz = body.pz + body.r20 * cx + body.r21 * cy + body.r22 * cz
+    if body.invMass > 0 then
+        local w = rotateTensor({ body.r00, body.r01, body.r02, body.r10, body.r11, body.r12,
+            body.r20, body.r21, body.r22 }, body.iLocal)
+        body.i00, body.i01, body.i02 = w[1], w[2], w[3]
+        body.i10, body.i11, body.i12 = w[4], w[5], w[6]
+        body.i20, body.i21, body.i22 = w[7], w[8], w[9]
+    end
+end
+
+-- Mass, centre of mass and inertia of a dynamic body, all in the root
+-- frame, from its parts' offsets.
+local function massProperties(body: any)
+    local total = 0
+    local mx, my, mz = 0, 0, 0
+    local items = {}
+    for i = 1, #body.parts do
+        local part = body.parts[i]
+        local props = part._props
+        if not props.Massless or part == body.root then
+            local mass = Physics.partMass(part)
+            local offset = body.offsets[i]
+            total += mass
+            mx += offset.X * mass
+            my += offset.Y * mass
+            mz += offset.Z * mass
+            table.insert(items, { part = part, mass = mass, offset = offset })
+        end
+    end
+    if total <= 0 then total = 1e-4 end
+    local cx, cy, cz = mx / total, my / total, mz / total
+    local inertia = { 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    for _, item in items do
+        local kind = Shapes.kindOf(item.part)
+        local ix, iy, iz = Shapes.inertia(kind, item.part._props.Size, item.mass)
+        local local3 = rotateTensor(rotationOf(item.offset), { ix, 0, 0, 0, iy, 0, 0, 0, iz })
+        local dx, dy, dz = item.offset.X - cx, item.offset.Y - cy, item.offset.Z - cz
+        local d2 = dx * dx + dy * dy + dz * dz
+        local m = item.mass
+        inertia[1] += local3[1] + m * (d2 - dx * dx)
+        inertia[2] += local3[2] - m * dx * dy
+        inertia[3] += local3[3] - m * dx * dz
+        inertia[4] += local3[4] - m * dy * dx
+        inertia[5] += local3[5] + m * (d2 - dy * dy)
+        inertia[6] += local3[6] - m * dy * dz
+        inertia[7] += local3[7] - m * dz * dx
+        inertia[8] += local3[8] - m * dz * dy
+        inertia[9] += local3[9] + m * (d2 - dz * dz)
+    end
+    body.mass = total
+    body.invMass = 1 / total
+    body.cx, body.cy, body.cz = cx, cy, cz
+    body.iLocal = invert3(inertia)
+    body.inertiaLocal = inertia
+end
+
+local function newBody(root: any, anchored: boolean, hasMotors: boolean, tree: {any})
+    local body = {
+        root = root,
+        parts = {},
+        offsets = {},
+        anchored = anchored,
+        hasMotors = hasMotors,
+        tree = tree,
+        mass = 0, invMass = 0,
+        cx = 0, cy = 0, cz = 0,
+        iLocal = { 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        sleeping = false,
+        sleepTime = 0,
+        written = {},
+        writtenV = nil,
+        writtenW = nil
+    }
+    body.i00, body.i01, body.i02 = 0, 0, 0
+    body.i10, body.i11, body.i12 = 0, 0, 0
+    body.i20, body.i21, body.i22 = 0, 0, 0
+    body.vx, body.vy, body.vz = 0, 0, 0
+    body.wx, body.wy, body.wz = 0, 0, 0
+    return body
+end
+
+local function newRecord(part: any, body: any)
+    local index = 0
+    for i = 1, #body.parts do
+        if body.parts[i] == part then index = i end
+    end
+    local density, friction, elasticity, fw, ew = physicalOf(part)
+    local kind = Shapes.kindOf(part)
+    local props = part._props
+    local rec = {
+        part = part,
+        body = body,
+        offset = body.offsets[index],
+        isRoot = part == body.root,
+        kind = kind,
+        ball = kind == "Ball",
+        hull = Shapes.localHull(part),
+        bound = Shapes.boundingRadius(part),
+        collide = props.CanCollide,
+        touch = props.CanTouch,
+        group = props.CollisionGroup,
+        vstamp = -1,
+        wx = {}, wy = {}, wz = {}, wnx = {}, wny = {}, wnz = {}
+    }
+    rec.radius = kind == "Ball" and min(props.Size.X, props.Size.Y, props.Size.Z) / 2 or 0
+    rec.friction, rec.elasticity = friction, elasticity
+    rec.frictionWeight, rec.elasticityWeight = fw, ew
+    rec.r00, rec.r01, rec.r02 = 1, 0, 0
+    rec.r10, rec.r11, rec.r12 = 0, 1, 0
+    rec.r20, rec.r21, rec.r22 = 0, 0, 1
+    rec.x, rec.y, rec.z = 0, 0, 0
+    rec.minX, rec.minY, rec.minZ, rec.maxX, rec.maxY, rec.maxZ = 0, 0, 0, 0, 0, 0
+    return rec
+end
+
+-- Rebuilds parts, assemblies, constraints and movers from the tree.
+local function rebuild(world: any)
+    local workspace = world.workspace
+    local parts = {}
+    local joints = {}
+    local constraints = {}
+    local movers = {}
+
+    local function walk(node)
+        local children = node._children
+        for i = 1, #children do
+            local child = children[i]
+            local ancestry = child._class.ancestry
+            if ancestry.BasePart then
+                partId(child)
+                table.insert(parts, child)
+            elseif JOINTS[child._class.name] then
+                table.insert(joints, child)
+            elseif ancestry.PhysicsConstraint then
+                table.insert(constraints, child)
+            elseif ancestry.PhysicsMover then
+                table.insert(movers, child)
+            end
+            walk(child)
+        end
+    end
+    walk(workspace)
+
+    -- Union-find over the welds.
+    local parent = {}
+    for _, part in parts do parent[part] = part end
+    local function find(x)
+        while parent[x] != x do
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        end
+        return x
+    end
+    local links = {}
+    for _, joint in joints do
+        local props = joint._props
+        local p0, p1 = props.Part0, props.Part1
+        if props.Enabled and p0 != nil and p1 != nil and p0 != p1
+            and parent[p0] != nil and parent[p1] != nil then
+            local a, b = find(p0), find(p1)
+            if a != b then parent[a] = b end
+            links[p0] = links[p0] ?? {}
+            links[p1] = links[p1] ?? {}
+            table.insert(links[p0], { other = p1, joint = joint, forward = true })
+            table.insert(links[p1], { other = p0, joint = joint, forward = false })
+        end
+    end
+
+    local groupsOf = {}
+    local order = {}
+    for _, part in parts do
+        local root = find(part)
+        local list = groupsOf[root]
+        if list == nil then
+            list = {}
+            groupsOf[root] = list
+            table.insert(order, list)
+        end
+        table.insert(list, part)
+    end
+
+    local oldBodyOf = world.bodyOf
+    local bodies = {}
+    local bodyOf = {}
+
+    for _, list in order do
+        table.sort(list, sortPartsByRootPriority)
+        local root = list[1]
+        local anchored = false
+        local hasMotors = false
+        for _, part in list do
+            if part._props.Anchored then anchored = true end
+        end
+
+        -- Offsets from the root, by walking the weld graph from it.
+        local offsets = { [root] = CFrame.identity }
+        local queue = { root }
+        local head = 1
+        local motorLinks = {}
+        while head <= #queue do
+            local current = queue[head]
+            head += 1
+            local here = offsets[current]
+            for _, link in links[current] ?? {} do
+                if offsets[link.other] == nil then
+                    local rel = jointOffset(link.joint)
+                    if link.joint._class.ancestry.Motor then hasMotors = true end
+                    if link.forward then
+                        offsets[link.other] = here * rel
+                    else
+                        offsets[link.other] = here * rel:Inverse()
+                    end
+                    table.insert(motorLinks, { from = current, to = link.other, link = link })
+                    table.insert(queue, link.other)
+                end
+            end
+        end
+
+        local body = newBody(root, anchored, hasMotors, motorLinks)
+        for _, part in list do
+            table.insert(body.parts, part)
+            table.insert(body.offsets, offsets[part] ?? CFrame.identity)
+            bodyOf[part] = body
+        end
+        setBodyFromRoot(body, root._props.CFrame)
+
+        local rp = root._props
+        local v, w = rp.AssemblyLinearVelocity, rp.AssemblyAngularVelocity
+        body.vx, body.vy, body.vz = v.X, v.Y, v.Z
+        body.wx, body.wy, body.wz = w.X, w.Y, w.Z
+        body.writtenV, body.writtenW = v, w
+
+        if not anchored then
+            massProperties(body)
+            -- Carry the sleep state across a rebuild, so spawning a bullet
+            -- does not wake every resting crate in the world.
+            local old = oldBodyOf[root]
+            if old != nil and old.root == root and not old.anchored then
+                body.sleeping = old.sleeping
+                body.sleepTime = old.sleepTime
+            end
+        end
+        refreshBody(body)
+        for i = 1, #body.parts do
+            body.written[body.parts[i]] = body.parts[i]._props.CFrame
+        end
+        table.insert(bodies, body)
+    end
+
+    -- Records: what the narrowphase needs per part.
+    local records = {}
+    local recordOf = {}
+    for _, part in parts do
+        local rec = newRecord(part, bodyOf[part])
+        table.insert(records, rec)
+        recordOf[part] = rec
+    end
+
+    world.parts = parts
+    world.records = records
+    world.recordOf = recordOf
+    world.bodies = bodies
+    world.bodyOf = bodyOf
+    world.constraints = constraints
+    world.movers = movers
+    world.joints = joints
+    world.version = Instance.structureVersion()
+
+    -- Manifolds between parts that are gone are dropped.
+    for key, manifold in world.manifolds do
+        if recordOf[manifold.a.part] != manifold.a or recordOf[manifold.b.part] != manifold.b then
+            world.manifolds[key] = nil
+        end
+    end
+end
+
+-- The world, rebuilt if the tree changed since it was last built.
+local function sync(world: any)
+    if world.version != Instance.structureVersion() then
+        rebuild(world)
+    end
+end
+
+Physics.sync = function(workspace: any)
+    local world = worldOf(workspace)
+    sync(world)
+    return world
+end
+
+-- The record's world transform from its body.
+local function placeRecord(rec: any)
+    local body = rec.body
+    if rec.isRoot then
+        rec.r00, rec.r01, rec.r02 = body.r00, body.r01, body.r02
+        rec.r10, rec.r11, rec.r12 = body.r10, body.r11, body.r12
+        rec.r20, rec.r21, rec.r22 = body.r20, body.r21, body.r22
+        rec.x, rec.y, rec.z = body.px, body.py, body.pz
+    else
+        local o = rec.offset
+        local a00, a01, a02 = body.r00, body.r01, body.r02
+        local a10, a11, a12 = body.r10, body.r11, body.r12
+        local a20, a21, a22 = body.r20, body.r21, body.r22
+        rec.x = a00 * o.X + a01 * o.Y + a02 * o.Z + body.px
+        rec.y = a10 * o.X + a11 * o.Y + a12 * o.Z + body.py
+        rec.z = a20 * o.X + a21 * o.Y + a22 * o.Z + body.pz
+        rec.r00 = a00 * o.R00 + a01 * o.R10 + a02 * o.R20
+        rec.r01 = a00 * o.R01 + a01 * o.R11 + a02 * o.R21
+        rec.r02 = a00 * o.R02 + a01 * o.R12 + a02 * o.R22
+        rec.r10 = a10 * o.R00 + a11 * o.R10 + a12 * o.R20
+        rec.r11 = a10 * o.R01 + a11 * o.R11 + a12 * o.R21
+        rec.r12 = a10 * o.R02 + a11 * o.R12 + a12 * o.R22
+        rec.r20 = a20 * o.R00 + a21 * o.R10 + a22 * o.R20
+        rec.r21 = a20 * o.R01 + a21 * o.R11 + a22 * o.R21
+        rec.r22 = a20 * o.R02 + a21 * o.R12 + a22 * o.R22
+    end
+    -- The world bounding box: |R| times the half extents.
+    local hx, hy, hz
+    if rec.ball then
+        hx, hy, hz = rec.radius, rec.radius, rec.radius
+        rec.minX, rec.maxX = rec.x - hx, rec.x + hx
+        rec.minY, rec.maxY = rec.y - hy, rec.y + hy
+        rec.minZ, rec.maxZ = rec.z - hz, rec.z + hz
+        return
+    end
+    local size = rec.part._props.Size
+    hx, hy, hz = Shapes.halfExtents(rec.kind, size)
+    local ex = abs(rec.r00) * hx + abs(rec.r01) * hy + abs(rec.r02) * hz
+    local ey = abs(rec.r10) * hx + abs(rec.r11) * hy + abs(rec.r12) * hz
+    local ez = abs(rec.r20) * hx + abs(rec.r21) * hy + abs(rec.r22) * hz
+    rec.minX, rec.maxX = rec.x - ex, rec.x + ex
+    rec.minY, rec.maxY = rec.y - ey, rec.y + ey
+    rec.minZ, rec.maxZ = rec.z - ez, rec.z + ez
+end
+
+-- World vertices and face normals, once per substep per record.
+local function ensureWorld(rec: any, stamp: number)
+    if rec.vstamp == stamp then return end
+    rec.vstamp = stamp
+    local hull = rec.hull
+    local r00, r01, r02 = rec.r00, rec.r01, rec.r02
+    local r10, r11, r12 = rec.r10, rec.r11, rec.r12
+    local r20, r21, r22 = rec.r20, rec.r21, rec.r22
+    local px, py, pz = rec.x, rec.y, rec.z
+    local lx, ly, lz = hull.x, hull.y, hull.z
+    local wx, wy, wz = rec.wx, rec.wy, rec.wz
+    for i = 1, hull.n do
+        local x, y, z = lx[i], ly[i], lz[i]
+        wx[i] = r00 * x + r01 * y + r02 * z + px
+        wy[i] = r10 * x + r11 * y + r12 * z + py
+        wz[i] = r20 * x + r21 * y + r22 * z + pz
+    end
+    local nx, ny, nz = hull.nx, hull.ny, hull.nz
+    local wnx, wny, wnz = rec.wnx, rec.wny, rec.wnz
+    for f = 1, #hull.faces do
+        local x, y, z = nx[f], ny[f], nz[f]
+        wnx[f] = r00 * x + r01 * y + r02 * z
+        wny[f] = r10 * x + r11 * y + r12 * z
+        wnz[f] = r20 * x + r21 * y + r22 * z
+    end
+end
+
+-- NARROWPHASE -------------------------------------------------------------
+--
+-- Each returns nil for no contact, or the normal (from A to B) and a list
+-- of points { x, y, z, depth }, depth positive when overlapping and down
+-- to -margin for a speculative contact.
+
+local function project(rec: any, ax: number, ay: number, az: number): (number, number)
+    local wx, wy, wz = rec.wx, rec.wy, rec.wz
+    local lo, hi = huge, -huge
+    for i = 1, rec.hull.n do
+        local d = wx[i] * ax + wy[i] * ay + wz[i] * az
+        if d < lo then lo = d end
+        if d > hi then hi = d end
+    end
+    return lo, hi
+end
+
+local function sphereSphere(a: any, b: any, margin: number)
+    local dx, dy, dz = b.x - a.x, b.y - a.y, b.z - a.z
+    local d2 = dx * dx + dy * dy + dz * dz
+    local r = a.radius + b.radius
+    if d2 > (r + margin) * (r + margin) then return nil end
+    local d = sqrt(d2)
+    local nx, ny, nz = 0, 1, 0
+    if d > 1e-9 then nx, ny, nz = dx / d, dy / d, dz / d end
+    local depth = r - d
+    local px = a.x + nx * (a.radius - depth / 2)
+    local py = a.y + ny * (a.radius - depth / 2)
+    local pz = a.z + nz * (a.radius - depth / 2)
+    return nx, ny, nz, { { px, py, pz, depth } }
+end
+
+-- A hull against a sphere. Exact for a Block; for other hulls the
+-- separation is the largest face-plane distance, exact over faces and a
+-- little generous at edges and corners.
+local function hullSphere(a: any, b: any, margin: number, stamp: number)
+    local r = b.radius
+    if a.kind == "Block" then
+        -- The sphere centre in the block's frame.
+        local dx, dy, dz = b.x - a.x, b.y - a.y, b.z - a.z
+        local lx = a.r00 * dx + a.r10 * dy + a.r20 * dz
+        local ly = a.r01 * dx + a.r11 * dy + a.r21 * dz
+        local lz = a.r02 * dx + a.r12 * dy + a.r22 * dz
+        local size = a.part._props.Size
+        local hx, hy, hz = size.X / 2, size.Y / 2, size.Z / 2
+        local qx, qy, qz = math.clamp(lx, -hx, hx), math.clamp(ly, -hy, hy), math.clamp(lz, -hz, hz)
+        local ox, oy, oz = lx - qx, ly - qy, lz - qz
+        local d2 = ox * ox + oy * oy + oz * oz
+        local nlx, nly, nlz, depth
+        if d2 > 1e-12 then
+            local d = sqrt(d2)
+            if d > r + margin then return nil end
+            nlx, nly, nlz = ox / d, oy / d, oz / d
+            depth = r - d
+        else
+            -- The centre is inside: out through the nearest face.
+            local fx, fy, fz = hx - abs(lx), hy - abs(ly), hz - abs(lz)
+            if fx <= fy and fx <= fz then
+                nlx, nly, nlz = lx >= 0 and 1 or -1, 0, 0
+                depth = r + fx
+            elseif fy <= fz then
+                nlx, nly, nlz = 0, ly >= 0 and 1 or -1, 0
+                depth = r + fy
+            else
+                nlx, nly, nlz = 0, 0, lz >= 0 and 1 or -1
+                depth = r + fz
+            end
+            qx, qy, qz = lx - nlx * (depth - r), ly - nly * (depth - r), lz - nlz * (depth - r)
+        end
+        local nx = a.r00 * nlx + a.r01 * nly + a.r02 * nlz
+        local ny = a.r10 * nlx + a.r11 * nly + a.r12 * nlz
+        local nz = a.r20 * nlx + a.r21 * nly + a.r22 * nlz
+        local px = a.r00 * qx + a.r01 * qy + a.r02 * qz + a.x
+        local py = a.r10 * qx + a.r11 * qy + a.r12 * qz + a.y
+        local pz = a.r20 * qx + a.r21 * qy + a.r22 * qz + a.z
+        return nx, ny, nz, { { px, py, pz, depth } }
+    end
+
+    ensureWorld(a, stamp)
+    local hull = a.hull
+    local best, bestFace = -huge, 1
+    for f = 1, #hull.faces do
+        local v = hull.faces[f][1]
+        local s = a.wnx[f] * (b.x - a.wx[v]) + a.wny[f] * (b.y - a.wy[v]) + a.wnz[f] * (b.z - a.wz[v])
+        if s > best then
+            best = s
+            bestFace = f
+        end
+    end
+    if best > r + margin then return nil end
+    local nx, ny, nz = a.wnx[bestFace], a.wny[bestFace], a.wnz[bestFace]
+    local px, py, pz = b.x - nx * best, b.y - ny * best, b.z - nz * best
+    return nx, ny, nz, { { px, py, pz, r - best } }
+end
+
+-- Sutherland-Hodgman: keeps the part of `poly` on the inner side of the
+-- plane through (px, py, pz) with outward normal (sx, sy, sz).
+local function clip(poly: {any}, px: number, py: number, pz: number,
+                    sx: number, sy: number, sz: number): {any}
+    local out = {}
+    local n = #poly
+    if n == 0 then return out end
+    local prev = poly[n]
+    local prevD = (prev[1] - px) * sx + (prev[2] - py) * sy + (prev[3] - pz) * sz
+    for i = 1, n do
+        local cur = poly[i]
+        local curD = (cur[1] - px) * sx + (cur[2] - py) * sy + (cur[3] - pz) * sz
+        if curD <= 0 then
+            if prevD > 0 then
+                local t = prevD / (prevD - curD)
+                table.insert(out, {
+                    prev[1] + (cur[1] - prev[1]) * t,
+                    prev[2] + (cur[2] - prev[2]) * t,
+                    prev[3] + (cur[3] - prev[3]) * t })
+            end
+            table.insert(out, cur)
+        elseif prevD <= 0 then
+            local t = prevD / (prevD - curD)
+            table.insert(out, {
+                prev[1] + (cur[1] - prev[1]) * t,
+                prev[2] + (cur[2] - prev[2]) * t,
+                prev[3] + (cur[3] - prev[3]) * t })
+        end
+        prev, prevD = cur, curD
+    end
+    return out
+end
+
+-- At most four points: the deepest, the one farthest from it, then the
+-- two that spread the patch most. Four is what a face resting on a face
+-- needs; more only slows the solver.
+local function reduce(points: {any}): {any}
+    if #points <= 4 then return points end
+    local first, deepest = 1, -huge
+    for i = 1, #points do
+        if points[i][4] > deepest then
+            deepest = points[i][4]
+            first = i
+        end
+    end
+    local a = points[first]
+    local second, far = 1, -1
+    for i = 1, #points do
+        local p = points[i]
+        local d = (p[1] - a[1]) ^ 2 + (p[2] - a[2]) ^ 2 + (p[3] - a[3]) ^ 2
+        if d > far then
+            far = d
+            second = i
+        end
+    end
+    local b = points[second]
+    local third, area = 1, -1
+    for i = 1, #points do
+        local p = points[i]
+        local ux, uy, uz = b[1] - a[1], b[2] - a[2], b[3] - a[3]
+        local vx, vy, vz = p[1] - a[1], p[2] - a[2], p[3] - a[3]
+        local cx, cy, cz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+        local s = cx * cx + cy * cy + cz * cz
+        if s > area then
+            area = s
+            third = i
+        end
+    end
+    local c = points[third]
+    local fourth, spread = nil, -1
+    for i = 1, #points do
+        if i != first and i != second and i != third then
+            local p = points[i]
+            local d = min(
+                (p[1] - a[1]) ^ 2 + (p[2] - a[2]) ^ 2 + (p[3] - a[3]) ^ 2,
+                (p[1] - b[1]) ^ 2 + (p[2] - b[2]) ^ 2 + (p[3] - b[3]) ^ 2,
+                (p[1] - c[1]) ^ 2 + (p[2] - c[2]) ^ 2 + (p[3] - c[3]) ^ 2)
+            if d > spread then
+                spread = d
+                fourth = i
+            end
+        end
+    end
+    local out = { a, b, c }
+    if fourth != nil then table.insert(out, points[fourth]) end
+    return out
+end
+
+-- Closest points between segments p1-q1 and p2-q2.
+local function closestSegments(p1x, p1y, p1z, q1x, q1y, q1z, p2x, p2y, p2z, q2x, q2y, q2z)
+    local d1x, d1y, d1z = q1x - p1x, q1y - p1y, q1z - p1z
+    local d2x, d2y, d2z = q2x - p2x, q2y - p2y, q2z - p2z
+    local rx, ry, rz = p1x - p2x, p1y - p2y, p1z - p2z
+    local a = d1x * d1x + d1y * d1y + d1z * d1z
+    local e = d2x * d2x + d2y * d2y + d2z * d2z
+    local f = d2x * rx + d2y * ry + d2z * rz
+    local s, t = 0, 0
+    if a <= 1e-12 and e <= 1e-12 then
+        s, t = 0, 0
+    elseif a <= 1e-12 then
+        t = math.clamp(f / e, 0, 1)
+    else
+        local c = d1x * rx + d1y * ry + d1z * rz
+        if e <= 1e-12 then
+            s = math.clamp(-c / a, 0, 1)
+        else
+            local b = d1x * d2x + d1y * d2y + d1z * d2z
+            local denom = a * e - b * b
+            if denom != 0 then s = math.clamp((b * f - c * e) / denom, 0, 1) end
+            t = (b * s + f) / e
+            if t < 0 then
+                t = 0
+                s = math.clamp(-c / a, 0, 1)
+            elseif t > 1 then
+                t = 1
+                s = math.clamp((b - c) / a, 0, 1)
+            end
+        end
+    end
+    return p1x + d1x * s, p1y + d1y * s, p1z + d1z * s,
+        p2x + d2x * t, p2y + d2y * t, p2z + d2z * t
+end
+
+local function faceLoop(rec: any, f: number): {any}
+    local loop = rec.hull.faces[f]
+    local out = {}
+    for i = 1, #loop do
+        local v = loop[i]
+        out[i] = { rec.wx[v], rec.wy[v], rec.wz[v] }
+    end
+    return out
+end
+
+-- Two convex hulls: the separating-axis test over both shapes' distinct
+-- face normals and the cross products of their distinct edge directions.
+local function hullHull(a: any, b: any, margin: number, stamp: number)
+    ensureWorld(a, stamp)
+    ensureWorld(b, stamp)
+
+    local best = -huge
+    local bestKind, bestIndex, bestSign = 0, 0, 1
+    local bx, by, bz = 0, 0, 0
+
+    local ha, hb = a.hull, b.hull
+    for i = 1, #ha.axes do
+        local f = ha.axes[i]
+        local ax, ay, az = a.wnx[f], a.wny[f], a.wnz[f]
+        local minA, maxA = project(a, ax, ay, az)
+        local minB, maxB = project(b, ax, ay, az)
+        local s1, s2 = minB - maxA, minA - maxB
+        local sep = max(s1, s2)
+        if sep > margin then return nil end
+        if sep > best then
+            best = sep
+            bestKind, bestIndex = 1, f
+            bestSign = s1 >= s2 and 1 or -1
+            bx, by, bz = ax, ay, az
+        end
+    end
+    for i = 1, #hb.axes do
+        local f = hb.axes[i]
+        local ax, ay, az = b.wnx[f], b.wny[f], b.wnz[f]
+        local minA, maxA = project(a, ax, ay, az)
+        local minB, maxB = project(b, ax, ay, az)
+        local s1, s2 = minB - maxA, minA - maxB
+        local sep = max(s1, s2)
+        if sep > margin then return nil end
+        -- B's faces must do noticeably better to be preferred, so the
+        -- reference face does not flip between the two from one substep to
+        -- the next when they tie.
+        if sep > best + 0.002 then
+            best = sep
+            bestKind, bestIndex = 2, f
+            bestSign = s1 >= s2 and 1 or -1
+            bx, by, bz = ax, ay, az
+        end
+    end
+
+    local faceBest = best
+    local edgeA, edgeB = 0, 0
+    for i = 1, #ha.dirEdge do
+        local ea = ha.edges[ha.dirEdge[i]]
+        local e1x = a.wx[ea[2]] - a.wx[ea[1]]
+        local e1y = a.wy[ea[2]] - a.wy[ea[1]]
+        local e1z = a.wz[ea[2]] - a.wz[ea[1]]
+        for j = 1, #hb.dirEdge do
+            local eb = hb.edges[hb.dirEdge[j]]
+            local e2x = b.wx[eb[2]] - b.wx[eb[1]]
+            local e2y = b.wy[eb[2]] - b.wy[eb[1]]
+            local e2z = b.wz[eb[2]] - b.wz[eb[1]]
+            local cx = e1y * e2z - e1z * e2y
+            local cy = e1z * e2x - e1x * e2z
+            local cz = e1x * e2y - e1y * e2x
+            local len2 = cx * cx + cy * cy + cz * cz
+            local l1 = e1x * e1x + e1y * e1y + e1z * e1z
+            local l2 = e2x * e2x + e2y * e2y + e2z * e2z
+            if len2 > 1e-6 * l1 * l2 then
+                local len = sqrt(len2)
+                cx, cy, cz = cx / len, cy / len, cz / len
+                local minA, maxA = project(a, cx, cy, cz)
+                local minB, maxB = project(b, cx, cy, cz)
+                local s1, s2 = minB - maxA, minA - maxB
+                local sep = max(s1, s2)
+                if sep > margin then return nil end
+                if sep > best and sep > faceBest + 0.01 then
+                    best = sep
+                    bestKind = 3
+                    edgeA, edgeB = i, j
+                    bestSign = s1 >= s2 and 1 or -1
+                    bx, by, bz = cx, cy, cz
+                end
+            end
+        end
+    end
+
+    -- The contact normal, A to B.
+    local nx, ny, nz = bx * bestSign, by * bestSign, bz * bestSign
+
+    if bestKind == 3 then
+        -- Edge against edge: one point, between the two support edges.
+        local bestEA, bestEB = nil, nil
+        local hiA, loB = -huge, huge
+        for e = 1, #ha.edges do
+            if ha.edgeDir[e] == edgeA then
+                local edge = ha.edges[e]
+                local d = (a.wx[edge[1]] + a.wx[edge[2]]) * nx + (a.wy[edge[1]] + a.wy[edge[2]]) * ny
+                    + (a.wz[edge[1]] + a.wz[edge[2]]) * nz
+                if d > hiA then
+                    hiA = d
+                    bestEA = edge
+                end
+            end
+        end
+        for e = 1, #hb.edges do
+            if hb.edgeDir[e] == edgeB then
+                local edge = hb.edges[e]
+                local d = (b.wx[edge[1]] + b.wx[edge[2]]) * nx + (b.wy[edge[1]] + b.wy[edge[2]]) * ny
+                    + (b.wz[edge[1]] + b.wz[edge[2]]) * nz
+                if d < loB then
+                    loB = d
+                    bestEB = edge
+                end
+            end
+        end
+        local x1, y1, z1, x2, y2, z2 = closestSegments(
+            a.wx[bestEA[1]], a.wy[bestEA[1]], a.wz[bestEA[1]],
+            a.wx[bestEA[2]], a.wy[bestEA[2]], a.wz[bestEA[2]],
+            b.wx[bestEB[1]], b.wy[bestEB[1]], b.wz[bestEB[1]],
+            b.wx[bestEB[2]], b.wy[bestEB[2]], b.wz[bestEB[2]])
+        return nx, ny, nz, { { (x1 + x2) / 2, (y1 + y2) / 2, (z1 + z2) / 2, -best } }
+    end
+
+    -- Face contact: pick the reference and incident faces.
+    local ref, inc = a, b
+    local rnx, rny, rnz = nx, ny, nz
+    if bestKind == 2 then
+        ref, inc = b, a
+        rnx, rny, rnz = -nx, -ny, -nz
+    end
+    local refFace, refDot = 1, -huge
+    for f = 1, #ref.hull.faces do
+        local d = ref.wnx[f] * rnx + ref.wny[f] * rny + ref.wnz[f] * rnz
+        if d > refDot then
+            refDot = d
+            refFace = f
+        end
+    end
+    local incFace, incDot = 1, huge
+    for f = 1, #inc.hull.faces do
+        local d = inc.wnx[f] * rnx + inc.wny[f] * rny + inc.wnz[f] * rnz
+        if d < incDot then
+            incDot = d
+            incFace = f
+        end
+    end
+
+    local fnx, fny, fnz = ref.wnx[refFace], ref.wny[refFace], ref.wnz[refFace]
+    local poly = faceLoop(inc, incFace)
+    local refLoop = ref.hull.faces[refFace]
+    for i = 1, #refLoop do
+        local v1, v2 = refLoop[i], refLoop[i % #refLoop + 1]
+        local x1, y1, z1 = ref.wx[v1], ref.wy[v1], ref.wz[v1]
+        local ex, ey, ez = ref.wx[v2] - x1, ref.wy[v2] - y1, ref.wz[v2] - z1
+        -- edge x normal points out of the face, for a counter-clockwise
+        -- loop seen from outside.
+        local sx, sy, sz = ey * fnz - ez * fny, ez * fnx - ex * fnz, ex * fny - ey * fnx
+        poly = clip(poly, x1, y1, z1, sx, sy, sz)
+        if #poly == 0 then break end
+    end
+
+    local v0 = refLoop[1]
+    local planeD = fnx * ref.wx[v0] + fny * ref.wy[v0] + fnz * ref.wz[v0]
+    local points = {}
+    for i = 1, #poly do
+        local p = poly[i]
+        local depth = planeD - (fnx * p[1] + fny * p[2] + fnz * p[3])
+        if depth >= -margin then
+            -- Halfway between the two surfaces.
+            table.insert(points, {
+                p[1] + fnx * depth * 0.5,
+                p[2] + fny * depth * 0.5,
+                p[3] + fnz * depth * 0.5,
+                depth })
+        end
+    end
+    if #points == 0 then
+        -- Clipping can lose everything for a sliver of overlap at a
+        -- corner: fall back to one point at the incident face's deepest
+        -- vertex, rather than letting the pair pass through.
+        local loop = inc.hull.faces[incFace]
+        local deepest, dp = nil, -huge
+        for i = 1, #loop do
+            local v = loop[i]
+            local depth = planeD - (fnx * inc.wx[v] + fny * inc.wy[v] + fnz * inc.wz[v])
+            if depth > dp then
+                dp = depth
+                deepest = v
+            end
+        end
+        if deepest == nil or dp < -margin then return nil end
+        points = { { inc.wx[deepest], inc.wy[deepest], inc.wz[deepest], min(dp, -best) } }
+    end
+    return nx, ny, nz, reduce(points)
+end
+
+local function collide(a: any, b: any, margin: number, stamp: number)
+    if a.ball and b.ball then return sphereSphere(a, b, margin) end
+    if b.ball then return hullSphere(a, b, margin, stamp) end
+    if a.ball then
+        local nx, ny, nz, points = hullSphere(b, a, margin, stamp)
+        if nx == nil then return nil end
+        return -nx, -ny, -nz, points
+    end
+    return hullHull(a, b, margin, stamp)
+end
+
+Physics.collideRecords = collide
+
+-- SOLVER HELPERS ----------------------------------------------------------
+
+local function applyImpulse(body: any, px: number, py: number, pz: number,
+                            rx: number, ry: number, rz: number)
+    local im = body.invMass
+    if im == 0 then return end
+    body.vx += px * im
+    body.vy += py * im
+    body.vz += pz * im
+    local tx, ty, tz = ry * pz - rz * py, rz * px - rx * pz, rx * py - ry * px
+    body.wx += body.i00 * tx + body.i01 * ty + body.i02 * tz
+    body.wy += body.i10 * tx + body.i11 * ty + body.i12 * tz
+    body.wz += body.i20 * tx + body.i21 * ty + body.i22 * tz
+end
+
+local function applyAngular(body: any, tx: number, ty: number, tz: number)
+    if body.invMass == 0 then return end
+    body.wx += body.i00 * tx + body.i01 * ty + body.i02 * tz
+    body.wy += body.i10 * tx + body.i11 * ty + body.i12 * tz
+    body.wz += body.i20 * tx + body.i21 * ty + body.i22 * tz
+end
+
+-- n . (I^-1 (r x n)) x r, the rotational share of an effective mass.
+local function angularShare(body: any, rx, ry, rz, nx, ny, nz): number
+    if body.invMass == 0 then return 0 end
+    local cx, cy, cz = ry * nz - rz * ny, rz * nx - rx * nz, rx * ny - ry * nx
+    local ix = body.i00 * cx + body.i01 * cy + body.i02 * cz
+    local iy = body.i10 * cx + body.i11 * cy + body.i12 * cz
+    local iz = body.i20 * cx + body.i21 * cy + body.i22 * cz
+    return cx * ix + cy * iy + cz * iz
+end
+
+local function angularShareAxis(body: any, ux, uy, uz): number
+    if body.invMass == 0 then return 0 end
+    local ix = body.i00 * ux + body.i01 * uy + body.i02 * uz
+    local iy = body.i10 * ux + body.i11 * uy + body.i12 * uz
+    local iz = body.i20 * ux + body.i21 * uy + body.i22 * uz
+    return ux * ix + uy * iy + uz * iz
+end
+
+local function wake(body: any)
+    if body.invMass > 0 then
+        body.sleeping = false
+        body.sleepTime = 0
+    end
+end
+
+Physics.wake = wake
+
+-- A tangent basis for a normal.
+local function tangents(nx, ny, nz)
+    local tx, ty, tz
+    if abs(nx) < 0.57 then
+        tx, ty, tz = 0, nz, -ny
+    else
+        tx, ty, tz = nz, 0, -nx
+    end
+    local len = sqrt(tx * tx + ty * ty + tz * tz)
+    tx, ty, tz = tx / len, ty / len, tz / len
+    return tx, ty, tz, ny * tz - nz * ty, nz * tx - nx * tz, nx * ty - ny * tx
+end
+
+-- CONSTRAINT ROWS ---------------------------------------------------------
+--
+-- Joints become rows: a body pair, a Jacobian (linear axis plus the two
+-- lever arms, or a pure angular axis), a bias, bounds on the accumulated
+-- impulse. One small solver for every kind keeps them consistent with each
+-- other and with contacts.
+
+local function attachmentWorld(world: any, attachment: any)
+    local parent = attachment._parent
+    if parent == nil or not parent._class.ancestry.BasePart then return nil end
+    local rec = world.recordOf[parent]
+    if rec == nil then return nil end
+    local cf = attachment._props.CFrame
+    local x, y, z = cf.X, cf.Y, cf.Z
+    local wx = rec.r00 * x + rec.r01 * y + rec.r02 * z + rec.x
+    local wy = rec.r10 * x + rec.r11 * y + rec.r12 * z + rec.y
+    local wz = rec.r20 * x + rec.r21 * y + rec.r22 * z + rec.z
+    -- The attachment's axes: X is its Axis, Y its SecondaryAxis.
+    local ax = rec.r00 * cf.R00 + rec.r01 * cf.R10 + rec.r02 * cf.R20
+    local ay = rec.r10 * cf.R00 + rec.r11 * cf.R10 + rec.r12 * cf.R20
+    local az = rec.r20 * cf.R00 + rec.r21 * cf.R10 + rec.r22 * cf.R20
+    local sx = rec.r00 * cf.R01 + rec.r01 * cf.R11 + rec.r02 * cf.R21
+    local sy = rec.r10 * cf.R01 + rec.r11 * cf.R11 + rec.r12 * cf.R21
+    local sz = rec.r20 * cf.R01 + rec.r21 * cf.R11 + rec.r22 * cf.R21
+    return rec, wx, wy, wz, ax, ay, az, sx, sy, sz
+end
+
+Physics.attachmentWorld = attachmentWorld
+
+local function linearRow(rows, A, B, rAx, rAy, rAz, rBx, rBy, rBz, nx, ny, nz, bias, lo, hi, key)
+    local k = A.invMass + B.invMass
+        + angularShare(A, rAx, rAy, rAz, nx, ny, nz)
+        + angularShare(B, rBx, rBy, rBz, nx, ny, nz)
+    if k <= 1e-12 then return end
+    table.insert(rows, {
+        angular = false, A = A, B = B,
+        rAx = rAx, rAy = rAy, rAz = rAz, rBx = rBx, rBy = rBy, rBz = rBz,
+        nx = nx, ny = ny, nz = nz, mass = 1 / k, bias = bias,
+        lo = lo, hi = hi, acc = 0, key = key
+    })
+end
+
+local function angularRow(rows, A, B, ux, uy, uz, bias, lo, hi, key)
+    local k = angularShareAxis(A, ux, uy, uz) + angularShareAxis(B, ux, uy, uz)
+    if k <= 1e-12 then return end
+    table.insert(rows, {
+        angular = true, A = A, B = B,
+        nx = ux, ny = uy, nz = uz, mass = 1 / k, bias = bias,
+        lo = lo, hi = hi, acc = 0, key = key
+    })
+end
+
+local function solveRow(row)
+    local A, B = row.A, row.B
+    local nx, ny, nz = row.nx, row.ny, row.nz
+    local cdot
+    if row.angular then
+        cdot = (B.wx - A.wx) * nx + (B.wy - A.wy) * ny + (B.wz - A.wz) * nz
+    else
+        local vax = A.vx + A.wy * row.rAz - A.wz * row.rAy
+        local vay = A.vy + A.wz * row.rAx - A.wx * row.rAz
+        local vaz = A.vz + A.wx * row.rAy - A.wy * row.rAx
+        local vbx = B.vx + B.wy * row.rBz - B.wz * row.rBy
+        local vby = B.vy + B.wz * row.rBx - B.wx * row.rBz
+        local vbz = B.vz + B.wx * row.rBy - B.wy * row.rBx
+        cdot = (vbx - vax) * nx + (vby - vay) * ny + (vbz - vaz) * nz
+    end
+    local lambda = -(cdot + row.bias) * row.mass
+    local old = row.acc
+    local new = math.clamp(old + lambda, row.lo, row.hi)
+    lambda = new - old
+    row.acc = new
+    if lambda == 0 then return end
+    local px, py, pz = nx * lambda, ny * lambda, nz * lambda
+    if row.angular then
+        applyAngular(A, -px, -py, -pz)
+        applyAngular(B, px, py, pz)
+    else
+        applyImpulse(A, -px, -py, -pz, row.rAx, row.rAy, row.rAz)
+        applyImpulse(B, px, py, pz, row.rBx, row.rBy, row.rBz)
+    end
+end
+
+-- The static body every constraint can fall back on: a part that is not in
+-- the world, or a missing attachment, is pinned to nothing.
+local GROUND = {
+    invMass = 0, vx = 0, vy = 0, vz = 0, wx = 0, wy = 0, wz = 0,
+    comx = 0, comy = 0, comz = 0,
+    i00 = 0, i01 = 0, i02 = 0, i10 = 0, i11 = 0, i12 = 0, i20 = 0, i21 = 0, i22 = 0,
+    sleeping = false
+}
+
+-- The angle of B's secondary axis about the hinge axis, from A's.
+local function hingeAngle(ax, ay, az, s0x, s0y, s0z, s1x, s1y, s1z)
+    local cx = s0y * s1z - s0z * s1y
+    local cy = s0z * s1x - s0x * s1z
+    local cz = s0x * s1y - s0y * s1x
+    local sinA = cx * ax + cy * ay + cz * az
+    local cosA = s0x * s1x + s0y * s1y + s0z * s1z
+    return math.atan2(sinA, cosA)
+end
+
+local function buildConstraintRows(world: any, h: number, rows: {any})
+    for _, constraint in world.constraints do
+        local props = constraint._props
+        if props.Enabled then
+            local att0, att1 = props.Attachment0, props.Attachment1
+            if att0 != nil and att1 != nil then
+                local rec0, x0, y0, z0, a0x, a0y, a0z, s0x, s0y, s0z = attachmentWorld(world, att0)
+                local rec1, x1, y1, z1, a1x, a1y, a1z, s1x, s1y, s1z = attachmentWorld(world, att1)
+                if rec0 != nil and rec1 != nil and rec0.body != rec1.body then
+                    local A, B = rec0.body, rec1.body
+                    if A.invMass > 0 or B.invMass > 0 then
+                        if not A.sleeping or not B.sleeping then
+                            wake(A)
+                            wake(B)
+                        end
+                    end
+                    if not (A.sleeping and B.sleeping) then
+                        local rAx, rAy, rAz = x0 - A.comx, y0 - A.comy, z0 - A.comz
+                        local rBx, rBy, rBz = x1 - B.comx, y1 - B.comy, z1 - B.comz
+                        local class = constraint._class.name
+                        local dx, dy, dz = x1 - x0, y1 - y0, z1 - z0
+
+                        if class == "BallSocketConstraint" or class == "HingeConstraint" then
+                            local beta = JOINT_BIAS / h
+                            linearRow(rows, A, B, rAx, rAy, rAz, rBx, rBy, rBz, 1, 0, 0, dx * beta, -huge, huge)
+                            linearRow(rows, A, B, rAx, rAy, rAz, rBx, rBy, rBz, 0, 1, 0, dy * beta, -huge, huge)
+                            linearRow(rows, A, B, rAx, rAy, rAz, rBx, rBy, rBz, 0, 0, 1, dz * beta, -huge, huge)
+                        end
+
+                        if class == "HingeConstraint" then
+                            -- Keep B's axis on A's: two angular rows about
+                            -- directions perpendicular to the axis.
+                            local tx, ty, tz, ux, uy, uz = tangents(a0x, a0y, a0z)
+                            local beta = JOINT_BIAS / h
+                            -- (B x p) is the axis that turns B's axis
+                            -- towards p; the error is how far it is.
+                            local e1 = tx * a1x + ty * a1y + tz * a1z
+                            local e2 = ux * a1x + uy * a1y + uz * a1z
+                            local c1x, c1y, c1z = a1y * tz - a1z * ty, a1z * tx - a1x * tz, a1x * ty - a1y * tx
+                            local c2x, c2y, c2z = a1y * uz - a1z * uy, a1z * ux - a1x * uz, a1x * uy - a1y * ux
+                            angularRow(rows, A, B, c1x, c1y, c1z, -e1 * beta, -huge, huge)
+                            angularRow(rows, A, B, c2x, c2y, c2z, -e2 * beta, -huge, huge)
+
+                            local actuator = props.ActuatorType
+                            local angle = hingeAngle(a0x, a0y, a0z, s0x, s0y, s0z, s1x, s1y, s1z)
+                            rawset(constraint, "_angle", math.deg(angle))
+                            if actuator == "Motor" then
+                                local limit = props.MotorMaxTorque * h
+                                angularRow(rows, A, B, a0x, a0y, a0z, -props.AngularVelocity, -limit, limit)
+                            elseif actuator == "Servo" then
+                                local target = math.rad(props.TargetAngle)
+                                local err = target - angle
+                                err = (err + math.pi) % (2 * math.pi) - math.pi
+                                local speed = math.clamp(err / h * 0.25, -props.AngularSpeed, props.AngularSpeed)
+                                local limit = props.ServoMaxTorque * h
+                                angularRow(rows, A, B, a0x, a0y, a0z, -speed, -limit, limit)
+                            end
+                            if props.LimitsEnabled then
+                                local lower, upper = math.rad(props.LowerAngle), math.rad(props.UpperAngle)
+                                if angle <= lower then
+                                    angularRow(rows, A, B, a0x, a0y, a0z, (angle - lower) * beta, 0, huge)
+                                elseif angle >= upper then
+                                    angularRow(rows, A, B, a0x, a0y, a0z, (angle - upper) * beta, -huge, 0)
+                                end
+                            end
+
+                        elseif class == "RopeConstraint" or class == "RodConstraint" then
+                            local len = sqrt(dx * dx + dy * dy + dz * dz)
+                            rawset(constraint, "_currentDistance", len)
+                            if len > 1e-6 then
+                                local nx, ny, nz = dx / len, dy / len, dz / len
+                                local target = props.Length
+                                local err = len - target
+                                local beta = JOINT_BIAS / h
+                                if class == "RodConstraint" then
+                                    linearRow(rows, A, B, rAx, rAy, rAz, rBx, rBy, rBz, nx, ny, nz, err * beta, -huge, huge)
+                                elseif err > -SPECULATIVE then
+                                    -- A rope only pulls, and only when taut.
+                                    local bias = err > 0 and err * beta or err / h
+                                    linearRow(rows, A, B, rAx, rAy, rAz, rBx, rBy, rBz, nx, ny, nz, bias, -huge, 0)
+                                end
+                            end
+
+                        elseif class == "SpringConstraint" then
+                            local len = sqrt(dx * dx + dy * dy + dz * dz)
+                            rawset(constraint, "_currentLength", len)
+                            if len > 1e-6 then
+                                local nx, ny, nz = dx / len, dy / len, dz / len
+                                local vax = A.vx + A.wy * rAz - A.wz * rAy
+                                local vay = A.vy + A.wz * rAx - A.wx * rAz
+                                local vaz = A.vz + A.wx * rAy - A.wy * rAx
+                                local vbx = B.vx + B.wy * rBz - B.wz * rBy
+                                local vby = B.vy + B.wz * rBx - B.wx * rBz
+                                local vbz = B.vz + B.wx * rBy - B.wy * rBx
+                                local rel = (vbx - vax) * nx + (vby - vay) * ny + (vbz - vaz) * nz
+                                local force = -props.Stiffness * (len - props.FreeLength) - props.Damping * rel
+                                force = math.clamp(force, -props.MaxForce, props.MaxForce)
+                                local j = force * h
+                                applyImpulse(A, -nx * j, -ny * j, -nz * j, rAx, rAy, rAz)
+                                applyImpulse(B, nx * j, ny * j, nz * j, rBx, rBy, rBz)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- MOVERS ------------------------------------------------------------------
+--
+-- Forces are applied before the solve; velocity movers are rows, so they
+-- push only as hard as their MaxForce allows and lose to a wall.
+
+local function moverBody(world: any, mover: any)
+    local props = mover._props
+    local att = props.Attachment0
+    if att != nil then
+        local rec, x, y, z = attachmentWorld(world, att)
+        if rec == nil then return nil end
+        return rec.body, x, y, z, rec
+    end
+    -- Legacy Body* movers sit inside the part they push.
+    local parent = mover._parent
+    if parent == nil or not parent._class.ancestry.BasePart then return nil end
+    local rec = world.recordOf[parent]
+    if rec == nil then return nil end
+    return rec.body, rec.x, rec.y, rec.z, rec
+end
+
+-- A world vector, or one in an attachment's frame.
+local function relativeVector(world: any, mover: any, v: any)
+    local relative = mover._props.RelativeTo
+    if relative == nil or relative == "World" then return v.X, v.Y, v.Z end
+    local att = relative == "Attachment1" and mover._props.Attachment1 or mover._props.Attachment0
+    if att == nil then return v.X, v.Y, v.Z end
+    local rec = world.recordOf[att._parent]
+    if rec == nil then return v.X, v.Y, v.Z end
+    local cf = att._props.CFrame
+    local lx = cf.R00 * v.X + cf.R01 * v.Y + cf.R02 * v.Z
+    local ly = cf.R10 * v.X + cf.R11 * v.Y + cf.R12 * v.Z
+    local lz = cf.R20 * v.X + cf.R21 * v.Y + cf.R22 * v.Z
+    return rec.r00 * lx + rec.r01 * ly + rec.r02 * lz,
+        rec.r10 * lx + rec.r11 * ly + rec.r12 * lz,
+        rec.r20 * lx + rec.r21 * ly + rec.r22 * lz
+end
+
+-- Rows that drive a body's velocity towards a target with a force limit,
+-- one per world axis so a per-axis MaxForce (the Body* movers) works too.
+local function velocityRows(rows, body, tx, ty, tz, fx, fy, fz, h)
+    local A = GROUND
+    local axes = { { 1, 0, 0, tx, fx }, { 0, 1, 0, ty, fy }, { 0, 0, 1, tz, fz } }
+    for _, axis in axes do
+        local limit = axis[5] * h
+        if limit > 0 then
+            local row = {
+                angular = false, A = A, B = body,
+                rAx = 0, rAy = 0, rAz = 0, rBx = 0, rBy = 0, rBz = 0,
+                nx = axis[1], ny = axis[2], nz = axis[3],
+                mass = body.mass, bias = -axis[4], lo = -limit, hi = limit, acc = 0
+            }
+            table.insert(rows, row)
+        end
+    end
+end
+
+local function angularVelocityRows(rows, body, tx, ty, tz, limitX, limitY, limitZ, h)
+    local axes = { { 1, 0, 0, tx, limitX }, { 0, 1, 0, ty, limitY }, { 0, 0, 1, tz, limitZ } }
+    for _, axis in axes do
+        local limit = axis[5] * h
+        if limit > 0 then
+            angularRow(rows, GROUND, body, axis[1], axis[2], axis[3], -axis[4], -limit, limit)
+        end
+    end
+end
+
+-- The rotation taking frame a to frame b, as an axis times angle.
+local function rotationError(a00, a01, a02, a10, a11, a12, a20, a21, a22, b: any)
+    -- E = B * A^T
+    local e00 = b.R00 * a00 + b.R01 * a01 + b.R02 * a02
+    local e01 = b.R00 * a10 + b.R01 * a11 + b.R02 * a12
+    local e02 = b.R00 * a20 + b.R01 * a21 + b.R02 * a22
+    local e10 = b.R10 * a00 + b.R11 * a01 + b.R12 * a02
+    local e11 = b.R10 * a10 + b.R11 * a11 + b.R12 * a12
+    local e12 = b.R10 * a20 + b.R11 * a21 + b.R12 * a22
+    local e20 = b.R20 * a00 + b.R21 * a01 + b.R22 * a02
+    local e21 = b.R20 * a10 + b.R21 * a11 + b.R22 * a12
+    local e22 = b.R20 * a20 + b.R21 * a21 + b.R22 * a22
+    local x, y, z = e21 - e12, e02 - e20, e10 - e01
+    local s = sqrt(x * x + y * y + z * z) / 2
+    local c = (e00 + e11 + e22 - 1) / 2
+    local angle = math.atan2(s, c)
+    if s < 1e-9 then return 0, 0, 0 end
+    local k = angle / (2 * s)
+    return x * k, y * k, z * k
+end
+
+local MOVERS = {}
+
+MOVERS.VectorForce = function(world, mover, props, body, x, y, z, rec, h, rows)
+    local fx, fy, fz = relativeVector(world, mover, props.Force)
+    if mover._class.name == "BodyForce" or props.ApplyAtCenterOfMass then
+        body.vx += fx * h * body.invMass
+        body.vy += fy * h * body.invMass
+        body.vz += fz * h * body.invMass
+    else
+        applyImpulse(body, fx * h, fy * h, fz * h, x - body.comx, y - body.comy, z - body.comz)
+    end
+end
+MOVERS.BodyForce = MOVERS.VectorForce
+
+MOVERS.Torque = function(world, mover, props, body, x, y, z, rec, h, rows)
+    local tx, ty, tz = relativeVector(world, mover, props.Torque)
+    applyAngular(body, tx * h, ty * h, tz * h)
+end
+
+MOVERS.LinearVelocity = function(world, mover, props, body, x, y, z, rec, h, rows)
+    local vx, vy, vz = relativeVector(world, mover, props.VectorVelocity)
+    local f = props.ForceLimitsEnabled and props.MaxForce or huge
+    velocityRows(rows, body, vx, vy, vz, f, f, f, h)
+end
+
+MOVERS.AngularVelocity = function(world, mover, props, body, x, y, z, rec, h, rows)
+    local wx, wy, wz = relativeVector(world, mover, props.AngularVelocity)
+    local t = props.MaxTorque
+    angularVelocityRows(rows, body, wx, wy, wz, t, t, t, h)
+end
+
+MOVERS.BodyVelocity = function(world, mover, props, body, x, y, z, rec, h, rows)
+    local v, f = props.Velocity, props.MaxForce
+    velocityRows(rows, body, v.X, v.Y, v.Z, f.X, f.Y, f.Z, h)
+end
+
+MOVERS.BodyAngularVelocity = function(world, mover, props, body, x, y, z, rec, h, rows)
+    local w, t = props.AngularVelocity, props.MaxTorque
+    angularVelocityRows(rows, body, w.X, w.Y, w.Z, t.X, t.Y, t.Z, h)
+end
+
+local function alignPosition(world, mover, props, body, x, y, z, rec, h, rows)
+    local tx, ty, tz
+    local fx, fy, fz, speed, response
+    if mover._class.name == "BodyPosition" then
+        local p = props.Position
+        tx, ty, tz = p.X, p.Y, p.Z
+        -- P is a stiffness: the response a spring of that stiffness on
+        -- this mass would have.
+        response = sqrt(max(props.P / max(body.mass, 1e-4), 0)) * 0.5
+        local mf = props.MaxForce
+        fx, fy, fz = mf.X, mf.Y, mf.Z
+        speed = huge
+    else
+        if props.Mode == "OneAttachment" or props.Attachment1 == nil then
+            local p = props.Position
+            tx, ty, tz = p.X, p.Y, p.Z
+        else
+            local _, ax, ay, az = attachmentWorld(world, props.Attachment1)
+            if ax == nil then return end
+            tx, ty, tz = ax, ay, az
+        end
+        local mf = props.RigidityEnabled and huge or props.MaxForce
+        fx, fy, fz = mf, mf, mf
+        speed = props.RigidityEnabled and huge or props.MaxVelocity
+        response = props.RigidityEnabled and (0.5 / h) or props.Responsiveness
+    end
+    local vx, vy, vz = (tx - x) * response, (ty - y) * response, (tz - z) * response
+    local speedNow = sqrt(vx * vx + vy * vy + vz * vz)
+    if speedNow > speed then
+        vx, vy, vz = vx / speedNow * speed, vy / speedNow * speed, vz / speedNow * speed
+    end
+    velocityRows(rows, body, vx, vy, vz, fx, fy, fz, h)
+end
+MOVERS.AlignPosition = alignPosition
+MOVERS.BodyPosition = alignPosition
+
+-- The world rotation of an attachment's frame on a record, as a CFrame.
+local function attachmentRotation(r1: any, c: any)
+    return CFrame.fromMatrix(Vector3.zero,
+        Vector3.new(r1.r00 * c.R00 + r1.r01 * c.R10 + r1.r02 * c.R20,
+            r1.r10 * c.R00 + r1.r11 * c.R10 + r1.r12 * c.R20,
+            r1.r20 * c.R00 + r1.r21 * c.R10 + r1.r22 * c.R20),
+        Vector3.new(r1.r00 * c.R01 + r1.r01 * c.R11 + r1.r02 * c.R21,
+            r1.r10 * c.R01 + r1.r11 * c.R11 + r1.r12 * c.R21,
+            r1.r20 * c.R01 + r1.r21 * c.R11 + r1.r22 * c.R21))
+end
+
+local function alignOrientation(world, mover, props, body, x, y, z, rec, h, rows)
+    local target
+    local limit, response, maxSpeed
+    if mover._class.name == "BodyGyro" then
+        target = props.CFrame
+        local t = props.MaxTorque
+        limit = max(t.X, t.Y, t.Z)
+        response = sqrt(max(props.P, 0) / max(body.mass, 1e-4)) * 0.5
+        maxSpeed = huge
+    else
+        if props.Mode == "OneAttachment" or props.Attachment1 == nil then
+            target = props.CFrame
+        else
+            local att = props.Attachment1
+            local r1 = world.recordOf[att._parent]
+            if r1 == nil then return end
+            target = attachmentRotation(r1, att._props.CFrame)
+        end
+        limit = props.RigidityEnabled and huge or props.MaxTorque
+        response = props.RigidityEnabled and (0.5 / h) or props.Responsiveness
+        maxSpeed = props.RigidityEnabled and huge or props.MaxAngularVelocity
+    end
+    -- The frame being aligned: the attachment's, or the part's for the
+    -- legacy gyro.
+    local frame = attachmentRotation(rec, CFrame.identity)
+    if mover._class.name == "AlignOrientation" and props.Attachment0 != nil then
+        frame = attachmentRotation(rec, props.Attachment0._props.CFrame)
+    end
+    local ex, ey, ez = rotationError(frame.R00, frame.R01, frame.R02, frame.R10, frame.R11, frame.R12,
+        frame.R20, frame.R21, frame.R22, target)
+    local wx, wy, wz = ex * response, ey * response, ez * response
+    local s = sqrt(wx * wx + wy * wy + wz * wz)
+    if s > maxSpeed then
+        wx, wy, wz = wx / s * maxSpeed, wy / s * maxSpeed, wz / s * maxSpeed
+    end
+    angularVelocityRows(rows, body, wx, wy, wz, limit, limit, limit, h)
+end
+MOVERS.AlignOrientation = alignOrientation
+MOVERS.BodyGyro = alignOrientation
+
+local function applyMovers(world: any, h: number, rows: {any})
+    for _, mover in world.movers do
+        local props = mover._props
+        if props.Enabled ?? true then
+            local body, x, y, z, rec = moverBody(world, mover)
+            local handler = MOVERS[mover._class.name]
+            if body != nil and body.invMass > 0 and handler != nil then
+                wake(body)
+                handler(world, mover, props, body, x, y, z, rec, h, rows)
+            end
+        end
+    end
+end
+
+-- THE STEP ----------------------------------------------------------------
+
+-- Picks up what scripts did since the last step: a CFrame or a velocity
+-- written by hand, or an impulse applied.
+local function absorbScriptChanges(world: any)
+    for _, body in world.bodies do
+        local moved = nil
+        for i = 1, #body.parts do
+            local part = body.parts[i]
+            local cf = part._props.CFrame
+            if not rawequal(cf, body.written[part]) then
+                moved = i
+                break
+            end
+        end
+        if moved != nil then
+            -- Moving any part of an assembly moves all of it, keeping the
+            -- part that was set exactly where it was set.
+            local part = body.parts[moved]
+            local rootCF = part._props.CFrame * body.offsets[moved]:Inverse()
+            setBodyFromRoot(body, rootCF)
+            refreshBody(body)
+            wake(body)
+            body.dirtyWrite = true
+        end
+
+        local v, w = nil, nil
+        for i = 1, #body.parts do
+            local props = body.parts[i]._props
+            if not rawequal(props.AssemblyLinearVelocity, body.writtenV) then
+                v = props.AssemblyLinearVelocity
+            end
+            if not rawequal(props.AssemblyAngularVelocity, body.writtenW) then
+                w = props.AssemblyAngularVelocity
+            end
+        end
+        if v != nil then
+            body.vx, body.vy, body.vz = v.X, v.Y, v.Z
+            wake(body)
+            body.dirtyWrite = true
+        end
+        if w != nil then
+            body.wx, body.wy, body.wz = w.X, w.Y, w.Z
+            wake(body)
+            body.dirtyWrite = true
+        end
+
+        if body.hasMotors then
+            -- Motor6D.Transform is animation: re-derive the offsets along
+            -- the joint tree every step.
+            local index = {}
+            for i = 1, #body.parts do index[body.parts[i]] = i end
+            local offsets = { [body.root] = CFrame.identity }
+            for _, link in body.tree do
+                local rel = jointOffset(link.link.joint)
+                local here = offsets[link.from] ?? CFrame.identity
+                if link.link.forward then
+                    offsets[link.to] = here * rel
+                else
+                    offsets[link.to] = here * rel:Inverse()
+                end
+            end
+            for part, offset in offsets do
+                local i = index[part]
+                if i != nil then
+                    body.offsets[i] = offset
+                    local rec = world.recordOf[part]
+                    if rec != nil then rec.offset = offset end
+                end
+            end
+            body.dirtyWrite = true
+        end
+    end
+end
+
+local function integrate(body: any, h: number)
+    -- Positions: the COM moves with v, and the frame turns about the COM.
+    local wx, wy, wz = body.wx, body.wy, body.wz
+    local angle = sqrt(wx * wx + wy * wy + wz * wz) * h
+    local comx, comy, comz = body.comx + body.vx * h, body.comy + body.vy * h, body.comz + body.vz * h
+    if angle > 1e-12 then
+        local len = angle / h
+        local x, y, z = wx / len, wy / len, wz / len
+        local c, s = math.cos(angle), math.sin(angle)
+        local t = 1 - c
+        local q00, q01, q02 = t * x * x + c, t * x * y - s * z, t * x * z + s * y
+        local q10, q11, q12 = t * x * y + s * z, t * y * y + c, t * y * z - s * x
+        local q20, q21, q22 = t * x * z - s * y, t * y * z + s * x, t * z * z + c
+        local a00, a01, a02 = body.r00, body.r01, body.r02
+        local a10, a11, a12 = body.r10, body.r11, body.r12
+        local a20, a21, a22 = body.r20, body.r21, body.r22
+        local r00 = q00 * a00 + q01 * a10 + q02 * a20
+        local r01 = q00 * a01 + q01 * a11 + q02 * a21
+        local r02 = q00 * a02 + q01 * a12 + q02 * a22
+        local r10 = q10 * a00 + q11 * a10 + q12 * a20
+        local r11 = q10 * a01 + q11 * a11 + q12 * a21
+        local r12 = q10 * a02 + q11 * a12 + q12 * a22
+        local r20 = q20 * a00 + q21 * a10 + q22 * a20
+        local r21 = q20 * a01 + q21 * a11 + q22 * a21
+        local r22 = q20 * a02 + q21 * a12 + q22 * a22
+        -- Gram-Schmidt on the columns, so rounding never shears a part.
+        local l = sqrt(r00 * r00 + r10 * r10 + r20 * r20)
+        r00, r10, r20 = r00 / l, r10 / l, r20 / l
+        local d = r00 * r01 + r10 * r11 + r20 * r21
+        r01, r11, r21 = r01 - r00 * d, r11 - r10 * d, r21 - r20 * d
+        l = sqrt(r01 * r01 + r11 * r11 + r21 * r21)
+        r01, r11, r21 = r01 / l, r11 / l, r21 / l
+        r02 = r10 * r21 - r20 * r11
+        r12 = r20 * r01 - r00 * r21
+        r22 = r00 * r11 - r10 * r01
+        body.r00, body.r01, body.r02 = r00, r01, r02
+        body.r10, body.r11, body.r12 = r10, r11, r12
+        body.r20, body.r21, body.r22 = r20, r21, r22
+    end
+    -- The root sits at COM - R * comLocal.
+    local cx, cy, cz = body.cx, body.cy, body.cz
+    body.px = comx - (body.r00 * cx + body.r01 * cy + body.r02 * cz)
+    body.py = comy - (body.r10 * cx + body.r11 * cy + body.r12 * cz)
+    body.pz = comz - (body.r20 * cx + body.r21 * cy + body.r22 * cz)
+    refreshBody(body)
+end
+
+local function combine(a: number, wa: number, b: number, wb: number): number
+    local w = wa + wb
+    if w <= 0 then return (a + b) / 2 end
+    return (a * wa + b * wb) / w
+end
+
+-- Refreshes the manifold for a colliding pair with this substep's points,
+-- carrying impulses over from last substep's points nearby.
+local function updateManifold(manifolds, key, a, b, nx, ny, nz, points, aActive, bActive)
+    local A, B = a.body, b.body
+    -- A sleeping body hit by an awake one wakes up.
+    if A.sleeping and bActive then wake(A) end
+    if B.sleeping and aActive then wake(B) end
+    local manifold = manifolds[key]
+    if manifold == nil or manifold.a != a then
+        manifold = { a = a, b = b, contacts = {} }
+        manifolds[key] = manifold
+    end
+    manifold.nx, manifold.ny, manifold.nz = nx, ny, nz
+    manifold.friction = combine(a.friction, a.frictionWeight, b.friction, b.frictionWeight)
+    manifold.elasticity = combine(a.elasticity, a.elasticityWeight, b.elasticity, b.elasticityWeight)
+    local old = manifold.contacts
+    local fresh = {}
+    for _, p in points do
+        local c = { x = p[1], y = p[2], z = p[3], depth = p[4], pn = 0, pt1 = 0, pt2 = 0 }
+        -- Matched by position in A's frame, to warm-start.
+        local dx, dy, dz = p[1] - a.x, p[2] - a.y, p[3] - a.z
+        c.lx = a.r00 * dx + a.r10 * dy + a.r20 * dz
+        c.ly = a.r01 * dx + a.r11 * dy + a.r21 * dz
+        c.lz = a.r02 * dx + a.r12 * dy + a.r22 * dz
+        local bestD = 0.04
+        for _, o in old do
+            local ddx, ddy, ddz = o.lx - c.lx, o.ly - c.ly, o.lz - c.lz
+            local d2 = ddx * ddx + ddy * ddy + ddz * ddz
+            if d2 < bestD then
+                bestD = d2
+                c.pn, c.pt1, c.pt2 = o.pn, o.pt1, o.pt2
+            end
+        end
+        table.insert(fresh, c)
+    end
+    manifold.contacts = fresh
+    return manifold
+end
+
+-- How far a body could travel in a substep, for the speculative margin.
+local function reachOf(rec: any, h: number): number
+    local body = rec.body
+    if body.invMass == 0 then return 0 end
+    return (abs(body.vx) + abs(body.vy) + abs(body.vz)) * h
+        + sqrt(body.wx * body.wx + body.wy * body.wy + body.wz * body.wz) * h * rec.bound
+end
+
+-- One candidate pair from the broadphase: the narrowphase, the touch
+-- record, and the manifold.
+local function testPair(world, a, b, aActive, bActive, m, stamp, touchedNow, contacts, seen)
+    local solid = a.collide and b.collide and Physics.groupsCollide(a.group, b.group)
+    local touch = a.touch and b.touch
+    if not solid and not touch then return 0 end
+    -- A fixed order per pair, so a manifold (and its warm start) survives
+    -- the broadphase reordering them.
+    if partId(a.part) > partId(b.part) then
+        a, b = b, a
+        aActive, bActive = bActive, aActive
+    end
+    local nx, ny, nz, points = collide(a, b, solid and m or 0, stamp)
+    if nx == nil then return 1 end
+    local key = pairKey(a.part, b.part)
+    if touch then
+        for _, p in points do
+            if p[4] > -0.001 then
+                touchedNow[key] = { a.part, b.part }
+                break
+            end
+        end
+    end
+    if solid then
+        seen[key] = true
+        table.insert(contacts, updateManifold(world.manifolds, key, a, b, nx, ny, nz, points, aActive, bActive))
+    end
+    return 1
+end
+
+-- Broadphase and narrowphase: sort by min X (insertion sort, since the
+-- order barely changes between substeps), sweep, and test what overlaps.
+local function findContacts(world: any, h: number, stamp: number, touchedNow: {any})
+    local records = world.records
+    local sorted = world.sorted
+    if sorted == nil or world.sortedVersion != world.version then
+        sorted = table.clone(records)
+        world.sorted = sorted
+        world.sortedVersion = world.version
+    end
+    for i = 2, #sorted do
+        local item = sorted[i]
+        local key = item.minX
+        local j = i - 1
+        while j >= 1 and sorted[j].minX > key do
+            sorted[j + 1] = sorted[j]
+            j -= 1
+        end
+        sorted[j + 1] = item
+    end
+
+    local contacts = {}
+    local seen = {}
+    local pairCount = 0
+    for i = 1, #sorted do
+        local a = sorted[i]
+        local A = a.body
+        local aActive = A.invMass > 0 and not A.sleeping
+        local speedA = reachOf(a, h)
+        local reach = a.maxX + speedA + SPECULATIVE
+        for j = i + 1, #sorted do
+            local b = sorted[j]
+            if b.minX > reach then break end
+            local B = b.body
+            if A != B then
+                local bActive = B.invMass > 0 and not B.sleeping
+                if aActive or bActive then
+                    local m = speedA + reachOf(b, h) + SPECULATIVE
+                    if b.minX <= a.maxX + m and b.maxX + m >= a.minX
+                        and b.minY <= a.maxY + m and b.maxY + m >= a.minY
+                        and b.minZ <= a.maxZ + m and b.maxZ + m >= a.minZ then
+                        pairCount += testPair(world, a, b, aActive, bActive, m, stamp, touchedNow, contacts, seen)
+                    end
+                end
+            end
+        end
+    end
+    for key, _ in world.manifolds do
+        if not seen[key] then world.manifolds[key] = nil end
+    end
+    return contacts, pairCount
+end
+
+local function prepareContact(manifold: any, c: any, h: number)
+    local A, B = manifold.a.body, manifold.b.body
+    local nx, ny, nz = manifold.nx, manifold.ny, manifold.nz
+    local t1x, t1y, t1z = manifold.t1x, manifold.t1y, manifold.t1z
+    local t2x, t2y, t2z = manifold.t2x, manifold.t2y, manifold.t2z
+    local rAx, rAy, rAz = c.x - A.comx, c.y - A.comy, c.z - A.comz
+    local rBx, rBy, rBz = c.x - B.comx, c.y - B.comy, c.z - B.comz
+    c.rAx, c.rAy, c.rAz, c.rBx, c.rBy, c.rBz = rAx, rAy, rAz, rBx, rBy, rBz
+    local im = A.invMass + B.invMass
+    local kn = im + angularShare(A, rAx, rAy, rAz, nx, ny, nz) + angularShare(B, rBx, rBy, rBz, nx, ny, nz)
+    local k1 = im + angularShare(A, rAx, rAy, rAz, t1x, t1y, t1z) + angularShare(B, rBx, rBy, rBz, t1x, t1y, t1z)
+    local k2 = im + angularShare(A, rAx, rAy, rAz, t2x, t2y, t2z) + angularShare(B, rBx, rBy, rBz, t2x, t2y, t2z)
+    c.mn = kn > 0 and 1 / kn or 0
+    c.m1 = k1 > 0 and 1 / k1 or 0
+    c.m2 = k2 > 0 and 1 / k2 or 0
+
+    -- The closing speed now, for restitution.
+    local vax = A.vx + A.wy * rAz - A.wz * rAy
+    local vay = A.vy + A.wz * rAx - A.wx * rAz
+    local vaz = A.vz + A.wx * rAy - A.wy * rAx
+    local vbx = B.vx + B.wy * rBz - B.wz * rBy
+    local vby = B.vy + B.wz * rBx - B.wx * rBz
+    local vbz = B.vz + B.wx * rBy - B.wy * rBx
+    local vn = (vbx - vax) * nx + (vby - vay) * ny + (vbz - vaz) * nz
+
+    if c.depth >= 0 then
+        c.bias = -BAUMGARTE / h * max(c.depth - SLOP, 0)
+    else
+        -- Speculative: allow closing exactly the gap.
+        c.bias = -c.depth / h
+    end
+    if vn < -RESTITUTION_THRESHOLD and c.depth > -SLOP then
+        c.bias = min(c.bias, manifold.elasticity * vn)
+    end
+
+end
+
+local function prepareContacts(contacts: {any}, h: number): number
+    local count = 0
+    for _, manifold in contacts do
+        local t1x, t1y, t1z, t2x, t2y, t2z = tangents(manifold.nx, manifold.ny, manifold.nz)
+        manifold.t1x, manifold.t1y, manifold.t1z = t1x, t1y, t1z
+        manifold.t2x, manifold.t2y, manifold.t2z = t2x, t2y, t2z
+        for _, c in manifold.contacts do
+            count += 1
+            prepareContact(manifold, c, h)
+        end
+    end
+    -- Warm start only once every closing speed has been measured, so one
+    -- contact's carried impulse never reads as another's impact.
+    for _, manifold in contacts do
+        local A, B = manifold.a.body, manifold.b.body
+        local nx, ny, nz = manifold.nx, manifold.ny, manifold.nz
+        local t1x, t1y, t1z = manifold.t1x, manifold.t1y, manifold.t1z
+        local t2x, t2y, t2z = manifold.t2x, manifold.t2y, manifold.t2z
+        for _, c in manifold.contacts do
+            local px = nx * c.pn + t1x * c.pt1 + t2x * c.pt2
+            local py = ny * c.pn + t1y * c.pt1 + t2y * c.pt2
+            local pz = nz * c.pn + t1z * c.pt1 + t2z * c.pt2
+            applyImpulse(A, -px, -py, -pz, c.rAx, c.rAy, c.rAz)
+            applyImpulse(B, px, py, pz, c.rBx, c.rBy, c.rBz)
+        end
+    end
+    return count
+end
+
+-- One pass over one contact: friction (bounded by the normal impulse so
+-- far), then the normal impulse (which only ever pushes).
+local function solveContact(manifold: any, c: any)
+    local A, B = manifold.a.body, manifold.b.body
+    local rAx, rAy, rAz, rBx, rBy, rBz = c.rAx, c.rAy, c.rAz, c.rBx, c.rBy, c.rBz
+
+    local vax = A.vx + A.wy * rAz - A.wz * rAy
+    local vay = A.vy + A.wz * rAx - A.wx * rAz
+    local vaz = A.vz + A.wx * rAy - A.wy * rAx
+    local vbx = B.vx + B.wy * rBz - B.wz * rBy
+    local vby = B.vy + B.wz * rBx - B.wx * rBz
+    local vbz = B.vz + B.wx * rBy - B.wy * rBx
+    local dvx, dvy, dvz = vbx - vax, vby - vay, vbz - vaz
+    local limit = manifold.friction * c.pn
+
+    local t1x, t1y, t1z = manifold.t1x, manifold.t1y, manifold.t1z
+    local t2x, t2y, t2z = manifold.t2x, manifold.t2y, manifold.t2z
+    local l1 = -(dvx * t1x + dvy * t1y + dvz * t1z) * c.m1
+    local n1 = math.clamp(c.pt1 + l1, -limit, limit)
+    l1 = n1 - c.pt1
+    c.pt1 = n1
+    local l2 = -(dvx * t2x + dvy * t2y + dvz * t2z) * c.m2
+    local n2 = math.clamp(c.pt2 + l2, -limit, limit)
+    l2 = n2 - c.pt2
+    c.pt2 = n2
+    if l1 != 0 or l2 != 0 then
+        local px = t1x * l1 + t2x * l2
+        local py = t1y * l1 + t2y * l2
+        local pz = t1z * l1 + t2z * l2
+        applyImpulse(A, -px, -py, -pz, rAx, rAy, rAz)
+        applyImpulse(B, px, py, pz, rBx, rBy, rBz)
+    end
+
+    vax = A.vx + A.wy * rAz - A.wz * rAy
+    vay = A.vy + A.wz * rAx - A.wx * rAz
+    vaz = A.vz + A.wx * rAy - A.wy * rAx
+    vbx = B.vx + B.wy * rBz - B.wz * rBy
+    vby = B.vy + B.wz * rBx - B.wx * rBz
+    vbz = B.vz + B.wx * rBy - B.wy * rBx
+    local nx, ny, nz = manifold.nx, manifold.ny, manifold.nz
+    local vn = (vbx - vax) * nx + (vby - vay) * ny + (vbz - vaz) * nz
+    local lambda = -(vn + c.bias) * c.mn
+    local new = max(c.pn + lambda, 0)
+    lambda = new - c.pn
+    c.pn = new
+    if lambda != 0 then
+        local px, py, pz = nx * lambda, ny * lambda, nz * lambda
+        applyImpulse(A, -px, -py, -pz, rAx, rAy, rAz)
+        applyImpulse(B, px, py, pz, rBx, rBy, rBz)
+    end
+end
+
+-- Integrates the awake bodies and counts how long each has been calm.
+local function integrateAll(bodies: {any}, h: number): number
+    local awake = 0
+    for _, body in bodies do
+        if body.invMass > 0 and not body.sleeping then
+            integrate(body, h)
+            body.dirtyWrite = true
+            local v2 = body.vx * body.vx + body.vy * body.vy + body.vz * body.vz
+            local w2 = body.wx * body.wx + body.wy * body.wy + body.wz * body.wz
+            if v2 < SLEEP_LINEAR * SLEEP_LINEAR and w2 < SLEEP_ANGULAR * SLEEP_ANGULAR then
+                body.sleepTime += h
+            else
+                body.sleepTime = 0
+            end
+            awake += 1
+        end
+    end
+    return awake
+end
+
+-- Islands sleep whole: bodies joined by contacts or joints sleep only
+-- once every one of them has been calm long enough, since a lone body
+-- falling asleep in a stack would only be woken by its neighbours.
+local function islandRoot(body: any): any
+    local root = body
+    while root.island != root do root = root.island end
+    while body.island != root do
+        local nextBody = body.island
+        body.island = root
+        body = nextBody
+    end
+    return root
+end
+
+local function joinIslands(a: any, b: any)
+    if a.invMass == 0 or b.invMass == 0 then return end
+    local ra, rb = islandRoot(a), islandRoot(b)
+    if ra != rb then rb.island = ra end
+end
+
+local function sleepIslands(bodies: {any}, contacts: {any}, rows: {any})
+    for _, body in bodies do body.island = body end
+    for _, manifold in contacts do joinIslands(manifold.a.body, manifold.b.body) end
+    for _, row in rows do joinIslands(row.A, row.B) end
+    local calm = {}
+    for _, body in bodies do
+        if body.invMass > 0 and not body.sleeping then
+            local root = islandRoot(body)
+            local t = calm[root]
+            if t == nil or body.sleepTime < t then calm[root] = body.sleepTime end
+        end
+    end
+    for _, body in bodies do
+        if body.invMass > 0 and not body.sleeping and not body.noSleep then
+            if calm[islandRoot(body)] > SLEEP_TIME then
+                body.sleeping = true
+                body.vx, body.vy, body.vz = 0, 0, 0
+                body.wx, body.wy, body.wz = 0, 0, 0
+            end
+        end
+    end
+end
+
+local function substep(world: any, h: number, touchedNow: {any})
+    world.substep += 1
+    local stamp = world.substep
+    local gravity = world.workspace._props.Gravity
+    local bodies = world.bodies
+
+    -- 1. Forces.
+    for _, body in bodies do
+        if body.invMass > 0 and not body.sleeping then
+            body.vy -= gravity * h
+        end
+    end
+    local rows = {}
+    applyMovers(world, h, rows)
+    for _, rec in world.records do placeRecord(rec) end
+
+    -- 2. Collision detection.
+    local contacts, pairCount = findContacts(world, h, stamp, touchedNow)
+
+    -- 3. Pre-step.
+    local contactCount = prepareContacts(contacts, h)
+    buildConstraintRows(world, h, rows)
+
+    -- 4. Iterate.
+    for _ = 1, SOLVER_ITERATIONS do
+        for r = 1, #rows do solveRow(rows[r]) end
+        for _, manifold in contacts do
+            for _, c in manifold.contacts do solveContact(manifold, c) end
+        end
+    end
+
+    -- 5. Integrate.
+    local awake = integrateAll(bodies, h)
+    sleepIslands(bodies, contacts, rows)
+
+    local stats = world.stats
+    stats.pairs = pairCount
+    stats.contacts = contactCount
+    stats.awake = awake
+    stats.bodies = #bodies
+end
+
+-- Writes bodies back into their parts, without Changed.
+local function writeBack(world: any)
+    for _, body in world.bodies do
+        if body.dirtyWrite then
+            body.dirtyWrite = false
+            local rootCF = bodyCFrame(body)
+            -- An anchored assembly keeps the velocity it was given -- a
+            -- conveyor belt -- since nothing integrates it.
+            local v = Vector3.new(body.vx, body.vy, body.vz)
+            local w = Vector3.new(body.wx, body.wy, body.wz)
+            for i = 1, #body.parts do
+                local part = body.parts[i]
+                local props = part._props
+                local cf = rootCF
+                if part != body.root then cf = rootCF * body.offsets[i] end
+                props.CFrame = cf
+                props.AssemblyLinearVelocity = v
+                props.AssemblyAngularVelocity = w
+                body.written[part] = cf
+            end
+            body.writtenV, body.writtenW = v, w
+        end
+    end
+end
+
+local function fireTouches(world: any, touchedNow: {any})
+    local touching = world.touching
+    local began, ended = {}, {}
+    for key, pair in touchedNow do
+        if touching[key] == nil then table.insert(began, pair) end
+    end
+    local recordOf = world.recordOf
+    for key, pair in touching do
+        if touchedNow[key] == nil then
+            -- Pairs nobody tested -- both asleep or anchored -- are still
+            -- touching; only a pair that was tested and missed has ended.
+            local ra, rb = recordOf[pair[1]], recordOf[pair[2]]
+            local resting = ra != nil and rb != nil
+                and (ra.body.sleeping or ra.body.invMass == 0)
+                and (rb.body.sleeping or rb.body.invMass == 0)
+            if resting then
+                touchedNow[key] = pair
+            else
+                table.insert(ended, pair)
+            end
+        end
+    end
+    world.touching = touchedNow
+    for _, pair in began do
+        fire(pair[1], "Touched", pair[2])
+        fire(pair[2], "Touched", pair[1])
+    end
+    for _, pair in ended do
+        fire(pair[1], "TouchEnded", pair[2])
+        fire(pair[2], "TouchEnded", pair[1])
+    end
+end
+
+-- Turns legacy Motors towards their DesiredAngle at MaxVelocity, which
+-- Roblox measures in radians per 1/60 s.
+local function stepMotors(world: any, dt: number)
+    for _, joint in world.joints ?? {} do
+        local props = joint._props
+        local speed = props.MaxVelocity
+        if speed != nil and speed > 0 then
+            local current, desired = props.CurrentAngle, props.DesiredAngle
+            if current != desired then
+                local stepSize = speed * dt * 60
+                local delta = math.clamp(desired - current, -stepSize, stepSize)
+                props.CurrentAngle = current + delta
+            end
+        end
+    end
+end
+
+-- Destroys what fell off the world.
+local function destroyFallen(world: any)
+    local limit = world.workspace._props.FallenPartsDestroyHeight
+    if limit == nil or limit == -huge then return end
+    local doomed = {}
+    for _, body in world.bodies do
+        if body.invMass > 0 and body.comy < limit then
+            for _, part in body.parts do table.insert(doomed, part) end
+        end
+    end
+    for _, part in doomed do
+        if not part._destroyed then part:Destroy() end
+    end
+end
+
+-- Advances the Workspace by `dt` seconds of simulated time.
+function Physics.step(workspace: any, dt: number)
+    local world = worldOf(workspace)
+    sync(world)
+    stepMotors(world, dt)
+    absorbScriptChanges(world)
+
+    local props = workspace._props
+    local substeps = math.max(1, math.floor(props.PhysicsSubsteps ?? 4))
+    local h = 1 / (BASE_RATE * substeps)
+
+    -- At most two frames' worth at once: a long stall slows the world
+    -- down rather than freezing the game catching up.
+    world.accumulator = min(world.accumulator + dt, h * math.max(MAX_SUBSTEPS_PER_FRAME, substeps * 2))
+    local count = 0
+    local touchedNow = {}
+    -- Contacts that persisted are still touching when no substep ran.
+    -- (A hair of tolerance, so 1/60 s is exactly PhysicsSubsteps steps.)
+    if world.accumulator < h - 1e-9 then
+        return 0
+    end
+    while world.accumulator >= h - 1e-9 do
+        world.accumulator -= h
+        substep(world, h, touchedNow)
+        count += 1
+    end
+    world.time += count * h
+    world.stats.substeps = count
+    -- Records must reflect the final state for queries made from
+    -- Heartbeat, and parts for the renderer.
+    for _, rec in world.records do placeRecord(rec) end
+    writeBack(world)
+    fireTouches(world, touchedNow)
+    destroyFallen(world)
+    return count
+end
+
+-- PART-LEVEL API ----------------------------------------------------------
+
+local function bodyFor(part: any)
+    local workspace = part._parent
+    while workspace != nil and workspace._class.name != "Workspace" do
+        workspace = workspace._parent
+    end
+    if workspace == nil then return nil, nil end
+    local world = worldOf(workspace)
+    sync(world)
+    absorbScriptChanges(world)
+    return world.bodyOf[part], world
+end
+
+function Physics.applyImpulse(part: any, impulse: any, position: any?)
+    local body, world = bodyFor(part)
+    if body == nil or body.invMass == 0 then return end
+    wake(body)
+    if position == nil then
+        body.vx += impulse.X * body.invMass
+        body.vy += impulse.Y * body.invMass
+        body.vz += impulse.Z * body.invMass
+    else
+        applyImpulse(body, impulse.X, impulse.Y, impulse.Z,
+            position.X - body.comx, position.Y - body.comy, position.Z - body.comz)
+    end
+    body.dirtyWrite = true
+    writeBack(world)
+end
+
+function Physics.applyAngularImpulse(part: any, impulse: any)
+    local body, world = bodyFor(part)
+    if body == nil or body.invMass == 0 then return end
+    wake(body)
+    applyAngular(body, impulse.X, impulse.Y, impulse.Z)
+    body.dirtyWrite = true
+    writeBack(world)
+end
+
+-- Mass, centre of mass and root of the assembly a part is in. Parts not in
+-- a Workspace are their own assembly.
+function Physics.assemblyInfo(part: any)
+    local body = bodyFor(part)
+    if body == nil then
+        local cf = part._props.CFrame
+        return Physics.partMass(part), cf.Position, part, false
+    end
+    local mass = body.mass
+    if body.invMass == 0 then
+        mass = 0
+        for _, p in body.parts do
+            if not p._props.Massless then mass += Physics.partMass(p) end
+        end
+    end
+    local com = Vector3.new(body.comx, body.comy, body.comz)
+    if body.invMass == 0 then
+        local root = body.root._props.CFrame
+        com = root.Position
+    end
+    return mass, com, body.root, body.sleeping
+end
+
+function Physics.connectedParts(part: any): {any}
+    local body = bodyFor(part)
+    if body == nil then return { part } end
+    return table.clone(body.parts)
+end
+
+function Physics.touchingParts(part: any): {any}
+    local _, world = bodyFor(part)
+    local out = {}
+    if world == nil then return out end
+    for _, pair in world.touching do
+        if pair[1] == part then table.insert(out, pair[2])
+        elseif pair[2] == part then table.insert(out, pair[1]) end
+    end
+    return out
+end
+
+-- QUERIES -----------------------------------------------------------------
+
+-- Every BasePart in a Workspace, by the last build or a fresh walk.
+local function partsOf(workspace: any): {any}
+    local world = worldOf(workspace)
+    sync(world)
+    return world.parts
+end
+
+local resultMt = { __kind = "RaycastResult" }
+resultMt.__tostring = function(r)
+    return "RaycastResult{" .. tostring(r.Instance) .. " @ " .. tostring(r.Position) .. "}"
+end
+
+-- Casts a ray from `origin` along `direction`, whose length is how far it
+-- reaches. Returns a RaycastResult for the nearest part it enters, or nil.
+function Physics.raycast(workspace: any, origin: any, direction: any, params: any?)
+    if not Vector3.is(origin) then error("Raycast expects a Vector3 origin") end
+    if not Vector3.is(direction) then error("Raycast expects a Vector3 direction") end
+    local filter = makeFilter(params)
+    local ox, oy, oz = origin.X, origin.Y, origin.Z
+    local dx, dy, dz = direction.X, direction.Y, direction.Z
+    local length2 = dx * dx + dy * dy + dz * dz
+    if length2 == 0 then return nil end
+    local bestT, bestPart, bnx, bny, bnz = 1, nil, 0, 0, 0
+    for _, part in partsOf(workspace) do
+        local props = part._props
+        if filter(part) then
+            local cf = props.CFrame
+            -- Bounding sphere first: most parts are nowhere near the ray.
+            local cx, cy, cz = cf.X - ox, cf.Y - oy, cf.Z - oz
+            local r = Shapes.boundingRadius(part)
+            local t = (cx * dx + cy * dy + cz * dz) / length2
+            local tc = math.clamp(t, 0, bestT)
+            local qx, qy, qz = cx - dx * tc, cy - dy * tc, cz - dz * tc
+            if qx * qx + qy * qy + qz * qz <= r * r then
+                -- Into the part's frame: R^T (o - p) and R^T d.
+                local lx = cf.R00 * -cx + cf.R10 * -cy + cf.R20 * -cz
+                local ly = cf.R01 * -cx + cf.R11 * -cy + cf.R21 * -cz
+                local lz = cf.R02 * -cx + cf.R12 * -cy + cf.R22 * -cz
+                local ldx = cf.R00 * dx + cf.R10 * dy + cf.R20 * dz
+                local ldy = cf.R01 * dx + cf.R11 * dy + cf.R21 * dz
+                local ldz = cf.R02 * dx + cf.R12 * dy + cf.R22 * dz
+                local hit, nx, ny, nz = Shapes.rayLocal(part, lx, ly, lz, ldx, ldy, ldz, bestT)
+                if hit != nil and hit < bestT then
+                    bestT = hit
+                    bestPart = part
+                    bnx = cf.R00 * nx + cf.R01 * ny + cf.R02 * nz
+                    bny = cf.R10 * nx + cf.R11 * ny + cf.R12 * nz
+                    bnz = cf.R20 * nx + cf.R21 * ny + cf.R22 * nz
+                end
+            end
+        end
+    end
+    if bestPart == nil then return nil end
+    local len = sqrt(bnx * bnx + bny * bny + bnz * bnz)
+    if len > 0 then bnx, bny, bnz = bnx / len, bny / len, bnz / len end
+    return table.freeze(setmetatable({
+        Instance = bestPart,
+        Position = Vector3.new(ox + dx * bestT, oy + dy * bestT, oz + dz * bestT),
+        Normal = Vector3.new(bnx, bny, bnz),
+        Distance = bestT * sqrt(length2),
+        Material = bestPart._props.Material
+    }, resultMt))
+end
+
+-- A sphere swept along a ray: the ray against every part grown by the
+-- radius, approximated by each part's bounding shape grown -- exact for
+-- balls and boxes hit face-on, slightly generous at box corners.
+function Physics.spherecast(workspace: any, origin: any, radius: number, direction: any, params: any?)
+    local filter = makeFilter(params)
+    local best = nil
+    local ox, oy, oz = origin.X, origin.Y, origin.Z
+    local dx, dy, dz = direction.X, direction.Y, direction.Z
+    local length2 = dx * dx + dy * dy + dz * dz
+    if length2 == 0 then return nil end
+    local bestT = 1
+    local bnx, bny, bnz = 0, 0, 0
+    for _, part in partsOf(workspace) do
+        if filter(part) then
+            local props = part._props
+            local cf = props.CFrame
+            local cx, cy, cz = cf.X - ox, cf.Y - oy, cf.Z - oz
+            local lx = cf.R00 * -cx + cf.R10 * -cy + cf.R20 * -cz
+            local ly = cf.R01 * -cx + cf.R11 * -cy + cf.R21 * -cz
+            local lz = cf.R02 * -cx + cf.R12 * -cy + cf.R22 * -cz
+            local ldx = cf.R00 * dx + cf.R10 * dy + cf.R20 * dz
+            local ldy = cf.R01 * dx + cf.R11 * dy + cf.R21 * dz
+            local ldz = cf.R02 * dx + cf.R12 * dy + cf.R22 * dz
+            local kind = Shapes.kindOf(part)
+            local hx, hy, hz = Shapes.halfExtents(kind, props.Size)
+            local t, nx, ny, nz = nil, 0, 0, 0
+            if kind == "Ball" then
+                local r = hx + radius
+                local a = ldx * ldx + ldy * ldy + ldz * ldz
+                local b = lx * ldx + ly * ldy + lz * ldz
+                local c = lx * lx + ly * ly + lz * lz - r * r
+                local disc = b * b - a * c
+                if disc >= 0 and c > 0 then
+                    local tt = (-b - sqrt(disc)) / a
+                    if tt >= 0 then
+                        t = tt
+                        nx, ny, nz = (lx + ldx * tt) / r, (ly + ldy * tt) / r, (lz + ldz * tt) / r
+                    end
+                end
+            else
+                -- The slab test on the box grown by the radius.
+                local enter, leave = 0, bestT
+                local ex, ey, ez = hx + radius, hy + radius, hz + radius
+                local o = { lx, ly, lz }
+                local d = { ldx, ldy, ldz }
+                local e = { ex, ey, ez }
+                local hitAxis, hitSign = 0, 0
+                local ok = true
+                for k = 1, 3 do
+                    if abs(d[k]) < 1e-12 then
+                        if abs(o[k]) > e[k] then ok = false end
+                    else
+                        local t1 = (-e[k] - o[k]) / d[k]
+                        local t2 = (e[k] - o[k]) / d[k]
+                        local sign = -1
+                        if t1 > t2 then
+                            t1, t2 = t2, t1
+                            sign = 1
+                        end
+                        if t1 > enter then
+                            enter = t1
+                            hitAxis, hitSign = k, sign
+                        end
+                        if t2 < leave then leave = t2 end
+                        if enter > leave then ok = false end
+                    end
+                    if not ok then break end
+                end
+                if ok and hitAxis != 0 then
+                    t = enter
+                    local n = { 0, 0, 0 }
+                    n[hitAxis] = hitSign
+                    nx, ny, nz = n[1], n[2], n[3]
+                end
+            end
+            if t != nil and t < bestT then
+                bestT = t
+                best = part
+                bnx = cf.R00 * nx + cf.R01 * ny + cf.R02 * nz
+                bny = cf.R10 * nx + cf.R11 * ny + cf.R12 * nz
+                bnz = cf.R20 * nx + cf.R21 * ny + cf.R22 * nz
+            end
+        end
+    end
+    if best == nil then return nil end
+    local len = sqrt(bnx * bnx + bny * bny + bnz * bnz)
+    if len > 0 then bnx, bny, bnz = bnx / len, bny / len, bnz / len end
+    local cx, cy, cz = ox + dx * bestT, oy + dy * bestT, oz + dz * bestT
+    return table.freeze(setmetatable({
+        Instance = best,
+        Position = Vector3.new(cx - bnx * radius, cy - bny * radius, cz - bnz * radius),
+        Normal = Vector3.new(bnx, bny, bnz),
+        Distance = bestT * sqrt(length2),
+        Material = best._props.Material
+    }, resultMt))
+end
+
+-- A temporary record for a shape that is not a part: the query volume of
+-- GetPartBoundsInBox and friends.
+local function queryRecord(kind: string, cf: any, size: any)
+    local probe = {
+        _props = { Size = size, Shape = kind, CFrame = cf },
+        _class = { name = "Part" }
+    }
+    local hull = nil
+    local radius = 0
+    if kind == "Ball" then
+        radius = min(size.X, size.Y, size.Z) / 2
+    else
+        hull = Shapes.localHull(probe)
+    end
+    local rec = {
+        part = probe, kind = kind, ball = kind == "Ball", radius = radius, hull = hull,
+        r00 = cf.R00, r01 = cf.R01, r02 = cf.R02,
+        r10 = cf.R10, r11 = cf.R11, r12 = cf.R12,
+        r20 = cf.R20, r21 = cf.R21, r22 = cf.R22,
+        x = cf.X, y = cf.Y, z = cf.Z,
+        vstamp = -1, wx = {}, wy = {}, wz = {}, wnx = {}, wny = {}, wnz = {}
+    }
+    return rec
+end
+
+local queryStamp = -1
+
+local function partRecord(part: any)
+    local props = part._props
+    local kind = Shapes.kindOf(part)
+    return queryRecord(kind, props.CFrame, props.Size)
+end
+
+-- Every part whose solid overlaps the query shape.
+local function overlapQuery(workspace: any, query: any, params: any?, exclude: any?)
+    local filter = makeFilter(params)
+    local limit = params != nil and params.MaxParts or 0
+    local out = {}
+    local qr = 0
+    if query.ball then qr = query.radius else qr = query.hull.radius end
+    for _, part in partsOf(workspace) do
+        if part != exclude and filter(part) then
+            local cf = part._props.CFrame
+            local dx, dy, dz = cf.X - query.x, cf.Y - query.y, cf.Z - query.z
+            local r = Shapes.boundingRadius(part) + qr
+            if dx * dx + dy * dy + dz * dz <= r * r then
+                queryStamp -= 1
+                local nx, ny, nz, points = collide(query, partRecord(part), 0, queryStamp)
+                if nx != nil then
+                    local overlapping = false
+                    for _, p in points do
+                        if p[4] > 0 then overlapping = true end
+                    end
+                    if overlapping then
+                        table.insert(out, part)
+                        if limit > 0 and #out >= limit then break end
+                    end
+                end
+            end
+        end
+    end
+    return out
+end
+
+function Physics.partsInPart(workspace: any, part: any, params: any?): {any}
+    return overlapQuery(workspace, partRecord(part), params, part)
+end
+
+-- Bounds queries test each part's bounding box, as Roblox's do: cheap and
+-- generous.
+function Physics.partBoundsInBox(workspace: any, cf: any, size: any, params: any?): {any}
+    local filter = makeFilter(params)
+    local limit = params != nil and params.MaxParts or 0
+    local query = queryRecord("Block", cf, size)
+    local out = {}
+    for _, part in partsOf(workspace) do
+        if filter(part) then
+            local props = part._props
+            local pcf = props.CFrame
+            local kind = Shapes.kindOf(part)
+            local hx, hy, hz = Shapes.halfExtents(kind, props.Size)
+            local ex = abs(pcf.R00) * hx + abs(pcf.R01) * hy + abs(pcf.R02) * hz
+            local ey = abs(pcf.R10) * hx + abs(pcf.R11) * hy + abs(pcf.R12) * hz
+            local ez = abs(pcf.R20) * hx + abs(pcf.R21) * hy + abs(pcf.R22) * hz
+            queryStamp -= 1
+            local box = queryRecord("Block", CFrame.new(pcf.X, pcf.Y, pcf.Z), Vector3.new(ex * 2, ey * 2, ez * 2))
+            local nx, ny, nz, points = collide(query, box, 0, queryStamp)
+            if nx != nil then
+                local any = false
+                for _, p in points do if p[4] >= 0 then any = true end end
+                if any then
+                    table.insert(out, part)
+                    if limit > 0 and #out >= limit then break end
+                end
+            end
+        end
+    end
+    return out
+end
+
+function Physics.partBoundsInRadius(workspace: any, position: any, radius: number, params: any?): {any}
+    local filter = makeFilter(params)
+    local limit = params != nil and params.MaxParts or 0
+    local out = {}
+    for _, part in partsOf(workspace) do
+        if filter(part) then
+            local props = part._props
+            local cf = props.CFrame
+            local kind = Shapes.kindOf(part)
+            local hx, hy, hz = Shapes.halfExtents(kind, props.Size)
+            local ex = abs(cf.R00) * hx + abs(cf.R01) * hy + abs(cf.R02) * hz
+            local ey = abs(cf.R10) * hx + abs(cf.R11) * hy + abs(cf.R12) * hz
+            local ez = abs(cf.R20) * hx + abs(cf.R21) * hy + abs(cf.R22) * hz
+            local qx = math.clamp(position.X, cf.X - ex, cf.X + ex)
+            local qy = math.clamp(position.Y, cf.Y - ey, cf.Y + ey)
+            local qz = math.clamp(position.Z, cf.Z - ez, cf.Z + ez)
+            local dx, dy, dz = qx - position.X, qy - position.Y, qz - position.Z
+            if dx * dx + dy * dy + dz * dz <= radius * radius then
+                table.insert(out, part)
+                if limit > 0 and #out >= limit then break end
+            end
+        end
+    end
+    return out
+end
+
+-- Whether two parts' solids overlap now, whatever their collision flags.
+function Physics.partsOverlap(a: any, b: any): boolean
+    queryStamp -= 1
+    local nx, ny, nz, points = collide(partRecord(a), partRecord(b), 0, queryStamp)
+    if nx == nil then return false end
+    for _, p in points do
+        if p[4] > 0 then return true end
+    end
+    return false
+end
+
+Physics.isParams = isParams
+
+return table.freeze(Physics)
