@@ -7,7 +7,7 @@
 --   SurfaceLight   a wide cone from one face, the whole face glowing
 --   Sky            in Lighting: a sky with a sun disc, instead of SkyColor
 --   Atmosphere     in Lighting: haze that thickens with distance
---   Clouds         recorded
+--   Clouds         in the Terrain (or Lighting): cloud cover in the sky
 --   ColorCorrectionEffect, BloomEffect, BlurEffect, SunRaysEffect,
 --   DepthOfFieldEffect
 --                  in Lighting or the Camera: post effects. Colour

@@ -4,18 +4,28 @@
 --   PlayerGui           in the DataModel; what is under it is on screen
 --     ScreenGui         one layer of interface, covering the window
 --       Frame           a box
+--       CanvasGroup     a box whose contents fade together
+--       ScrollingFrame  a box whose contents scroll
 --       TextLabel       a box with text
 --       TextButton      ... that can be clicked
+--       TextBox         ... that can be typed into
 --       ImageLabel      a box with an image
 --       ImageButton     ... that can be clicked
 --         UICorner      rounds its parent's corners
 --         UIStroke      outlines its parent's box, or its text
 --         UIPadding     insets its parent's content
+--         UIGradient    colours or fades its parent along a line
+--         UIScale       scales its parent and everything in it
 --         UIListLayout  stacks its siblings in a row or a column
+--         UIGridLayout  arranges its siblings in cells
+--         UISizeConstraint, UIAspectRatioConstraint, UITextSizeConstraint
+--                       bound a box's size, shape or TextScaled size
+--   BillboardGui        in the Workspace: a GUI that follows a part
 --
 -- Shaped like Roblox's, down to the names, so the usual GUI code reads the
--- same here. Khione has no Players, so there is no StarterGui to copy from:
--- PlayerGui is drawn directly, as the one player's screen.
+-- same here. Khione has one player, and its screen is the PlayerGui in the
+-- DataModel, drawn directly; a place's StarterGui is copied into it when
+-- the place is loaded.
 --
 -- This file knows nothing about GPUs. It declares the classes, lays the tree
 -- out into screen rectangles (Gui.layout) and routes mouse events to what

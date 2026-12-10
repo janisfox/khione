@@ -1,6 +1,7 @@
 --!importall
 -- The rest of what a Roblox place is made of: value objects, scripts, the
--- storage services, characters, decals, sounds and effects.
+-- storage services, decals, sounds and effects. (Players, Humanoid and
+-- the character controller are in engine/character.nyk.)
 --
 -- Most of these are DATA here. Khione runs Neyuki, not Luau, so a Script's
 -- Source is kept but not run; a Sound is kept but not played (there is no
