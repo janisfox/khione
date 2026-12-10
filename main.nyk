@@ -72,7 +72,7 @@ require("@pkg/janis/khione/engine/classes")
 
 local khione = {}
 
-khione.version = "0.3.0"
+khione.version = "0.4.0"
 
 khione.Vector3 = Vector3
 khione.Color3 = Color3
