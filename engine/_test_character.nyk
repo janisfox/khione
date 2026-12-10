@@ -1,0 +1,458 @@
+--!importall
+-- Checks for Players, characters, the Humanoid controller, the default
+-- controls and the follow camera. Run with:
+--     neyuki run engine/_test_character.nyk
+--
+-- Headless: every scene is a fresh DataModel stepped with
+-- Workspace:StepPhysics, and the controls are fed synthetic events.
+local Instance = require("engine/instance")
+require("engine/classes")
+local Physics = require("engine/physics")
+local Character = require("@pkg/janis/khione/engine/character")
+local Vector3 = require("engine/vector3")
+local CFrame = require("engine/cframe")
+
+local failures = 0
+local checks = 0
+
+function check(name: string, ok: boolean, detail: string?)
+    checks += 1
+    if ok then
+        print("  ok   " .. name)
+    else
+        failures += 1
+        print("  FAIL " .. name .. (detail != nil and ("  -> " .. detail) or ""))
+    end
+end
+
+local function near(a: number, b: number, eps: number): boolean
+    return math.abs(a - b) <= eps
+end
+
+local function scene()
+    local game = Instance.new("DataModel")
+    local ws = game.Workspace
+    Instance.new("Part", {
+        Name = "Baseplate", Size = Vector3.new(400, 2, 400), CFrame = CFrame.new(0, -1, 0), Parent = ws
+    })
+    return game, ws
+end
+
+local function run(ws, seconds: number)
+    for _ = 1, math.floor(seconds * 60 + 0.5) do ws:StepPhysics(1 / 60) end
+end
+
+local function fmt(v): string
+    return string.format("(%.2f, %.2f, %.2f)", v.X, v.Y, v.Z)
+end
+
+print("Players")
+do
+    local game, ws = scene()
+    local players = game:GetService("Players")
+    local player = players.LocalPlayer
+    check("Players has a LocalPlayer", player != nil and player.ClassName == "Player")
+    check("GetPlayers lists it", #players:GetPlayers() == 1 and players:GetPlayers()[1] == player)
+    check("no character until LoadCharacter", player.Character == nil)
+    check("PlayerGui is the game's", player.PlayerGui == game:FindFirstChildOfClass("PlayerGui"))
+
+    local added = nil
+    player.CharacterAdded:Connect(function(model) added = model end)
+    local model = player:LoadCharacter()
+    check("LoadCharacter returns the character", model != nil and player.Character == model)
+    check("CharacterAdded fired", added == model)
+    check("the character is in the Workspace", model.Parent == ws)
+    check("named after the player", model.Name == player.Name)
+    local humanoid = model:FindFirstChildOfClass("Humanoid")
+    check("it has a Humanoid", humanoid != nil)
+    check("and a HumanoidRootPart", model:FindFirstChild("HumanoidRootPart") != nil)
+    check("with the R6 joints", model.Torso:FindFirstChild("Right Shoulder") != nil
+        and model.Torso:FindFirstChild("Left Hip") != nil and model.HumanoidRootPart:FindFirstChild("RootJoint") != nil)
+    check("GetPlayerFromCharacter", players:GetPlayerFromCharacter(model) == player)
+    check("not for other models", players:GetPlayerFromCharacter(Instance.new("Model")) == nil)
+    check("the camera follows it", ws.CurrentCamera.CameraSubject == humanoid and ws.CurrentCamera.CameraType == "Custom")
+
+    local removing = nil
+    player.CharacterRemoving:Connect(function(m) removing = m end)
+    local second = player:LoadCharacter()
+    check("LoadCharacter again replaces it", removing == model and model.Parent == nil and player.Character == second)
+end
+
+print("Standing")
+do
+    local game, ws = scene()
+    local player = game:GetService("Players").LocalPlayer
+    local model = player:LoadCharacter()
+    local humanoid = model.Humanoid
+    local root = model.HumanoidRootPart
+    run(ws, 2)
+    -- Root bottom HipHeight (2) above the floor at y=0: centre at 3.
+    check("hovers at HipHeight", near(root.Position.Y, 3, 0.05), fmt(root.Position))
+    check("stays upright", root.CFrame.UpVector.Y > 0.999)
+    check("stays put", math.abs(root.Position.X) < 0.1 and math.abs(root.Position.Z) < 0.1, fmt(root.Position))
+    check("legs off the floor", model["Left Leg"].Position.Y > 0.9, fmt(model["Left Leg"].Position))
+    check("state is Running", humanoid:GetState() == "Running", humanoid:GetState())
+    check("FloorMaterial is the floor's", humanoid.FloorMaterial == "Plastic", humanoid.FloorMaterial)
+end
+
+print("Spawning at a SpawnLocation")
+do
+    local game, ws = scene()
+    Instance.new("SpawnLocation", { Size = Vector3.new(6, 1, 6), CFrame = CFrame.new(30, 4, -20), Parent = ws })
+    local model = game:GetService("Players").LocalPlayer:LoadCharacter()
+    local root = model.HumanoidRootPart
+    run(ws, 2)
+    check("spawns on it", near(root.Position.X, 30, 0.5) and near(root.Position.Z, -20, 0.5), fmt(root.Position))
+    check("standing on top", near(root.Position.Y, 4.5 + 3, 0.2), fmt(root.Position))
+end
+
+print("Walking")
+do
+    local game, ws = scene()
+    local model = game:GetService("Players").LocalPlayer:LoadCharacter()
+    local humanoid = model.Humanoid
+    local root = model.HumanoidRootPart
+    run(ws, 1)
+    local running = nil
+    humanoid.Running:Connect(function(speed) running = speed end)
+    humanoid:Move(Vector3.new(1, 0, 0))
+    run(ws, 0.5)
+    local x0 = root.Position.X
+    run(ws, 1)
+    local speed = root.Position.X - x0
+    check("walks at WalkSpeed", near(speed, 16, 1.0), string.format("%.2f studs/s", speed))
+    check("MoveDirection is set", humanoid.MoveDirection == Vector3.new(1, 0, 0))
+    check("Running fires with the speed", running != nil and near(running, 16, 0.01), tostring(running))
+    check("turns to face it", root.CFrame.LookVector.X > 0.98, fmt(root.CFrame.LookVector))
+    check("stays at hover height", near(root.Position.Y, 3, 0.2), fmt(root.Position))
+    check("swings its limbs", model.Torso["Right Shoulder"].Transform.LookVector.Z > -0.9999
+        or model.Torso["Right Hip"].Transform.LookVector.Z > -0.9999)
+
+    humanoid.WalkSpeed = 30
+    local x1 = root.Position.X
+    run(ws, 1)
+    check("WalkSpeed changes the pace", near(root.Position.X - x1, 30, 2), string.format("%.2f", root.Position.X - x1))
+
+    humanoid:Move(Vector3.zero)
+    run(ws, 0.5)
+    local x2 = root.Position.X
+    run(ws, 0.5)
+    check("stops when told", math.abs(root.Position.X - x2) < 0.1)
+end
+
+print("Walls and steps")
+do
+    local game, ws = scene()
+    Instance.new("Part", { Size = Vector3.new(2, 10, 20), CFrame = CFrame.new(10, 5, 0), Parent = ws })
+    local model = game:GetService("Players").LocalPlayer:LoadCharacter()
+    local root = model.HumanoidRootPart
+    run(ws, 1)
+    model.Humanoid:Move(Vector3.new(1, 0, 0))
+    run(ws, 2)
+    check("a wall stops it", root.Position.X < 9.2 and root.Position.X > 6, fmt(root.Position))
+    check("without tipping over", root.CFrame.UpVector.Y > 0.999)
+
+    local game2, ws2 = scene()
+    -- A 1-stud step: walked up, not blocked.
+    Instance.new("Part", { Size = Vector3.new(40, 1, 20), CFrame = CFrame.new(25, 0.5, 0), Parent = ws2 })
+    local model2 = game2:GetService("Players").LocalPlayer:LoadCharacter()
+    local root2 = model2.HumanoidRootPart
+    run(ws2, 1)
+    model2.Humanoid:Move(Vector3.new(1, 0, 0))
+    run(ws2, 2)
+    check("walks up a step", root2.Position.X > 15 and near(root2.Position.Y, 4, 0.3), fmt(root2.Position))
+end
+
+print("Jumping")
+do
+    local game, ws = scene()
+    local model = game:GetService("Players").LocalPlayer:LoadCharacter()
+    local humanoid = model.Humanoid
+    local root = model.HumanoidRootPart
+    run(ws, 1)
+    local states = {}
+    humanoid.StateChanged:Connect(function(_, new) table.insert(states, new) end)
+    local jumped = false
+    humanoid.Jumping:Connect(function() jumped = true end)
+    humanoid.Jump = true
+    local peak = 0
+    for _ = 1, 120 do
+        ws:StepPhysics(1 / 60)
+        peak = math.max(peak, root.Position.Y)
+    end
+    -- JumpPower 50 under gravity 196.2: 50^2 / (2 * 196.2) = 6.37 studs.
+    check("jumps about JumpPower's height", near(peak - 3, 6.37, 0.8), string.format("%.2f", peak - 3))
+    check("Jumping fired", jumped)
+    check("Jump is cleared", humanoid.Jump == false)
+    local sequence = table.concat(states, " ")
+    check("Jumping, Freefall, Landed, Running", string.find(sequence, "Jumping Freefall Landed Running") != nil, sequence)
+    check("lands back at hover height", near(root.Position.Y, 3, 0.15), fmt(root.Position))
+
+    humanoid.UseJumpPower = false
+    humanoid.JumpHeight = 3
+    humanoid.Jump = true
+    peak = 0
+    for _ = 1, 120 do
+        ws:StepPhysics(1 / 60)
+        peak = math.max(peak, root.Position.Y)
+    end
+    check("JumpHeight without UseJumpPower", near(peak - 3, 3, 0.6), string.format("%.2f", peak - 3))
+
+    humanoid:SetStateEnabled("Jumping", false)
+    check("GetStateEnabled", humanoid:GetStateEnabled("Jumping") == false and humanoid:GetStateEnabled("Running"))
+    humanoid.Jump = true
+    peak = 0
+    for _ = 1, 60 do
+        ws:StepPhysics(1 / 60)
+        peak = math.max(peak, root.Position.Y)
+    end
+    check("a disabled state does not happen", peak < 3.3, string.format("%.2f", peak))
+end
+
+print("Falling")
+do
+    local game, ws = scene()
+    Instance.new("Part", { Size = Vector3.new(10, 1, 10), CFrame = CFrame.new(0, 20, 0), Parent = ws })
+    Instance.new("SpawnLocation", { Size = Vector3.new(4, 1, 4), CFrame = CFrame.new(0, 21, 0), Parent = ws })
+    local model = game:GetService("Players").LocalPlayer:LoadCharacter()
+    local humanoid = model.Humanoid
+    local root = model.HumanoidRootPart
+    run(ws, 1)
+    check("stands on the high platform", near(root.Position.Y, 24.5, 0.2), fmt(root.Position))
+    local fell = false
+    humanoid.FreeFalling:Connect(function(active) if active then fell = true end end)
+    humanoid:Move(Vector3.new(0, 0, 1))
+    run(ws, 0.6)
+    humanoid:Move(Vector3.zero)
+    run(ws, 2)
+    check("walks off and falls", fell)
+    check("lands on the ground", near(root.Position.Y, 3, 0.2), fmt(root.Position))
+    check("upright after the fall", root.CFrame.UpVector.Y > 0.999)
+end
+
+print("MoveTo")
+do
+    local game, ws = scene()
+    local model = game:GetService("Players").LocalPlayer:LoadCharacter()
+    local humanoid = model.Humanoid
+    local root = model.HumanoidRootPart
+    run(ws, 1)
+    local result = nil
+    humanoid.MoveToFinished:Connect(function(reached) result = reached end)
+    humanoid:MoveTo(Vector3.new(-20, 0, 15))
+    run(ws, 3)
+    check("MoveTo arrives", result == true, tostring(result))
+    check("at the point", (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(-20, 0, 15)).Magnitude < 1.5, fmt(root.Position))
+    check("and stops", humanoid.MoveDirection == Vector3.zero)
+
+    -- Unreachable: a box all around.
+    result = nil
+    Instance.new("Part", { Size = Vector3.new(1, 10, 20), CFrame = CFrame.new(-25, 5, 15), Parent = ws })
+    humanoid:MoveTo(Vector3.new(-40, 0, 15))
+    run(ws, 9)
+    check("gives up after eight seconds", result == false, tostring(result))
+end
+
+print("Health")
+do
+    local game, ws = scene()
+    local players = game:GetService("Players")
+    players.RespawnTime = 1
+    local player = players.LocalPlayer
+    local model = player:LoadCharacter()
+    local humanoid = model.Humanoid
+    run(ws, 0.5)
+    local healths = {}
+    humanoid.HealthChanged:Connect(function(h) table.insert(healths, h) end)
+    humanoid:TakeDamage(30)
+    check("TakeDamage lowers Health", humanoid.Health == 70)
+    check("HealthChanged fires", healths[1] == 70)
+    humanoid.Health = 500
+    check("Health is capped at MaxHealth", humanoid.Health == 100)
+
+    local ff = Instance.new("ForceField", { Parent = model })
+    humanoid:TakeDamage(50)
+    check("a ForceField protects", humanoid.Health == 100)
+    ff:Destroy()
+
+    local died = 0
+    humanoid.Died:Connect(function() died += 1 end)
+    humanoid:TakeDamage(150)
+    humanoid:TakeDamage(10)
+    check("Died fires once", died == 1, tostring(died))
+    check("state is Dead", humanoid:GetState() == "Dead")
+    run(ws, 0.2)
+    check("the joints break", model.Torso:FindFirstChild("Neck") == nil)
+    run(ws, 1.2)
+    check("respawns after RespawnTime", player.Character != model and player.Character != nil)
+    check("with full health", player.Character.Humanoid.Health == 100)
+
+    players.CharacterAutoLoads = false
+    local current = player.Character
+    current.Humanoid.Health = 0
+    run(ws, 2)
+    check("not when CharacterAutoLoads is off", player.Character == current)
+end
+
+print("Falling out of the world")
+do
+    local game, ws = scene()
+    local model = game:GetService("Players").LocalPlayer:LoadCharacter()
+    model:PivotTo(CFrame.new(1000, 0, 0))
+    ws.FallenPartsDestroyHeight = -50
+    run(ws, 3)
+    check("dies below FallenPartsDestroyHeight", model.Humanoid.Health == 0)
+end
+
+print("StarterPlayer")
+do
+    local game, ws = scene()
+    local starter = game:GetService("StarterPlayer")
+    starter.CharacterWalkSpeed = 24
+    local custom = Instance.new("Model", { Name = "StarterCharacter", Parent = starter })
+    local root = Instance.new("Part", {
+        Name = "HumanoidRootPart", Size = Vector3.new(2, 2, 2), Anchored = false, Parent = custom
+    })
+    custom.PrimaryPart = root
+    Instance.new("Humanoid", { HipHeight = 1, Parent = custom })
+    local model = game:GetService("Players").LocalPlayer:LoadCharacter()
+    check("uses StarterCharacter", model.HumanoidRootPart.Size == Vector3.new(2, 2, 2) and model:FindFirstChild("Torso") == nil)
+    check("with StarterPlayer's speed", model.Humanoid.WalkSpeed == 24)
+    run(ws, 1.5)
+    check("hovering at its HipHeight", near(model.HumanoidRootPart.Position.Y, 2, 0.15), fmt(model.HumanoidRootPart.Position))
+end
+
+print("Seats and PlatformStand")
+do
+    local game, ws = scene()
+    local model = game:GetService("Players").LocalPlayer:LoadCharacter()
+    local humanoid = model.Humanoid
+    run(ws, 1)
+    humanoid.PlatformStand = true
+    run(ws, 0.2)
+    check("PlatformStand", humanoid:GetState() == "PlatformStanding")
+    humanoid.PlatformStand = false
+    run(ws, 1)
+    check("and back to Running", humanoid:GetState() == "Running", humanoid:GetState())
+    humanoid:ChangeState("Freefall")
+    check("ChangeState", humanoid:GetState() == "Freefall")
+    run(ws, 0.2)
+    check("the controller takes it back", humanoid:GetState() == "Running" or humanoid:GetState() == "Landed", humanoid:GetState())
+    local ok = pcall(function() humanoid:ChangeState("Swimmming") end)
+    check("ChangeState refuses an unknown state", not ok)
+end
+
+print("Moving platforms")
+do
+    local game, ws = scene()
+    local platform = Instance.new("Part", {
+        Size = Vector3.new(12, 1, 12), CFrame = CFrame.new(0, 10, 0), Anchored = false, Parent = ws
+    })
+    Instance.new("SpawnLocation", { Size = Vector3.new(4, 1, 4), CFrame = CFrame.new(60, 0.5, 60), Parent = ws })
+    local model = game:GetService("Players").LocalPlayer:LoadCharacter()
+    -- Carried on a sliding platform held up by script.
+    model:PivotTo(CFrame.new(0, 13.5, 0))
+    for _ = 1, 120 do
+        platform.CFrame = CFrame.new(platform.Position.X, 10, 0)
+        platform.AssemblyLinearVelocity = Vector3.new(6, 0, 0)
+        ws:StepPhysics(1 / 60)
+    end
+    local root = model.HumanoidRootPart
+    check("rides a moving platform", near(root.Position.X, platform.Position.X, 1.5) and root.Position.Y > 12,
+        fmt(root.Position) .. " platform " .. fmt(platform.Position))
+end
+
+print("Controls")
+do
+    local game, ws = scene()
+    local player = game:GetService("Players").LocalPlayer
+    local model = player:LoadCharacter()
+    local root = model.HumanoidRootPart
+    local input = game:GetService("UserInputService")
+    local camera = ws.CurrentCamera
+    run(ws, 1)
+    Character.camera(game)
+    local look = camera.CFrame.LookVector
+    check("the camera looks at the character", (camera.CFrame.Position - root.Position).Magnitude > 5
+        and look:Dot((root.Position + Vector3.new(0, 1.5, 0) - camera.CFrame.Position).Unit) > 0.99, fmt(camera.CFrame.Position))
+
+    local function frame(events)
+        input:Step(events, {})
+        Character.input(game, events, {}, input)
+        ws:StepPhysics(1 / 60)
+        Character.camera(game)
+    end
+
+    -- W walks the way the camera faces.
+    frame({ { kind = "keydown", key = "w", code = "KeyW", mods = {} } })
+    for _ = 1, 60 do frame({}) end
+    local forward = Vector3.new(look.X, 0, look.Z).Unit
+    local moved = Vector3.new(root.Position.X, 0, root.Position.Z)
+    check("W walks away from the camera", moved.Magnitude > 10 and moved.Unit:Dot(forward) > 0.95, fmt(root.Position))
+    frame({ { kind = "keyup", key = "w", code = "KeyW", mods = {} } })
+    for _ = 1, 30 do frame({}) end
+    local stopped = root.Position
+    for _ = 1, 30 do frame({}) end
+    check("releasing W stops it", (root.Position - stopped).Magnitude < 0.1)
+    check("the camera came along", (camera.CFrame.Position - root.Position).Magnitude < 20)
+
+    frame({ { kind = "keydown", key = "space", code = "Space", mods = {} } })
+    local peak = 0
+    for _ = 1, 20 do
+        frame({})
+        peak = math.max(peak, root.Position.Y)
+    end
+    frame({ { kind = "keyup", key = "space", code = "Space", mods = {} } })
+    check("Space jumps", peak > 6, string.format("%.2f", peak))
+    for _ = 1, 90 do frame({}) end
+
+    -- Right-drag turns the camera.
+    local before = camera.CFrame.LookVector
+    frame({ { kind = "mousedown", button = "right", x = 100, y = 100 } })
+    frame({ { kind = "mousemove", x = 300, y = 100 } })
+    frame({ { kind = "mouseup", button = "right", x = 300, y = 100 } })
+    check("right-drag turns the camera", before:Dot(camera.CFrame.LookVector) < 0.5, fmt(camera.CFrame.LookVector))
+
+    local far = (camera.CFrame.Position - root.Position).Magnitude
+    frame({ { kind = "scroll", dx = 0, dy = 3, unit = "lines", x = 0, y = 0 } })
+    check("the wheel zooms in", (camera.CFrame.Position - root.Position).Magnitude < far - 1)
+
+    -- Consumed keys are the GUI's.
+    local at = root.Position
+    local event = { kind = "keydown", key = "d", code = "KeyD", mods = {} }
+    local consumed = { [event] = true }
+    input:Step({ event }, consumed)
+    Character.input(game, { event }, consumed, input)
+    for _ = 1, 30 do frame({}) end
+    check("keys typed into a TextBox do not walk", (root.Position - at).Magnitude < 0.2)
+
+    player.DevComputerMovementMode = "Scriptable"
+    frame({ { kind = "keydown", key = "a", code = "KeyA", mods = {} } })
+    for _ = 1, 30 do frame({}) end
+    check("Scriptable turns the controls off", (root.Position - at).Magnitude < 0.2)
+end
+
+print("Camera occlusion")
+do
+    local game, ws = scene()
+    local model = game:GetService("Players").LocalPlayer:LoadCharacter()
+    local root = model.HumanoidRootPart
+    run(ws, 1)
+    local camera = ws.CurrentCamera
+    Character.camera(game)
+    local behind = (camera.CFrame.Position - root.Position)
+    local dir = Vector3.new(behind.X, 0, behind.Z).Unit
+    -- A wall between the character and the camera.
+    Instance.new("Part", { Size = Vector3.new(30, 30, 1), CFrame = CFrame.lookAt(root.Position + dir * 5, root.Position), Parent = ws })
+    Character.camera(game)
+    local distance = (camera.CFrame.Position - (root.Position + Vector3.new(0, 1.5, 0))).Magnitude
+    check("the camera comes in front of a wall", distance < 5, string.format("%.2f", distance))
+
+    camera.CameraType = "Scriptable"
+    camera.CFrame = CFrame.new(100, 100, 100)
+    Character.camera(game)
+    check("a Scriptable camera is left alone", camera.CFrame.Position == Vector3.new(100, 100, 100))
+end
+
+print(string.format("\n%d checks, %d failures", checks, failures))
+if failures > 0 then error("character tests failed") end

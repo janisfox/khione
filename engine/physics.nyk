@@ -2284,7 +2284,17 @@ local function destroyFallen(world: any)
 end
 
 -- Advances the Workspace by `dt` seconds of simulated time.
+-- Functions run at the start of every step with (workspace, dt): what
+-- drives bodies through their properties, such as Humanoids, so it acts
+-- before the simulation reads them.
+local stepHooks = {}
+
+function Physics.addStepHook(hook: (any, number) -> ())
+    table.insert(stepHooks, hook)
+end
+
 function Physics.step(workspace: any, dt: number)
+    for i = 1, #stepHooks do stepHooks[i](workspace, dt) end
     local world = worldOf(workspace)
     sync(world)
     stepMotors(world, dt)

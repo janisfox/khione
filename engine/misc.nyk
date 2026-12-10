@@ -112,22 +112,8 @@ Instance.defineClass({
     }
 })
 
-Instance.defineClass({
-    name = "Players",
-    super = "Instance",
-    properties = {
-        MaxPlayers = { default = 1, check = checks.number },
-        CharacterAutoLoads = { default = true, check = checks.boolean }
-    },
-    derived = {
-        -- No players: Khione is single-player and has no avatar service.
-        LocalPlayer = { get = function(self) return nil end }
-    },
-    methods = {
-        GetPlayers = function(self) return {} end
-    },
-    signals = { "PlayerAdded", "PlayerRemoving" }
-})
+-- Players and Player are in engine/character.nyk.
+
 
 Instance.defineClass({
     name = "Team",
@@ -248,61 +234,7 @@ end)
 
 -- CHARACTERS --------------------------------------------------------------
 
--- A Humanoid's numbers, for scripts and imported characters. There is no
--- character controller: Health and the speeds are data a game can act on.
-Instance.defineClass({
-    name = "Humanoid",
-    super = "Instance",
-    properties = {
-        Health = { default = 100, check = checks.number },
-        MaxHealth = { default = 100, check = checks.number },
-        WalkSpeed = { default = 16, check = checks.number },
-        JumpPower = { default = 50, check = checks.number },
-        JumpHeight = { default = 7.2, check = checks.number },
-        UseJumpPower = { default = true, check = checks.boolean },
-        HipHeight = { default = 2, check = checks.number },
-        AutoRotate = { default = true, check = checks.boolean },
-        DisplayName = { default = "", check = checks.string },
-        RigType = { default = "R15", check = checks.string },
-        Sit = { default = false, check = checks.boolean },
-        Jump = { default = false, check = checks.boolean },
-        PlatformStand = { default = false, check = checks.boolean },
-        MoveDirection = { default = Vector3.zero, check = checks.Vector3 },
-        RootPart = { default = nil, check = checks.instance("BasePart") }
-    },
-    signals = { "Died", "HealthChanged", "Running", "Jumping", "MoveToFinished", "Touched" },
-    propertyChanged = function(self, key: string)
-        if key == "Health" then
-            local props = self._props
-            if props.Health > props.MaxHealth then
-                props.Health = props.MaxHealth
-            end
-            Instance.fire(self, "HealthChanged", props.Health)
-            if props.Health <= 0 and not self._died then
-                rawset(self, "_died", true)
-                Instance.fire(self, "Died")
-            end
-        end
-    end,
-    methods = {
-        TakeDamage = function(self, amount: number)
-            checks.number(amount, "Humanoid:TakeDamage")
-            self.Health = math.max(self._props.Health - amount, 0)
-        end,
-        -- Records the request; a game's own controller walks there.
-        MoveTo = function(self, position: any, part: any?)
-            rawset(self, "_moveTarget", position)
-        end,
-        Move = function(self, direction: any, relativeToCamera: boolean?)
-            self.MoveDirection = direction
-        end,
-        GetState = function(self): string
-            if self._props.Health <= 0 then return "Dead" end
-            return "Running"
-        end,
-        ChangeState = function(self, state: string) end
-    }
-})
+-- Humanoid is in engine/character.nyk, with the controller that moves it.
 
 Instance.defineClass({ name = "Accessory", super = "Accoutrement" })
 Instance.defineClass({ name = "Shirt", super = "Instance",

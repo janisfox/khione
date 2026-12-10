@@ -1,0 +1,861 @@
+--!importall
+-- Players, characters and the Humanoid that walks them.
+--
+--     local player = game:GetService("Players").LocalPlayer
+--     player:LoadCharacter()          -- spawns at a SpawnLocation
+--     player.Character.Humanoid.WalkSpeed = 24
+--
+-- Khione is single-player: Players has one Player, the LocalPlayer, from
+-- the moment the service exists. Nothing spawns until a script (or
+-- tools/view.nyk --play) calls LoadCharacter; then, as in Roblox, the
+-- player walks with WASD or the arrow keys relative to the camera, jumps
+-- with Space, and the camera follows: right-drag to turn it, the wheel to
+-- zoom. A Player whose DevComputerMovementMode is "Scriptable" is left to
+-- scripts, and a Camera that is not "Custom", or has no CameraSubject, is
+-- not touched.
+--
+-- THE HUMANOID
+--
+-- A Humanoid moves the Model it is in through its root part
+-- (HumanoidRootPart, or the PrimaryPart). It hovers the root HipHeight
+-- above the floor found by a ray straight down, the way Roblox's does, so
+-- the legs never drag on the ground and small steps are walked up. Each
+-- frame, before the physics step, it sets the root's velocity: across, to
+-- MoveDirection * WalkSpeed (plus the floor's own velocity, so a moving
+-- platform carries it); up, a spring to the hover height, or a jump. It
+-- turns the root to face where it walks and keeps it upright. The physics
+-- does the rest -- walls stop it, gravity drops it off ledges.
+--
+-- States follow Roblox's names: Running, Jumping, Freefall, Landed, Seated,
+-- PlatformStanding, Dead. Health at 0 kills it: the joints of the model
+-- break and, for the player's character, a new one loads after
+-- Players.RespawnTime.
+
+local Instance = require("@pkg/janis/khione/engine/instance")
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+local CFrame = require("@pkg/janis/khione/engine/cframe")
+local Color3 = require("@pkg/janis/khione/engine/color3")
+local Physics = require("@pkg/janis/khione/engine/physics")
+
+local checks = Instance.checks
+local fire = Instance.fire
+
+local Character = {}
+
+-- Every Humanoid made, so a step need not search the tree for them.
+local humanoids = setmetatable({}, { __mode = "k" })
+
+local STATES = {
+    "Running", "RunningNoPhysics", "Jumping", "Freefall", "Landed", "Climbing", "Seated", "Physics",
+    "Dead", "GettingUp", "FallingDown", "Ragdoll", "Swimming", "PlatformStanding", "Flying", "None"
+}
+local STATE_SET = {}
+for _, name in STATES do STATE_SET[name] = true end
+
+-- Accepts "Jumping" or Enum.HumanoidStateType.Jumping (also "Jumping").
+local function checkState(value: any, where: string): string
+    if type(value) != "string" or not STATE_SET[value] then
+        error(where .. " expects a HumanoidStateType, got " .. tostring(value))
+    end
+    return value
+end
+
+local function setState(humanoid: any, state: string)
+    local old = humanoid._state ?? "Running"
+    if old == state then return end
+    rawset(humanoid, "_state", state)
+    fire(humanoid, "StateChanged", old, state)
+    if state == "Jumping" then
+        fire(humanoid, "Jumping", true)
+    elseif state == "Freefall" then
+        fire(humanoid, "FreeFalling", true)
+    elseif old == "Freefall" then
+        fire(humanoid, "FreeFalling", false)
+    end
+    if state == "PlatformStanding" then fire(humanoid, "PlatformStanding", true) end
+    if old == "PlatformStanding" then fire(humanoid, "PlatformStanding", false) end
+end
+
+-- The part a Humanoid moves: RootPart if set, else the model's
+-- HumanoidRootPart, else its PrimaryPart.
+local function rootOf(humanoid: any): any?
+    local root = humanoid._props.RootPart
+    if root != nil and not root._destroyed and root._parent != nil then return root end
+    local model = humanoid._parent
+    if model == nil then return nil end
+    local found = model:FindFirstChild("HumanoidRootPart")
+    if found != nil and found:IsA("BasePart") then return found end
+    if model:IsA("Model") then return model.PrimaryPart end
+    return nil
+end
+
+Instance.defineClass({
+    name = "Humanoid",
+    super = "Instance",
+    properties = {
+        Health = { default = 100, check = checks.number },
+        MaxHealth = { default = 100, check = checks.number },
+        WalkSpeed = { default = 16, check = checks.number },
+        JumpPower = { default = 50, check = checks.number },
+        JumpHeight = { default = 7.2, check = checks.number },
+        UseJumpPower = { default = true, check = checks.boolean },
+        -- How far the root part's bottom hovers above the floor.
+        HipHeight = { default = 2, check = checks.number },
+        AutoRotate = { default = true, check = checks.boolean },
+        AutoJumpEnabled = { default = true, check = checks.boolean },
+        MaxSlopeAngle = { default = 89, check = checks.range(0, 89.9) },
+        DisplayName = { default = "", check = checks.string },
+        RigType = { default = "R6", check = checks.string },
+        Sit = { default = false, check = checks.boolean },
+        Jump = { default = false, check = checks.boolean },
+        PlatformStand = { default = false, check = checks.boolean },
+        -- Where it is walking, unit length or zero, in world space.
+        MoveDirection = { default = Vector3.zero, check = checks.Vector3 },
+        WalkToPoint = { default = Vector3.zero, check = checks.Vector3 },
+        WalkToPart = { default = nil, check = checks.instance("BasePart") },
+        RootPart = { default = nil, check = checks.instance("BasePart") },
+        -- The material under its feet, "Air" when falling.
+        FloorMaterial = { default = "Air", check = checks.string },
+        -- Moves the follow camera's focus, in the root part's space.
+        CameraOffset = { default = Vector3.zero, check = checks.Vector3 },
+        BreakJointsOnDeath = { default = true, check = checks.boolean },
+        RequiresNeck = { default = true, check = checks.boolean },
+        EvaluateStateMachine = { default = true, check = checks.boolean },
+        NameDisplayDistance = { default = 100, check = checks.number },
+        HealthDisplayDistance = { default = 100, check = checks.number },
+        DisplayDistanceType = { default = "Viewer", check = checks.string }
+    },
+    signals = {
+        "Died", "HealthChanged", "Running", "Jumping", "FreeFalling", "StateChanged", "MoveToFinished",
+        "Touched", "Seated", "Climbing", "GettingUp", "PlatformStanding", "FallingDown", "Swimming"
+    },
+    init = function(self)
+        humanoids[self] = true
+        rawset(self, "_state", "Running")
+        rawset(self, "_enabled", {})
+    end,
+    propertyChanged = function(self, key: string)
+        local props = self._props
+        if key == "Health" then
+            if props.Health > props.MaxHealth then
+                props.Health = props.MaxHealth
+            end
+            fire(self, "HealthChanged", props.Health)
+            if props.Health <= 0 and not self._died then
+                rawset(self, "_died", true)
+                setState(self, "Dead")
+                fire(self, "Died")
+            end
+        elseif key == "Jump" and props.Jump and self._state == "Seated" then
+            -- Jumping out of a seat.
+            props.Sit = false
+        end
+    end,
+    methods = {
+        TakeDamage = function(self, amount: number)
+            checks.number(amount, "Humanoid:TakeDamage")
+            if self._parent != nil and self._parent:FindFirstChildOfClass("ForceField") != nil then return end
+            self.Health = math.max(self._props.Health - amount, 0)
+        end,
+
+        -- Walks to `position` (or to `part`, offset by `position` in its
+        -- space if given), firing MoveToFinished(reached) when it arrives
+        -- or after eight seconds.
+        MoveTo = function(self, position: any, part: any?)
+            checks.Vector3(position, "Humanoid:MoveTo")
+            self.WalkToPoint = position
+            self.WalkToPart = part
+            rawset(self, "_moveTime", 0)
+            rawset(self, "_moving", true)
+        end,
+
+        -- Walks in `direction` until told otherwise. With relativeToCamera,
+        -- forward (-Z) is the way the camera faces.
+        Move = function(self, direction: any, relativeToCamera: boolean?)
+            checks.Vector3(direction, "Humanoid:Move")
+            local d = direction
+            if relativeToCamera then
+                local camera = nil
+                local node = self._parent
+                while node != nil and camera == nil do
+                    if node:IsA("Workspace") then camera = node.CurrentCamera end
+                    node = node._parent
+                end
+                if camera != nil then
+                    local look = camera.CFrame.LookVector
+                    local yaw = math.atan2(-look.X, -look.Z)
+                    d = CFrame.Angles(0, yaw, 0):VectorToWorldSpace(d)
+                end
+            end
+            d = Vector3.new(d.X, 0, d.Z)
+            if d.Magnitude > 1 then d = d.Unit end
+            rawset(self, "_moving", false)
+            self.MoveDirection = d
+        end,
+
+        GetState = function(self): string
+            if self._props.Health <= 0 then return "Dead" end
+            return self._state ?? "Running"
+        end,
+
+        ChangeState = function(self, state: string)
+            checkState(state, "Humanoid:ChangeState")
+            if state == "Jumping" then
+                self.Jump = true
+            elseif state == "Dead" then
+                self.Health = 0
+            else
+                setState(self, state)
+            end
+        end,
+
+        SetStateEnabled = function(self, state: string, enabled: boolean)
+            checkState(state, "Humanoid:SetStateEnabled")
+            if enabled == false then
+                self._enabled[state] = false
+            else
+                self._enabled[state] = nil
+            end
+        end,
+
+        GetStateEnabled = function(self, state: string): boolean
+            checkState(state, "Humanoid:GetStateEnabled")
+            return self._enabled[state] != false
+        end,
+
+        -- The velocity it is walking at, without falling.
+        GetMoveVelocity = function(self)
+            return self._props.MoveDirection * self._props.WalkSpeed
+        end,
+
+        -- Puts a Tool in the character's hand: parents it to the model.
+        EquipTool = function(self, tool: any)
+            if self._parent != nil then
+                tool.Parent = self._parent
+                fire(tool, "Equipped")
+            end
+        end,
+
+        UnequipTools = function(self)
+            local model = self._parent
+            if model == nil then return end
+            for _, child in model:GetChildren() do
+                if child:IsA("Tool") then
+                    child.Parent = nil
+                    fire(child, "Unequipped")
+                end
+            end
+        end,
+
+        GetAccessories = function(self): {any}
+            local out = {}
+            if self._parent != nil then
+                for _, child in self._parent:GetChildren() do
+                    if child:IsA("Accessory") then table.insert(out, child) end
+                end
+            end
+            return out
+        end,
+
+        -- Roblox builds the rig from attachments; a Khione rig is built
+        -- with its joints, so there is nothing to do.
+        BuildRigFromAttachments = function(self) end
+    }
+})
+
+-- THE DEFAULT CHARACTER ------------------------------------------------------
+
+-- An R6-shaped character: a HumanoidRootPart, Torso, Head and four limbs
+-- held by Motor6Ds named as Roblox names them, so scripts that look for
+-- "Right Shoulder" find it. The limbs do not collide: the root hovers.
+function Character.build(name: string?): any
+    local model = Instance.new("Model", { Name = name ?? "Character" })
+    local origin = CFrame.new(0, 3, 0)
+    local function part(partName: string, size: any, offset: any, color: any, collide: boolean): any
+        return Instance.new("Part", {
+            Name = partName, Size = size, CFrame = origin * offset, Color = color,
+            Anchored = false, CanCollide = collide, Material = "SmoothPlastic", Parent = model
+        })
+    end
+    local skin = Color3.fromRGB(245, 205, 48)
+    local shirt = Color3.fromRGB(13, 105, 172)
+    local trousers = Color3.fromRGB(40, 127, 71)
+
+    local root = part("HumanoidRootPart", Vector3.new(2, 2, 1), CFrame.identity, shirt, true)
+    root.Transparency = 1
+    local torso = part("Torso", Vector3.new(2, 2, 1), CFrame.identity, shirt, true)
+    local head = part("Head", Vector3.new(2, 1, 1), CFrame.new(0, 1.5, 0), skin, true)
+    local leftArm = part("Left Arm", Vector3.new(1, 2, 1), CFrame.new(-1.5, 0, 0), skin, false)
+    local rightArm = part("Right Arm", Vector3.new(1, 2, 1), CFrame.new(1.5, 0, 0), skin, false)
+    local leftLeg = part("Left Leg", Vector3.new(1, 2, 1), CFrame.new(-0.5, -2, 0), trousers, false)
+    local rightLeg = part("Right Leg", Vector3.new(1, 2, 1), CFrame.new(0.5, -2, 0), trousers, false)
+    Instance.new("SpecialMesh", { MeshType = "Head", Scale = Vector3.new(1.25, 1.25, 1.25), Parent = head })
+
+    -- Joints pivot where a limb meets the torso: C0 in the torso, C1 in
+    -- the limb, both unrotated, so a Transform about X swings it.
+    local function joint(jointName: string, part0: any, part1: any, at: any)
+        Instance.new("Motor6D", {
+            Name = jointName, Part0 = part0, Part1 = part1,
+            C0 = at, C1 = part1.CFrame:ToObjectSpace(part0.CFrame * at),
+            Parent = jointName == "RootJoint" and root or torso
+        })
+    end
+    joint("RootJoint", root, torso, CFrame.identity)
+    joint("Neck", torso, head, CFrame.new(0, 1, 0))
+    joint("Left Shoulder", torso, leftArm, CFrame.new(-1.5, 0.5, 0))
+    joint("Right Shoulder", torso, rightArm, CFrame.new(1.5, 0.5, 0))
+    joint("Left Hip", torso, leftLeg, CFrame.new(-0.5, -1, 0))
+    joint("Right Hip", torso, rightLeg, CFrame.new(0.5, -1, 0))
+
+    local humanoid = Instance.new("Humanoid", { HipHeight = 2, RigType = "R6", Parent = model })
+    humanoid.RootPart = root
+    Instance.new("BodyColors", { Parent = model })
+    model.PrimaryPart = root
+    return model
+end
+
+-- THE CONTROLLER -------------------------------------------------------------
+
+-- Swings the limbs of an R6 or R15 rig as it walks. The swing axis is the
+-- character's right, expressed in each joint's C0 frame, so it works for
+-- Roblox rigs (whose shoulder C0s are turned) as well as Khione's own.
+local SWINGS = {
+    { "Left Shoulder", 1 }, { "Right Shoulder", -1 }, { "Left Hip", -1 }, { "Right Hip", 1 },
+    { "LeftShoulder", 1 }, { "RightShoulder", -1 }, { "LeftHip", -1 }, { "RightHip", 1 }
+}
+
+local function findJoints(model: any): {any}
+    local found = {}
+    for _, d in model:GetDescendants() do
+        if d:IsA("Motor6D") then
+            for _, swing in SWINGS do
+                if d.Name == swing[1] then
+                    table.insert(found, { joint = d, sign = swing[2] })
+                end
+            end
+        end
+    end
+    return found
+end
+
+local function animate(humanoid: any, model: any, speed: number, state: string, dt: number)
+    local joints = humanoid._joints
+    if joints == nil or humanoid._jointsFor != model._children then
+        joints = findJoints(model)
+        rawset(humanoid, "_joints", joints)
+        rawset(humanoid, "_jointsFor", model._children)
+    end
+    if #joints == 0 then return end
+    local phase = (humanoid._phase ?? 0) + dt * speed * 0.55
+    rawset(humanoid, "_phase", phase)
+    local amount = 0
+    if state == "Running" then
+        amount = math.min(speed / 16, 1) * 0.9 * math.sin(phase)
+    elseif state == "Jumping" or state == "Freefall" then
+        amount = 0.5
+    end
+    for _, entry in joints do
+        local joint = entry.joint
+        if not joint._destroyed then
+            local c0 = joint._props.C0
+            local axis = c0:VectorToObjectSpace(Vector3.new(1, 0, 0))
+            local angle = amount * entry.sign
+            if state == "Jumping" or state == "Freefall" then
+                -- Arms up, legs together.
+                angle = string.find(joint.Name, "Shoulder") and math.pi * 0.85 or 0
+                if string.find(joint.Name, "Right") then angle = -angle end
+                angle = -math.abs(angle)
+            end
+            joint.Transform = CFrame.fromAxisAngle(axis, angle)
+        end
+    end
+end
+
+local function breakJoints(model: any)
+    for _, d in model:GetDescendants() do
+        if d:IsA("JointInstance") or d:IsA("WeldConstraint") then d:Destroy() end
+    end
+end
+
+local function playerOf(model: any): any?
+    local node = model
+    while node != nil and not node:IsA("DataModel") do node = node._parent end
+    if node == nil then return nil end
+    local players = node:FindFirstChildOfClass("Players")
+    if players == nil then return nil end
+    for _, player in players:GetChildren() do
+        if player:IsA("Player") and player._props.Character == model then return player end
+    end
+    return nil
+end
+
+local function horizontal(v: any): any
+    return Vector3.new(v.X, 0, v.Z)
+end
+
+local function stepHumanoid(humanoid: any, workspace: any, dt: number)
+    local props = humanoid._props
+    local model = humanoid._parent
+    if model == nil then return end
+
+    -- Dead: count down to the respawn, and do nothing else.
+    if props.Health <= 0 then
+        if not humanoid._broken then
+            rawset(humanoid, "_broken", true)
+            setState(humanoid, "Dead")
+            if props.BreakJointsOnDeath then breakJoints(model) end
+            rawset(humanoid, "_deadTime", 0)
+        end
+        rawset(humanoid, "_deadTime", (humanoid._deadTime ?? 0) + dt)
+        local player = playerOf(model)
+        if player != nil and not humanoid._respawned then
+            local players = player._parent
+            if players._props.CharacterAutoLoads and humanoid._deadTime >= players._props.RespawnTime then
+                rawset(humanoid, "_respawned", true)
+                player:LoadCharacter()
+            end
+        end
+        return
+    end
+
+    local root = rootOf(humanoid)
+    if root == nil then
+        -- Its root fell out of the world or was destroyed: that kills it.
+        if humanoid._hadRoot then humanoid.Health = 0 end
+        return
+    end
+    rawset(humanoid, "_hadRoot", true)
+    if root._props.Anchored then return end
+    if props.RootPart != root then rawset(props, "RootPart", root) end
+
+    local rootProps = root._props
+    local position = rootProps.CFrame.Position
+    local velocity = rootProps.AssemblyLinearVelocity
+    local state = humanoid._state ?? "Running"
+
+    -- Fell out of the world.
+    if position.Y < (workspace._props.FallenPartsDestroyHeight ?? -500) then
+        humanoid.Health = 0
+        return
+    end
+
+    if props.PlatformStand then
+        setState(humanoid, "PlatformStanding")
+        return
+    end
+    if props.Sit then
+        setState(humanoid, "Seated")
+        return
+    elseif state == "Seated" then
+        setState(humanoid, "GettingUp")
+    end
+
+    -- The floor: a ray straight down, ignoring the character and anything
+    -- it could walk through.
+    local params = humanoid._rayParams
+    if params == nil or params.FilterDescendantsInstances[1] != model then
+        params = Physics.RaycastParams.new()
+        params.FilterDescendantsInstances = { model }
+        params.RespectCanCollide = true
+        rawset(humanoid, "_rayParams", params)
+    end
+    local reach = rootProps.Size.Y / 2 + props.HipHeight
+    local wasGrounded = state == "Running" or state == "Landed" or state == "GettingUp"
+    local hit = Physics.raycast(workspace, position, Vector3.new(0, -(reach + 2), 0), params)
+    local rising = state == "Jumping" and velocity.Y > 0
+    local slopeLimit = math.cos(math.rad(props.MaxSlopeAngle))
+    local grounded = hit != nil and not rising
+        and hit.Distance <= reach + (wasGrounded and 1.5 or 0.25)
+        and hit.Normal.Y >= slopeLimit
+
+    -- Where to walk: MoveTo's target, or MoveDirection.
+    local direction = props.MoveDirection
+    if humanoid._moving then
+        local target = props.WalkToPoint
+        if props.WalkToPart != nil then
+            target = props.WalkToPart._props.CFrame:PointToWorldSpace(props.WalkToPoint)
+        end
+        local toTarget = horizontal(target - position)
+        local moveTime = (humanoid._moveTime ?? 0) + dt
+        rawset(humanoid, "_moveTime", moveTime)
+        if toTarget.Magnitude < 1 then
+            rawset(humanoid, "_moving", false)
+            rawset(props, "MoveDirection", Vector3.zero)
+            direction = Vector3.zero
+            fire(humanoid, "MoveToFinished", true)
+        elseif moveTime > 8 then
+            rawset(humanoid, "_moving", false)
+            rawset(props, "MoveDirection", Vector3.zero)
+            direction = Vector3.zero
+            fire(humanoid, "MoveToFinished", false)
+        else
+            direction = toTarget.Unit
+            rawset(props, "MoveDirection", direction)
+        end
+    end
+    local walk = horizontal(direction)
+    if walk.Magnitude > 1 then walk = walk.Unit end
+    local desired = walk * props.WalkSpeed
+
+    local gravity = workspace._props.Gravity
+    local vy = velocity.Y
+    local carry = Vector3.zero
+    if grounded then
+        -- Hover at HipHeight: a spring, plus half a frame of gravity, which
+        -- is what the physics step's fall averages to over the frame.
+        local targetY = hit.Position.Y + reach
+        vy = math.clamp((targetY - position.Y) * 14, -40, 40) + gravity * dt * 0.5
+        -- Stand on what moves.
+        local floor = hit.Instance
+        if floor != nil and not floor._props.Anchored then
+            carry = horizontal(floor._props.AssemblyLinearVelocity)
+        end
+        rawset(props, "FloorMaterial", hit.Material)
+        if props.Jump and humanoid._enabled.Jumping != false then
+            rawset(props, "Jump", false)
+            vy = props.UseJumpPower and props.JumpPower or math.sqrt(2 * gravity * props.JumpHeight)
+            setState(humanoid, "Jumping")
+        else
+            if state == "Freefall" or state == "Jumping" then
+                setState(humanoid, "Landed")
+            else
+                setState(humanoid, "Running")
+            end
+            local speed = desired.Magnitude
+            if math.abs(speed - (humanoid._lastSpeed ?? -1)) > 0.01 then
+                rawset(humanoid, "_lastSpeed", speed)
+                fire(humanoid, "Running", speed)
+            end
+        end
+    else
+        rawset(props, "FloorMaterial", "Air")
+        if props.Jump and not wasGrounded then rawset(props, "Jump", false) end
+        if state != "Jumping" or vy <= 0 then setState(humanoid, "Freefall") end
+    end
+
+    root.AssemblyLinearVelocity = Vector3.new(desired.X + carry.X, vy, desired.Z + carry.Z)
+    root.AssemblyAngularVelocity = Vector3.zero
+
+    -- Face the way it walks, and stand up straight.
+    local look = rootProps.CFrame.LookVector
+    local yaw = math.atan2(-look.X, -look.Z)
+    if props.AutoRotate and walk.Magnitude > 0.05 then
+        local want = math.atan2(-walk.X, -walk.Z)
+        local diff = (want - yaw + math.pi) % (2 * math.pi) - math.pi
+        yaw += diff * math.min(1, dt * 16)
+    end
+    local upright = CFrame.new(position) * CFrame.Angles(0, yaw, 0)
+    local up = rootProps.CFrame.UpVector
+    if up.Y < 0.99999 or math.abs(math.atan2(-look.X, -look.Z) - yaw) > 1e-6 then
+        root.CFrame = upright
+    end
+
+    animate(humanoid, model, horizontal(velocity).Magnitude, humanoid._state, dt)
+end
+
+function Character.step(workspace: any, dt: number)
+    for humanoid, _ in humanoids do
+        if not humanoid._destroyed and humanoid._parent != nil and humanoid:IsDescendantOf(workspace) then
+            stepHumanoid(humanoid, workspace, dt)
+        end
+    end
+end
+
+Physics.addStepHook(Character.step)
+
+-- PLAYERS --------------------------------------------------------------------
+
+local function dataModelOf(node: any): any?
+    while node != nil and not node:IsA("DataModel") do node = node._parent end
+    return node
+end
+
+-- Where a character appears: on a SpawnLocation that is Enabled, chosen
+-- at random among them, else above the origin.
+local function spawnCFrame(workspace: any, model: any): any
+    local spawns = {}
+    for _, d in workspace:GetDescendants() do
+        if d:IsA("SpawnLocation") and d.Enabled then table.insert(spawns, d) end
+    end
+    local humanoid = model:FindFirstChildOfClass("Humanoid")
+    local root = humanoid != nil and rootOf(humanoid) or nil
+    local height = (root != nil and root.Size.Y / 2 or 1) + (humanoid != nil and humanoid.HipHeight or 2) + 0.5
+    if #spawns == 0 then return CFrame.new(0, 5 + height, 0) end
+    local spawn = spawns[math.random(1, #spawns)]
+    local top = spawn.CFrame * CFrame.new(0, spawn.Size.Y / 2, 0)
+    return CFrame.new(top.Position + Vector3.new(0, height, 0))
+end
+
+Instance.defineClass({
+    name = "Player",
+    super = "Instance",
+    properties = {
+        DisplayName = { default = "Player", check = checks.string },
+        UserId = { default = 1, check = checks.number },
+        Character = { default = nil, check = checks.instance("Model") },
+        CameraMinZoomDistance = { default = 0.5, check = checks.number },
+        CameraMaxZoomDistance = { default = 400, check = checks.number },
+        CameraMode = { default = "Classic", check = checks.string },
+        -- "Scriptable" turns off the default WASD controls.
+        DevComputerMovementMode = { default = "UserChoice", check = checks.string },
+        Team = { default = nil, check = checks.instance("Team") },
+        Neutral = { default = true, check = checks.boolean },
+        AutoJumpEnabled = { default = true, check = checks.boolean },
+        RespawnLocation = { default = nil, check = checks.instance("SpawnLocation") }
+    },
+    derived = {
+        -- The game's PlayerGui: Khione's screen is the one player's.
+        PlayerGui = {
+            get = function(self)
+                local game = dataModelOf(self)
+                return game != nil and game:FindFirstChildOfClass("PlayerGui") or nil
+            end
+        }
+    },
+    signals = { "CharacterAdded", "CharacterRemoving", "CharacterAppearanceLoaded", "Chatted", "Idled" },
+    methods = {
+        -- Replaces the character with a new one at a SpawnLocation: a copy
+        -- of StarterPlayer.StarterCharacter if there is one, else the
+        -- default rig, with StarterPlayer's speeds.
+        LoadCharacter = function(self)
+            local game = dataModelOf(self)
+            if game == nil then error("Player:LoadCharacter needs the Player to be in a game") end
+            local workspace = game:FindFirstChildOfClass("Workspace")
+
+            local old = self._props.Character
+            if old != nil then
+                fire(self, "CharacterRemoving", old)
+                old:Destroy()
+            end
+
+            local starter = game:FindFirstChildOfClass("StarterPlayer")
+            local template = starter != nil and starter:FindFirstChild("StarterCharacter") or nil
+            local model = template != nil and template:Clone() or Character.build()
+            model.Name = self.Name
+            local humanoid = model:FindFirstChildOfClass("Humanoid")
+            if humanoid == nil then
+                humanoid = Instance.new("Humanoid", { Parent = model })
+            end
+            if starter != nil then
+                humanoid.WalkSpeed = starter.CharacterWalkSpeed
+                humanoid.JumpPower = starter.CharacterJumpPower
+                humanoid.JumpHeight = starter.CharacterJumpHeight
+            end
+            humanoid.DisplayName = self.DisplayName
+
+            local spawnAt = self._props.RespawnLocation != nil
+                and CFrame.new((self._props.RespawnLocation.CFrame * CFrame.new(0, self._props.RespawnLocation.Size.Y / 2 + 3.5, 0)).Position)
+                or spawnCFrame(workspace, model)
+            model:PivotTo(spawnAt)
+            model.Parent = workspace
+            self.Character = model
+
+            local camera = workspace.CurrentCamera
+            if camera != nil then
+                camera.CameraSubject = humanoid
+                camera.CameraType = "Custom"
+            end
+            fire(self, "CharacterAdded", model)
+            fire(self, "CharacterAppearanceLoaded", model)
+            return model
+        end,
+
+        -- How far the character's root is from a point, or 0 without one.
+        DistanceFromCharacter = function(self, point: any): number
+            local model = self._props.Character
+            if model == nil then return 0 end
+            local humanoid = model:FindFirstChildOfClass("Humanoid")
+            local root = humanoid != nil and rootOf(humanoid) or nil
+            if root == nil then return 0 end
+            return (root.Position - point).Magnitude
+        end,
+
+        -- Leaves the game: the character goes, and the window closes if
+        -- this is a Game.
+        Kick = function(self, message: string?)
+            if message != nil then print("khione: kicked: " .. message) end
+            local game = dataModelOf(self)
+            if self._props.Character != nil then self._props.Character:Destroy() end
+            if game != nil and game.Close != nil then pcall(function() game:Close() end) end
+        end
+    }
+})
+
+Instance.defineClass({
+    name = "Players",
+    super = "Instance",
+    properties = {
+        MaxPlayers = { default = 1, check = checks.number },
+        CharacterAutoLoads = { default = true, check = checks.boolean },
+        RespawnTime = { default = 5, check = checks.number }
+    },
+    -- The one player exists as soon as the service does.
+    init = function(self)
+        Instance.new("Player", { Name = "Player", Parent = self })
+    end,
+    derived = {
+        LocalPlayer = {
+            get = function(self) return self:FindFirstChildOfClass("Player") end
+        }
+    },
+    methods = {
+        GetPlayers = function(self): {any}
+            local out = {}
+            for _, child in self:GetChildren() do
+                if child:IsA("Player") then table.insert(out, child) end
+            end
+            return out
+        end,
+        GetPlayerFromCharacter = function(self, model: any): any?
+            for _, child in self:GetChildren() do
+                if child:IsA("Player") and child._props.Character == model then return child end
+            end
+            return nil
+        end,
+        GetPlayerByUserId = function(self, id: number): any?
+            for _, child in self:GetChildren() do
+                if child:IsA("Player") and child._props.UserId == id then return child end
+            end
+            return nil
+        end
+    },
+    signals = { "PlayerAdded", "PlayerRemoving" }
+})
+
+-- CONTROLS AND CAMERA --------------------------------------------------------
+
+local MOVE_KEYS = {
+    w = Vector3.new(0, 0, -1), arrowup = Vector3.new(0, 0, -1),
+    s = Vector3.new(0, 0, 1), arrowdown = Vector3.new(0, 0, 1),
+    a = Vector3.new(-1, 0, 0), arrowleft = Vector3.new(-1, 0, 0),
+    d = Vector3.new(1, 0, 0), arrowright = Vector3.new(1, 0, 0)
+}
+
+local function localCharacter(game: any): (any?, any?)
+    local players = game:FindFirstChildOfClass("Players")
+    if players == nil then return nil, nil end
+    local player = players.LocalPlayer
+    if player == nil then return nil, nil end
+    local model = player._props.Character
+    if model == nil or model._parent == nil then return player, nil end
+    return player, model:FindFirstChildOfClass("Humanoid")
+end
+
+-- The camera's orbit, kept on the camera.
+local function orbitOf(camera: any): {any}
+    local orbit = camera._orbit
+    if orbit == nil then
+        local look = camera._props.CFrame.LookVector
+        orbit = { yaw = math.atan2(-look.X, -look.Z), pitch = -0.35, zoom = 12.5, turning = false }
+        rawset(camera, "_orbit", orbit)
+    end
+    return orbit
+end
+
+-- One frame of the default controls: WASD and the arrows walk the local
+-- character relative to the camera, Space jumps, right-drag turns the
+-- camera and the wheel zooms it. Events the GUI consumed are left alone.
+function Character.input(game: any, events: {any}, consumed: {any}, input: any)
+    local player, humanoid = localCharacter(game)
+    local workspace = game:FindFirstChildOfClass("Workspace")
+    local camera = workspace != nil and workspace.CurrentCamera or nil
+
+    if camera != nil and camera._props.CameraType == "Custom" and camera._props.CameraSubject != nil then
+        local orbit = orbitOf(camera)
+        for _, event in events do
+            if not consumed[event] then
+                local kind = event.kind
+                if kind == "mousedown" and event.button == "right" then
+                    orbit.turning = true
+                    orbit.lastX, orbit.lastY = event.x, event.y
+                elseif kind == "mouseup" and event.button == "right" then
+                    orbit.turning = false
+                elseif kind == "mousemove" and orbit.turning then
+                    local dx, dy = event.x - (orbit.lastX ?? event.x), event.y - (orbit.lastY ?? event.y)
+                    orbit.lastX, orbit.lastY = event.x, event.y
+                    orbit.yaw -= dx * 0.008
+                    orbit.pitch = math.clamp(orbit.pitch - dy * 0.008, -1.4, 1.4)
+                elseif kind == "scroll" then
+                    local step = event.unit == "pixels" and event.dy / 40 or event.dy
+                    orbit.zoom = orbit.zoom * (1 - step * 0.12)
+                end
+            end
+            if event.kind == "blur" then orbit.turning = false end
+        end
+    end
+
+    if humanoid == nil or player._props.DevComputerMovementMode == "Scriptable" then return end
+    if humanoid._moving then return end
+
+    local move = Vector3.zero
+    for key, direction in MOVE_KEYS do
+        if input:IsKeyDown(key) then move += direction end
+    end
+    if move.Magnitude > 0 then move = move.Unit end
+    local wasMoving = humanoid._keyboardMoving
+    if move.Magnitude > 0 or wasMoving then
+        humanoid:Move(move, true)
+        rawset(humanoid, "_keyboardMoving", move.Magnitude > 0)
+    end
+    if input:IsKeyDown("space") then humanoid.Jump = true end
+end
+
+-- Puts a "Custom" camera behind its CameraSubject: orbiting the head at
+-- the zoom distance, pulled in front of anything between.
+function Character.camera(game: any)
+    local workspace = game:FindFirstChildOfClass("Workspace")
+    local camera = workspace != nil and workspace.CurrentCamera or nil
+    if camera == nil or camera._props.CameraType != "Custom" then return end
+    local subject = camera._props.CameraSubject
+    if subject == nil or subject._destroyed then return end
+
+    local focusPart, offset, model = nil, Vector3.zero, nil
+    if subject:IsA("Humanoid") then
+        focusPart = rootOf(subject)
+        model = subject._parent
+        offset = Vector3.new(0, 1.5, 0) + subject._props.CameraOffset
+        -- Dead and fallen apart: watch the head.
+        if subject._props.Health <= 0 and model != nil then
+            local head = model:FindFirstChild("Head")
+            if head != nil then focusPart, offset = head, Vector3.zero end
+        end
+    elseif subject:IsA("BasePart") then
+        focusPart = subject
+    end
+    if focusPart == nil or focusPart._destroyed then return end
+
+    local orbit = orbitOf(camera)
+    local player = nil
+    local players = game:FindFirstChildOfClass("Players")
+    if players != nil then player = players.LocalPlayer end
+    local minZoom = player != nil and player._props.CameraMinZoomDistance or 0.5
+    local maxZoom = player != nil and player._props.CameraMaxZoomDistance or 400
+    orbit.zoom = math.clamp(orbit.zoom, minZoom, math.max(maxZoom, minZoom))
+
+    local focus = focusPart._props.CFrame.Position + offset
+    local back = Vector3.new(
+        math.sin(orbit.yaw) * math.cos(orbit.pitch),
+        -math.sin(orbit.pitch),
+        math.cos(orbit.yaw) * math.cos(orbit.pitch))
+    local distance = orbit.zoom
+
+    -- Pull in front of walls between the head and the camera.
+    local params = Physics.RaycastParams.new()
+    params.FilterDescendantsInstances = { model ?? focusPart }
+    params.RespectCanCollide = true
+    local hit = Physics.raycast(workspace, focus, back * distance, params)
+    if hit != nil then distance = math.max(hit.Distance - 0.5, 0.5) end
+
+    local eye = focus + back * distance
+    camera.CFrame = CFrame.lookAt(eye, focus)
+    camera.Focus = CFrame.new(focus)
+end
+
+-- Turns the camera to look the way `look` points, for scripts that want
+-- the follow camera to face somewhere.
+function Character.faceCamera(camera: any, look: any)
+    local orbit = orbitOf(camera)
+    orbit.yaw = math.atan2(-look.X, -look.Z)
+end
+
+return table.freeze(Character)

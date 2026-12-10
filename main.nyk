@@ -63,6 +63,7 @@ local Tween = require("@pkg/janis/khione/engine/tween")
 local BrickColor = require("@pkg/janis/khione/engine/brickcolor")
 local PhysicalProperties = require("@pkg/janis/khione/engine/physicalproperties")
 local Materials = require("@pkg/janis/khione/engine/materials")
+local Character = require("@pkg/janis/khione/engine/character")
 
 -- Registers Part, Camera, Lighting, Workspace, DataModel and the services.
 require("@pkg/janis/khione/engine/classes")
@@ -214,6 +215,9 @@ step = function(game: {any}, events: {any}, dt: number, read: boolean?)
     -- button's, and UserInputService reports it as gameProcessedEvent.
     local consumed = Gui.input(game._playerGui, events)
     input:Step(events, consumed)
+    -- The default controls: WASD walks the LocalPlayer's character, the
+    -- right mouse button and the wheel turn and zoom the follow camera.
+    Character.input(game, events, consumed, input)
     run:Step(dt)
 
     -- Tweens and Debris first: they are scheduled changes, and a script
@@ -256,6 +260,9 @@ step = function(game: {any}, events: {any}, dt: number, read: boolean?)
         end
     end
     Instance.fire(run, "PostSimulation", dt)
+
+    -- The follow camera, after the character moved and before the draw.
+    Character.camera(game)
 
     local presented, pixels, pixelWidth, pixelHeight = true, nil, 0, 0
 

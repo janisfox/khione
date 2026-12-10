@@ -963,6 +963,7 @@ Instance.defineClass({
 require("@pkg/janis/khione/engine/joints")
 require("@pkg/janis/khione/engine/environment")
 require("@pkg/janis/khione/engine/misc")
+require("@pkg/janis/khione/engine/character")
 
 return table.freeze({
     MIN_EXTENT = MIN_EXTENT

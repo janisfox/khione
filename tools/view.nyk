@@ -4,11 +4,13 @@
 --     neyuki run tools/view.nyk level.rbxl
 --     neyuki run tools/view.nyk car.rbxm
 --     neyuki run tools/view.nyk level.rbxlx --shot view.png.base64
+--     neyuki run tools/view.nyk level.rbxl --play
 --
 -- A place brings its own camera, lighting and GUI; a model is dropped on a
 -- floor under a sky. Drag to orbit, scroll or W/S to zoom, A/D to turn,
--- Escape to quit. What did not come across is
--- printed when it loads.
+-- Escape to quit. With --play a character spawns instead, at the place's
+-- SpawnLocation: WASD to walk, Space to jump, right-drag and the wheel for
+-- the camera. What did not come across is printed when it loads.
 
 local khione = require("@pkg/janis/khione/main")
 
@@ -20,18 +22,21 @@ local Color3 = khione.Color3
 local arguments = os.args()
 local path = nil
 local shotPath = nil
+local play = false
 local i = 1
 while i <= #arguments do
     if arguments[i] == "--shot" then
         shotPath = arguments[i + 1] ?? "view.png.base64"
         i += 1
+    elseif arguments[i] == "--play" then
+        play = true
     elseif path == nil then
         path = arguments[i]
     end
     i += 1
 end
 if path == nil then
-    print("usage: neyuki run tools/view.nyk <file.rbxl|.rbxlx|.rbxm|.rbxmx> [--shot out.png.base64]")
+    print("usage: neyuki run tools/view.nyk <file.rbxl|.rbxlx|.rbxm|.rbxmx> [--play] [--shot out.png.base64]")
     os.exit(1)
 end
 
@@ -82,7 +87,7 @@ local dragging = false
 input.InputBegan:Connect(function(event, processed)
     if event.UserInputType == "Keyboard" then
         if event.KeyCode == "escape" then game:Close() end
-    elseif event.UserInputType == "MouseButton1" and not processed then
+    elseif event.UserInputType == "MouseButton1" and not processed and not play then
         dragging = true
     end
 end)
@@ -98,7 +103,12 @@ input.InputChanged:Connect(function(event, processed)
     end
 end)
 
+if play then
+    game:GetService("Players").LocalPlayer:LoadCharacter()
+end
+
 game.RunService.PreRender:Connect(function(dt: number)
+    if play then return end
     local turn, zoom = 0, 0
     if input:IsKeyDown("a") then turn += 1 end
     if input:IsKeyDown("d") then turn -= 1 end
