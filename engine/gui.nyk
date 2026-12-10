@@ -52,12 +52,33 @@ local Vector2 = require("@pkg/janis/khione/engine/vector2")
 local Vector3 = require("@pkg/janis/khione/engine/vector3")
 local Color3 = require("@pkg/janis/khione/engine/color3")
 local UDims = require("@pkg/janis/khione/engine/udim")
+local Sequences = require("@pkg/janis/khione/engine/sequence")
 
 local UDim = UDims.UDim
 local UDim2 = UDims.UDim2
 local checks = Instance.checks
 
 local Gui = {}
+
+-- Text measurement, through @nyk/ui when it is there: it needs no window,
+-- only the font. Without it (a build with no ui) text is estimated, which
+-- keeps layout working in a headless tool.
+local uiOk, uiModule = pcall(require, "@pkg/nyk/ui")
+
+function Gui.measure(text: string, props: any, maxWidth: number?, size: number?): (number, number)
+    local textSize = size ?? props.TextSize ?? 14
+    if text == "" then return 0, textSize * (props.LineHeight ?? 1) end
+    local options = { size = textSize, font = props.Font, lineHeight = props.LineHeight }
+    if props.TextWrapped and maxWidth != nil and maxWidth > 0 then
+        options.maxWidth = maxWidth
+        options.overflow = "wrap"
+    end
+    if uiOk then
+        local ok, w, h = pcall(uiModule.measureText, text, options)
+        if ok then return w, h end
+    end
+    return #text * textSize * 0.5, textSize * (props.LineHeight ?? 1) * 1.36
+end
 
 -- CHECKS ------------------------------------------------------------------
 
@@ -156,7 +177,14 @@ Instance.defineClass({
         -- unparenting it.
         Enabled = { default = true, check = checks.boolean },
         -- Higher draws later, on top.
-        DisplayOrder = { default = 0, check = checkInteger }
+        DisplayOrder = { default = 0, check = checkInteger },
+        -- Accepted for compatibility: there is no top bar to inset from,
+        -- and one player who never respawns.
+        IgnoreGuiInset = { default = false, check = checks.boolean },
+        ResetOnSpawn = { default = true, check = checks.boolean },
+        ZIndexBehavior = { default = "Sibling", check = checks.enum({ "Sibling", "Global" }) },
+        ClipToDeviceSafeArea = { default = true, check = checks.boolean },
+        ScreenInsets = { default = "CoreUISafeInsets", check = checks.string }
     }
 })
 
@@ -191,10 +219,23 @@ Instance.defineClass({
         Active = { default = false, check = checks.boolean },
 
         -- Lower comes first in a UIListLayout. Ties keep child order.
-        LayoutOrder = { default = 0, check = checkInteger }
+        LayoutOrder = { default = 0, check = checkInteger },
+
+        -- Grows the box to fit its text, or its laid-out children.
+        AutomaticSize = { default = "None", check = checks.enum({ "None", "X", "Y", "XY" }) },
+        -- What the Scale of Size is a fraction of: RelativeXX makes both
+        -- axes fractions of the parent's width, which keeps a box square.
+        SizeConstraint = { default = "RelativeXY", check = checks.enum({ "RelativeXY", "RelativeXX", "RelativeYY" }) },
+        -- A border inside the box. 0 by default here (Roblox's is 1), so a
+        -- box is a box until asked otherwise; imported places set it.
+        BorderSizePixel = { default = 0, check = checks.range(0, 1000) },
+        BorderColor3 = { default = Color3.fromRGB(27, 42, 53), check = checks.Color3 },
+        Selectable = { default = false, check = checks.boolean },
+        Interactable = { default = true, check = checks.boolean }
     },
     derived = ABSOLUTE,
-    signals = { "MouseEnter", "MouseLeave" }
+    signals = { "MouseEnter", "MouseLeave", "MouseMoved", "MouseWheelForward", "MouseWheelBackward",
+        "InputBegan", "InputEnded", "InputChanged" }
 })
 
 Instance.defineClass({ name = "Frame", super = "GuiObject" })
@@ -220,7 +261,16 @@ local function textProperties(default: string)
         TextStrokeTransparency = { default = 1, check = checks.range(0, 1) },
         -- A multiple of TextSize.
         LineHeight = { default = 1, check = checks.range(0.5, 4) },
-        Font = { default = nil, check = checkFont }
+        Font = { default = nil, check = checkFont },
+        -- The largest TextSize whose text fits the box, within a
+        -- UITextSizeConstraint if there is one.
+        TextScaled = { default = false, check = checks.boolean },
+        -- Markup tags (<b>, <font color=...> and so on) are taken out and
+        -- the text drawn plain; ContentText is what is left.
+        RichText = { default = false, check = checks.boolean },
+        -- Roblox's font, by name, accepted and stored; text is drawn in
+        -- Font (a ui font) or the bundled Noto Sans.
+        FontFace = { default = "SourceSans", check = function(value) return value end }
     }
 end
 
@@ -241,10 +291,41 @@ local function imageProperties()
     }
 end
 
+local ENTITIES = { lt = "<", gt = ">", amp = "&", quot = "\"", apos = "'" }
+
+-- The text as drawn: with RichText, the markup taken out.
+function Gui.contentText(props: any): string
+    local text = props.Text
+    if not props.RichText then return text end
+    text = string.gsub(text, "<br%s*/?>", "\n")
+    text = string.gsub(text, "<[^<>]*>", "")
+    text = string.gsub(text, "&(%a+);", function(name) return ENTITIES[name] end)
+    return text
+end
+
+-- The size the text takes, in pixels, at its TextSize (wrapped to the box
+-- when TextWrapped), as Roblox's TextBounds.
+local TEXT_DERIVED = {
+    TextBounds = {
+        get = function(self)
+            local w, h = Gui.measure(self._props.Text, self._props, self._absW)
+            return Vector2.new(w, h)
+        end
+    },
+    TextFits = {
+        get = function(self)
+            local w, h = Gui.measure(self._props.Text, self._props, self._absW)
+            return w <= (self._absW ?? 0) + 0.5 and h <= (self._absH ?? 0) + 0.5
+        end
+    },
+    ContentText = { get = function(self) return Gui.contentText(self._props) end }
+}
+
 Instance.defineClass({
     name = "TextLabel",
     super = "GuiObject",
-    properties = textProperties("Label")
+    properties = textProperties("Label"),
+    derived = TEXT_DERIVED
 })
 
 Instance.defineClass({
@@ -275,7 +356,8 @@ Instance.defineClass({
 Instance.defineClass({
     name = "TextButton",
     super = "GuiButton",
-    properties = textProperties("Button")
+    properties = textProperties("Button"),
+    derived = TEXT_DERIVED
 })
 
 Instance.defineClass({
@@ -350,6 +432,255 @@ Instance.defineClass({
     }
 })
 
+-- Arranges its siblings in a grid of equal cells: CellSize replaces their
+-- Size, as in Roblox.
+Instance.defineClass({
+    name = "UIGridLayout",
+    super = "UILayout",
+    properties = {
+        CellSize = { default = UDim2.fromOffset(100, 100), check = checkUDim2 },
+        CellPadding = { default = UDim2.fromOffset(5, 5), check = checkUDim2 },
+        FillDirection = { default = "Horizontal", check = checks.enum({ "Vertical", "Horizontal" }) },
+        -- Cells per row (or column) at most; 0 for as many as fit.
+        FillDirectionMaxCells = { default = 0, check = checkInteger },
+        SortOrder = { default = "LayoutOrder", check = checks.enum({ "LayoutOrder", "Name" }) },
+        StartCorner = { default = "TopLeft", check = checks.enum({ "TopLeft", "TopRight", "BottomLeft", "BottomRight" }) },
+        HorizontalAlignment = { default = "Left", check = checks.enum({ "Left", "Center", "Right" }) },
+        VerticalAlignment = { default = "Top", check = checks.enum({ "Top", "Center", "Bottom" }) }
+    },
+    derived = {
+        AbsoluteContentSize = {
+            get = function(self) return Vector2.new(self._contentW ?? 0, self._contentH ?? 0) end
+        },
+        AbsoluteCellSize = {
+            get = function(self) return Vector2.new(self._cellW ?? 0, self._cellH ?? 0) end
+        },
+        AbsoluteCellCount = {
+            get = function(self) return Vector2.new(self._cols ?? 0, self._rows ?? 0) end
+        }
+    }
+})
+
+-- Scales its parent, and everything in it, about the parent's anchor.
+Instance.defineClass({
+    name = "UIScale",
+    super = "UIComponent",
+    properties = { Scale = { default = 1, check = checks.range(0, 100) } }
+})
+
+-- Keeps its parent's box at one width-to-height ratio.
+Instance.defineClass({
+    name = "UIAspectRatioConstraint",
+    super = "UIComponent",
+    properties = {
+        AspectRatio = { default = 1, check = checks.range(0.001, 1000) },
+        -- FitWithinMaxSize shrinks the box to the ratio inside its size;
+        -- ScaleWithParentSize keeps DominantAxis and derives the other.
+        AspectType = { default = "FitWithinMaxSize", check = checks.enum({ "FitWithinMaxSize", "ScaleWithParentSize" }) },
+        DominantAxis = { default = "Width", check = checks.enum({ "Width", "Height" }) }
+    }
+})
+
+-- Clamps its parent's box, in pixels.
+Instance.defineClass({
+    name = "UISizeConstraint",
+    super = "UIComponent",
+    properties = {
+        MinSize = { default = Vector2.zero, check = checkVector2 },
+        MaxSize = { default = Vector2.new(math.huge, math.huge), check = checkVector2 }
+    }
+})
+
+-- Bounds TextScaled.
+Instance.defineClass({
+    name = "UITextSizeConstraint",
+    super = "UIComponent",
+    properties = {
+        MinTextSize = { default = 1, check = checks.range(1, 100) },
+        MaxTextSize = { default = 100, check = checks.range(1, 1000) }
+    }
+})
+
+-- A gradient over its parent's background. Drawn from the first colour to
+-- the last at Rotation degrees; middle keypoints are blended in.
+Instance.defineClass({
+    name = "UIGradient",
+    super = "UIComponent",
+    properties = {
+        Color = {
+            default = Sequences.ColorSequence.new(Color3.white),
+            check = function(value, where)
+                if not Sequences.ColorSequence.is(value) then error(where .. " expects a ColorSequence") end
+                return value
+            end
+        },
+        Transparency = {
+            default = Sequences.NumberSequence.new(0),
+            check = function(value, where)
+                if not Sequences.NumberSequence.is(value) then error(where .. " expects a NumberSequence") end
+                return value
+            end
+        },
+        Rotation = { default = 0, check = checks.number },
+        Offset = { default = Vector2.zero, check = checkVector2 },
+        Enabled = { default = true, check = checks.boolean }
+    }
+})
+
+-- A text field. Click it (or CaptureFocus) to type; Enter or a click
+-- elsewhere releases it, firing FocusLost(enterPressed).
+local textBoxProperties = textProperties("")
+textBoxProperties.Active = { default = true, check = checks.boolean }
+textBoxProperties.PlaceholderText = { default = "", check = checks.string }
+textBoxProperties.PlaceholderColor3 = { default = Color3.fromRGB(178, 178, 178), check = checks.Color3 }
+textBoxProperties.ClearTextOnFocus = { default = true, check = checks.boolean }
+textBoxProperties.MultiLine = { default = false, check = checks.boolean }
+textBoxProperties.TextEditable = { default = true, check = checks.boolean }
+-- The byte position of the caret, from 1; -1 when not focused.
+textBoxProperties.CursorPosition = { default = -1, check = checkInteger }
+-- The other end of the selection, or -1 for none.
+textBoxProperties.SelectionStart = { default = -1, check = checkInteger }
+
+local focus = { box = nil }
+
+local function releaseFocus(box: any, enterPressed: boolean, cause: any?)
+    if focus.box != box then return end
+    focus.box = nil
+    box.CursorPosition = -1
+    box.SelectionStart = -1
+    Instance.fire(box, "FocusLost", enterPressed, cause)
+end
+
+local function captureFocus(box: any)
+    if focus.box == box then return end
+    if focus.box != nil then releaseFocus(focus.box, false) end
+    focus.box = box
+    if box._props.ClearTextOnFocus and box._props.TextEditable then box.Text = "" end
+    box.CursorPosition = #box._props.Text + 1
+    box.SelectionStart = -1
+    rawset(box, "_blink", os.clock())
+    Instance.fire(box, "Focused")
+end
+
+Instance.defineClass({
+    name = "TextBox",
+    super = "GuiObject",
+    properties = textBoxProperties,
+    derived = TEXT_DERIVED,
+    signals = { "Focused", "FocusLost", "ReturnPressedFromOnScreenKeyboard" },
+    methods = {
+        CaptureFocus = function(self) captureFocus(self) end,
+        ReleaseFocus = function(self, submitted: boolean?) releaseFocus(self, submitted == true) end,
+        IsFocused = function(self): boolean return focus.box == self end
+    }
+})
+
+function Gui.focusedTextBox(): any?
+    local box = focus.box
+    if box != nil and (box._destroyed or box._parent == nil) then
+        focus.box = nil
+        return nil
+    end
+    return box
+end
+
+-- A box that scrolls: its children are laid out on a canvas of CanvasSize,
+-- shifted by CanvasPosition, and clipped to the box. The mouse wheel over
+-- it scrolls it.
+Instance.defineClass({
+    name = "ScrollingFrame",
+    super = "GuiObject",
+    properties = {
+        CanvasSize = { default = UDim2.new(0, 0, 2, 0), check = checkUDim2 },
+        CanvasPosition = { default = Vector2.zero, check = checkVector2 },
+        ScrollBarThickness = { default = 12, check = checks.range(0, 100) },
+        ScrollBarImageColor3 = { default = Color3.fromRGB(0, 0, 0), check = checks.Color3 },
+        ScrollBarImageTransparency = { default = 0.5, check = checks.range(0, 1) },
+        ScrollingDirection = { default = "XY", check = checks.enum({ "X", "Y", "XY" }) },
+        ScrollingEnabled = { default = true, check = checks.boolean },
+        -- Grows the canvas to fit what is on it.
+        AutomaticCanvasSize = { default = "None", check = checks.enum({ "None", "X", "Y", "XY" }) },
+        ClipsDescendants = { default = true, check = checks.boolean },
+        -- Pixels per wheel line.
+        ScrollingSpeed = { default = 40, check = checks.range(1, 1000) }
+    },
+    derived = {
+        AbsoluteCanvasSize = {
+            get = function(self) return Vector2.new(self._canvasW ?? 0, self._canvasH ?? 0) end
+        },
+        AbsoluteWindowSize = {
+            get = function(self) return Vector2.new(self._absW ?? 0, self._absH ?? 0) end
+        }
+    }
+})
+
+-- Fades a whole subtree: GroupTransparency applies to everything in it.
+-- Each object is faded on its own rather than the group composited first,
+-- so overlapping children show each other through.
+Instance.defineClass({
+    name = "CanvasGroup",
+    super = "GuiObject",
+    properties = {
+        GroupTransparency = { default = 0, check = checks.range(0, 1) },
+        GroupColor3 = { default = Color3.white, check = checks.Color3 }
+    }
+})
+
+-- Stored for compatibility; drawn as a plain frame.
+Instance.defineClass({
+    name = "ViewportFrame",
+    super = "GuiObject",
+    properties = {
+        CurrentCamera = { default = nil, check = function(value) return value end },
+        Ambient = { default = Color3.fromRGB(200, 200, 200), check = checks.Color3 },
+        LightColor = { default = Color3.fromRGB(140, 140, 140), check = checks.Color3 },
+        ImageColor3 = { default = Color3.white, check = checks.Color3 },
+        ImageTransparency = { default = 0, check = checks.range(0, 1) }
+    }
+})
+
+-- Interface that hangs in the world, over a part or an attachment, facing
+-- the camera. Size's Scale is in studs (so it shrinks with distance) and
+-- its Offset in pixels (so it does not).
+Instance.defineClass({
+    name = "BillboardGui",
+    super = "GuiBase2d",
+    properties = {
+        Enabled = { default = true, check = checks.boolean },
+        -- The part or attachment it hangs on; its parent when nil.
+        Adornee = { default = nil, check = function(value) return value end },
+        Size = { default = UDim2.fromOffset(0, 0), check = checkUDim2 },
+        StudsOffset = { default = Vector3.zero, check = checks.Vector3 },
+        StudsOffsetWorldSpace = { default = Vector3.zero, check = checks.Vector3 },
+        -- Shifts the box by fractions of its own size.
+        SizeOffset = { default = Vector2.zero, check = checkVector2 },
+        AlwaysOnTop = { default = false, check = checks.boolean },
+        MaxDistance = { default = math.huge, check = checks.number },
+        LightInfluence = { default = 1, check = checks.number },
+        ClipsDescendants = { default = false, check = checks.boolean },
+        Active = { default = false, check = checks.boolean },
+        DisplayOrder = { default = 0, check = checkInteger }
+    }
+})
+
+-- Interface on a part's face. Stored for compatibility and imports; not
+-- drawn, since the GPU layer cannot render into a texture.
+Instance.defineClass({
+    name = "SurfaceGui",
+    super = "GuiBase2d",
+    properties = {
+        Enabled = { default = true, check = checks.boolean },
+        Adornee = { default = nil, check = function(value) return value end },
+        Face = { default = "Front", check = checks.string },
+        CanvasSize = { default = Vector2.new(800, 600), check = checkVector2 },
+        SizingMode = { default = "FixedSize", check = checks.string },
+        PixelsPerStud = { default = 50, check = checks.number },
+        AlwaysOnTop = { default = false, check = checks.boolean },
+        LightInfluence = { default = 1, check = checks.number },
+        ClipsDescendants = { default = true, check = checks.boolean }
+    }
+})
+
 -- LAYOUT ------------------------------------------------------------------
 --
 -- One pass over the tree produces the draw list: an array of entries in
@@ -361,42 +692,44 @@ Instance.defineClass({
 -- about its centre onto its parent's transform, which is how a rotated
 -- panel takes its children with it.
 
--- The first UIComponent of each kind among an object's children. Children
+-- The UIComponents among an object's children, first of each kind. Children
 -- are few, so a scan beats keeping an index in step with reparenting.
-local function modifiers(node: any): (any, any, any)
-    local corner, stroke, padding = nil, nil, nil
+local MODIFIER_KEYS = {
+    UICorner = "corner", UIStroke = "stroke", UIPadding = "padding", UIScale = "scale",
+    UIAspectRatioConstraint = "aspect", UISizeConstraint = "size",
+    UITextSizeConstraint = "textSize", UIGradient = "gradient",
+    UIListLayout = "layout", UIGridLayout = "layout"
+}
+
+local function modifiers(node: any): {any}
+    local found = {}
     local children = node._children
     for i = 1, #children do
-        local ancestry = children[i]._class.ancestry
-        if ancestry.UIComponent then
-            local name = children[i]._class.name
-            if name == "UICorner" and corner == nil then corner = children[i]
-            elseif name == "UIStroke" and stroke == nil then stroke = children[i]
-            elseif name == "UIPadding" and padding == nil then padding = children[i]
-            end
+        local child = children[i]
+        if child._class.ancestry.UIComponent then
+            local key = MODIFIER_KEYS[child._class.name]
+            if key != nil and found[key] == nil then found[key] = child end
         end
     end
-    return corner, stroke, padding
+    return found
 end
+
+Gui.modifiers = modifiers
 
 local ALIGN = { Left = 0, Top = 0, Center = 0.5, Right = 1, Bottom = 1 }
 
--- Where a UIListLayout puts each of `node`'s children, as offsets from the
--- top left of the content box, keyed by child. nil when there is no layout.
--- Sizes are resolved here and again in `place`; both against the same box,
--- so they agree, and resolving a UDim2 is cheaper than a second table.
-local function listSlots(node: any, cw: number, ch: number): {any}?
-    local layout = nil
-    local children = node._children
-    for i = 1, #children do
-        if children[i]._class.name == "UIListLayout" then
-            layout = children[i]
-            break
-        end
-    end
-    if layout == nil then return nil end
+-- `udim:Resolve` with the Offset scaled by `s`, the UIScale in effect.
+local function resolve(u: any, length: number, s: number): number
+    return u.Scale * length + u.Offset * s
+end
 
-    local lp = layout._props
+local function resolve2(u: any, w: number, h: number, s: number): (number, number)
+    return u.X.Scale * w + u.X.Offset * s, u.Y.Scale * h + u.Y.Offset * s
+end
+
+-- The GuiObject children a layout arranges, in its SortOrder.
+local function layoutItems(node: any, sortOrder: string): {any}
+    local children = node._children
     local items = {}
     local index = {}
     for i = 1, #children do
@@ -406,8 +739,7 @@ local function listSlots(node: any, cw: number, ch: number): {any}?
             index[child] = i
         end
     end
-
-    if lp.SortOrder == "Name" then
+    if sortOrder == "Name" then
         table.sort(items, function(a, b)
             local na, nb = a._props.Name, b._props.Name
             if na != nb then return na < nb end
@@ -420,9 +752,16 @@ local function listSlots(node: any, cw: number, ch: number): {any}?
             return index[a] < index[b]
         end)
     end
+    return items
+end
 
+-- Where a UIListLayout puts each child: offsets from the top left of the
+-- content box, keyed by child.
+local function listSlots(layout: any, node: any, cw: number, ch: number, s: number): {any}
+    local lp = layout._props
+    local items = layoutItems(node, lp.SortOrder)
     local vertical = lp.FillDirection == "Vertical"
-    local gap = lp.Padding:Resolve(vertical and ch or cw)
+    local gap = resolve(lp.Padding, vertical and ch or cw, s)
     local alignX = ALIGN[lp.HorizontalAlignment]
     local alignY = ALIGN[lp.VerticalAlignment]
 
@@ -430,9 +769,8 @@ local function listSlots(node: any, cw: number, ch: number): {any}?
     local sizes = {}
     local length, breadth = 0, 0
     for i = 1, #items do
-        local w, h = items[i]._props.Size:Resolve(cw, ch)
-        if w < 0 then w = 0 end
-        if h < 0 then h = 0 end
+        local w, h = resolve2(items[i]._props.Size, cw, ch, s)
+        w, h = math.max(w, 0), math.max(h, 0)
         sizes[i] = { w, h }
         local along, across = h, w
         if not vertical then along, across = w, h end
@@ -462,6 +800,60 @@ local function listSlots(node: any, cw: number, ch: number): {any}?
         rawset(layout, "_contentH", breadth)
     end
     return slots
+end
+
+-- Where a UIGridLayout puts each child, and the size it gives it.
+local function gridSlots(layout: any, node: any, cw: number, ch: number, s: number): {any}
+    local lp = layout._props
+    local items = layoutItems(node, lp.SortOrder)
+    local cellW, cellH = resolve2(lp.CellSize, cw, ch, s)
+    local padX, padY = resolve2(lp.CellPadding, cw, ch, s)
+    cellW, cellH = math.max(cellW, 0), math.max(cellH, 0)
+    local horizontal = lp.FillDirection == "Horizontal"
+
+    -- How many cells fit along the fill direction.
+    local along = horizontal and cw or ch
+    local cell = horizontal and cellW or cellH
+    local pad = horizontal and padX or padY
+    local perLine = math.max(1, math.floor((along + pad) / math.max(cell + pad, 1e-6)))
+    if lp.FillDirectionMaxCells > 0 then perLine = math.min(perLine, lp.FillDirectionMaxCells) end
+    local lines = math.max(1, math.ceil(#items / perLine))
+    local cols = horizontal and math.min(perLine, math.max(#items, 1)) or lines
+    local rows = horizontal and lines or math.min(perLine, math.max(#items, 1))
+
+    local contentW = cols * cellW + math.max(cols - 1, 0) * padX
+    local contentH = rows * cellH + math.max(rows - 1, 0) * padY
+    local originX = (cw - contentW) * ALIGN[lp.HorizontalAlignment]
+    local originY = (ch - contentH) * ALIGN[lp.VerticalAlignment]
+    local fromRight = lp.StartCorner == "TopRight" or lp.StartCorner == "BottomRight"
+    local fromBottom = lp.StartCorner == "BottomLeft" or lp.StartCorner == "BottomRight"
+
+    local slots = {}
+    for i = 1, #items do
+        local k = i - 1
+        local col, row
+        if horizontal then
+            col, row = k % perLine, k // perLine
+        else
+            row, col = k % perLine, k // perLine
+        end
+        if fromRight then col = cols - 1 - col end
+        if fromBottom then row = rows - 1 - row end
+        slots[items[i]] = { originX + col * (cellW + padX), originY + row * (cellH + padY), cellW, cellH }
+    end
+    rawset(layout, "_contentW", contentW)
+    rawset(layout, "_contentH", contentH)
+    rawset(layout, "_cellW", cellW)
+    rawset(layout, "_cellH", cellH)
+    rawset(layout, "_cols", cols)
+    rawset(layout, "_rows", rows)
+    return slots
+end
+
+local function layoutSlots(layout: any?, node: any, cw: number, ch: number, s: number): {any}?
+    if layout == nil then return nil end
+    if layout._class.name == "UIGridLayout" then return gridSlots(layout, node, cw, ch, s) end
+    return listSlots(layout, node, cw, ch, s)
 end
 
 -- The children to lay out, in draw order. A Folder is looked through, as in
@@ -530,32 +922,173 @@ local function intersect(a: {number}?, x: number, y: number, w: number, h: numbe
     }
 end
 
+-- The box a constraint allows.
+local function constrain(mods: any, w: number, h: number, s: number): (number, number)
+    local size = mods.size
+    if size != nil then
+        local p = size._props
+        w = math.clamp(w, p.MinSize.X * s, math.max(p.MaxSize.X * s, p.MinSize.X * s))
+        h = math.clamp(h, p.MinSize.Y * s, math.max(p.MaxSize.Y * s, p.MinSize.Y * s))
+    end
+    local aspect = mods.aspect
+    if aspect != nil then
+        local p = aspect._props
+        local ratio = p.AspectRatio
+        if p.AspectType == "FitWithinMaxSize" then
+            if w / math.max(h, 1e-9) > ratio then w = h * ratio else h = w / ratio end
+        elseif p.DominantAxis == "Width" then
+            h = w / ratio
+        else
+            w = h * ratio
+        end
+    end
+    return w, h
+end
+
+-- The pixel size of a part's billboard at a distance.
+local function pixelsPerStud(camera: any, depth: number): number
+    local h = camera._viewportH ?? 720
+    local fov = math.rad(camera._props.FieldOfView)
+    return h / (2 * math.tan(fov / 2) * math.max(depth, 0.01))
+end
+
+-- Where a BillboardGui hangs, in the world, or nil.
+local function billboardAnchor(billboard: any): any?
+    local adornee = billboard._props.Adornee ?? billboard._parent
+    if adornee == nil then return nil end
+    local ancestry = adornee._class.ancestry
+    local cf = nil
+    if ancestry.BasePart then
+        cf = adornee._props.CFrame
+    elseif ancestry.Attachment then
+        local part = adornee._parent
+        if part == nil or not part._class.ancestry.BasePart then return nil end
+        cf = part._props.CFrame * adornee._props.CFrame
+    elseif ancestry.Model then
+        local ok, pivot = pcall(function() return adornee:GetPivot() end)
+        if not ok then return nil end
+        cf = pivot
+    else
+        return nil
+    end
+    local p = billboard._props
+    return cf:PointToWorldSpace(p.StudsOffset) + p.StudsOffsetWorldSpace
+end
+
+-- Every BillboardGui in the world or the PlayerGui, with where its centre
+-- lands on screen, furthest first.
+local function billboards(playerGui: any, workspace: any?, camera: any?): {any}
+    local out = {}
+    if camera == nil then return out end
+    local found = {}
+    local function gather(node: any)
+        for _, child in node._children do
+            if child._class.name == "BillboardGui" then
+                table.insert(found, child)
+            end
+            gather(child)
+        end
+    end
+    gather(playerGui)
+    if workspace != nil then gather(workspace) end
+
+    local eye = camera._props.CFrame
+    for _, billboard in found do
+        local p = billboard._props
+        if p.Enabled then
+            local position = billboardAnchor(billboard)
+            if position != nil then
+                local rel = eye:PointToObjectSpace(position)
+                local depth = -rel.Z
+                local distance = (position - eye.Position).Magnitude
+                if depth > 0.05 and distance <= p.MaxDistance then
+                    local screenPoint = camera:WorldToViewportPoint(position)
+                    table.insert(out, { gui = billboard, x = screenPoint.X, y = screenPoint.Y, depth = depth })
+                end
+            end
+        end
+    end
+    table.sort(out, function(a, b) return a.depth > b.depth end)
+    return out
+end
+
 -- Lays out everything under `playerGui` for a window of `width` x `height`
 -- logical pixels and returns the draw list. Also kept on the PlayerGui,
--- where Gui.input finds it.
-function Gui.layout(playerGui: any, width: number, height: number): {any}
+-- where Gui.input finds it. With a camera, BillboardGuis in `workspace`
+-- and the PlayerGui are laid out too, behind the ScreenGuis.
+function Gui.layout(playerGui: any, width: number, height: number, camera: any?, workspace: any?): {any}
     local entries = {}
 
     local function place(node: any, px: number, py: number, pw: number, ph: number,
-                         angle: number, tx: number, ty: number, clip: {number}?, screen: any)
+                         angle: number, tx: number, ty: number, clip: {number}?, screen: any,
+                         s: number, opacity: number, slots: {any}?)
         local list = drawOrder(node)
-        local slots = listSlots(node, pw, ph)
         for i = 1, #list do
             local object = list[i]
             local props = object._props
             if props.Visible then
-                local w, h = props.Size:Resolve(pw, ph)
+                local mods = modifiers(object)
+                local k = s
+                if mods.scale != nil then k = s * mods.scale._props.Scale end
+
+                local slot = slots != nil and slots[object] or nil
+                local w, h
+                if slot != nil and slot[3] != nil then
+                    w, h = slot[3], slot[4]
+                else
+                    local rw, rh = pw, ph
+                    if props.SizeConstraint == "RelativeXX" then rh = pw
+                    elseif props.SizeConstraint == "RelativeYY" then rw = ph end
+                    w, h = resolve2(props.Size, rw, rh, s)
+                end
+                -- A UIScale scales the box it is in, as well as everything
+                -- inside it.
+                if mods.scale != nil then
+                    w *= mods.scale._props.Scale
+                    h *= mods.scale._props.Scale
+                end
                 -- A negative size is a box turned inside out; zero is a box
                 -- that is not there. Both lay out as empty, and their
                 -- children are still placed, with an empty parent.
-                if w < 0 then w = 0 end
-                if h < 0 then h = 0 end
+                w, h = math.max(w, 0), math.max(h, 0)
+                w, h = constrain(mods, w, h, s)
+
+                -- AutomaticSize: grow to the text.
+                local auto = props.AutomaticSize
+                local isText = props.Text != nil and props.TextSize != nil
+                if auto != "None" and isText then
+                    local tw, th = Gui.measure(props.Text, props, auto == "Y" and w or nil, props.TextSize * k)
+                    if auto == "X" or auto == "XY" then w = math.max(w, tw) end
+                    if auto == "Y" or auto == "XY" then h = math.max(h, th) end
+                end
+
+                -- The padding, resolved now since AutomaticSize needs it.
+                local padding = mods.padding
+                local left, right, top, bottom = 0, 0, 0, 0
+                if padding != nil then
+                    local pp = padding._props
+                    left = resolve(pp.PaddingLeft, w, k)
+                    right = resolve(pp.PaddingRight, w, k)
+                    top = resolve(pp.PaddingTop, h, k)
+                    bottom = resolve(pp.PaddingBottom, h, k)
+                end
+
+                local layout = mods.layout
+                local isScroll = object._class.name == "ScrollingFrame"
+                -- AutomaticSize: grow to the layout's content.
+                if auto != "None" and layout != nil and not isText then
+                    layoutSlots(layout, object, math.max(w - left - right, 0), math.max(h - top - bottom, 0), k)
+                    local contentW = layout._contentW ?? 0
+                    local contentH = layout._contentH ?? 0
+                    if auto == "X" or auto == "XY" then w = math.max(w, contentW + left + right) end
+                    if auto == "Y" or auto == "XY" then h = math.max(h, contentH + top + bottom) end
+                end
+
                 local x, y = 0, 0
-                local slot = slots != nil and slots[object] or nil
                 if slot != nil then
                     x, y = px + slot[1], py + slot[2]
                 else
-                    local ox, oy = props.Position:Resolve(pw, ph)
+                    local ox, oy = resolve2(props.Position, pw, ph, s)
                     local anchor = props.AnchorPoint
                     x = px + ox - anchor.X * w
                     y = py + oy - anchor.Y * h
@@ -567,11 +1100,11 @@ function Gui.layout(playerGui: any, width: number, height: number): {any}
                 local cx, cy = x + w / 2, y + h / 2
                 local nodeAngle, nodeTx, nodeTy = angle, tx, ty
                 if own != 0 then
-                    local c, s = math.cos(own), math.sin(own)
+                    local c, sn = math.cos(own), math.sin(own)
                     -- L(p) = R(own)(p - centre) + centre, so L's offset is
                     -- centre - R(own) * centre.
-                    local lx = cx - (c * cx - s * cy)
-                    local ly = cy - (s * cx + c * cy)
+                    local lx = cx - (c * cx - sn * cy)
+                    local ly = cy - (sn * cx + c * cy)
                     local pc, ps = math.cos(angle), math.sin(angle)
                     nodeTx = pc * lx - ps * ly + tx
                     nodeTy = ps * lx + pc * ly + ty
@@ -584,7 +1117,11 @@ function Gui.layout(playerGui: any, width: number, height: number): {any}
                 rawset(object, "_absH", h)
                 rawset(object, "_absAngle", nodeAngle)
 
-                local corner, stroke, padding = modifiers(object)
+                local nodeOpacity = opacity
+                if object._class.name == "CanvasGroup" then
+                    nodeOpacity *= 1 - props.GroupTransparency
+                end
+
                 local entry = {
                     object = object,
                     screen = screen,
@@ -596,23 +1133,19 @@ function Gui.layout(playerGui: any, width: number, height: number): {any}
                     -- Where the parent clipped this, in window pixels; nil
                     -- for nowhere.
                     clip = clip,
-                    corner = corner,
-                    stroke = stroke,
-                    padding = padding
+                    corner = mods.corner,
+                    stroke = mods.stroke,
+                    padding = padding,
+                    gradient = mods.gradient,
+                    textSize = mods.textSize,
+                    scale = k,
+                    opacity = nodeOpacity
                 }
 
                 -- The content box children are placed in.
-                local cxl, cyt, cw, ch = x, y, w, h
-                if padding != nil then
-                    local pp = padding._props
-                    local left = pp.PaddingLeft:Resolve(w)
-                    local right = pp.PaddingRight:Resolve(w)
-                    local top = pp.PaddingTop:Resolve(h)
-                    local bottom = pp.PaddingBottom:Resolve(h)
-                    cxl, cyt = x + left, y + top
-                    cw = math.max(w - left - right, 0)
-                    ch = math.max(h - top - bottom, 0)
-                end
+                local cxl, cyt = x + left, y + top
+                local cw = math.max(w - left - right, 0)
+                local ch = math.max(h - top - bottom, 0)
                 entry.cx, entry.cy, entry.cw, entry.ch = cxl, cyt, cw, ch
 
                 table.insert(entries, entry)
@@ -625,9 +1158,75 @@ function Gui.layout(playerGui: any, width: number, height: number): {any}
                     childClip = intersect(clip, x + nodeTx, y + nodeTy, w, h)
                 end
 
-                place(object, cxl, cyt, cw, ch, nodeAngle, nodeTx, nodeTy, childClip, screen)
+                if isScroll then
+                    -- The canvas: CanvasSize against the window, grown to
+                    -- the content when AutomaticCanvasSize asks, and
+                    -- shifted by CanvasPosition.
+                    local canvasW, canvasH = resolve2(props.CanvasSize, cw, ch, k)
+                    local childSlots = layoutSlots(layout, object, math.max(canvasW, cw), math.max(canvasH, ch), k)
+                    local autoCanvas = props.AutomaticCanvasSize
+                    if autoCanvas != "None" then
+                        local contentW, contentH = 0, 0
+                        if layout != nil then
+                            contentW, contentH = layout._contentW ?? 0, layout._contentH ?? 0
+                        else
+                            for _, child in object._children do
+                                if child._class.ancestry.GuiObject and child._props.Visible then
+                                    local cwid, chei = resolve2(child._props.Size, cw, ch, k)
+                                    local cox, coy = resolve2(child._props.Position, cw, ch, k)
+                                    contentW = math.max(contentW, cox + cwid)
+                                    contentH = math.max(contentH, coy + chei)
+                                end
+                            end
+                        end
+                        if autoCanvas == "X" or autoCanvas == "XY" then canvasW = math.max(canvasW, contentW) end
+                        if autoCanvas == "Y" or autoCanvas == "XY" then canvasH = math.max(canvasH, contentH) end
+                    end
+                    canvasW, canvasH = math.max(canvasW, cw), math.max(canvasH, ch)
+                    rawset(object, "_canvasW", canvasW)
+                    rawset(object, "_canvasH", canvasH)
+                    local position = props.CanvasPosition
+                    local scrollX = math.clamp(position.X, 0, canvasW - cw)
+                    local scrollY = math.clamp(position.Y, 0, canvasH - ch)
+                    entry.canvasW, entry.canvasH = canvasW, canvasH
+                    entry.scrollX, entry.scrollY = scrollX, scrollY
+                    place(object, cxl - scrollX, cyt - scrollY, canvasW, canvasH, nodeAngle, nodeTx, nodeTy,
+                        childClip, screen, k, nodeOpacity, childSlots)
+                else
+                    local childSlots = layoutSlots(layout, object, cw, ch, k)
+                    place(object, cxl, cyt, cw, ch, nodeAngle, nodeTx, nodeTy, childClip, screen, k,
+                        nodeOpacity, childSlots)
+                end
             end
         end
+    end
+
+    local function placeRoot(root: any, x: number, y: number, w: number, h: number, clip: {number}?)
+        local mods = modifiers(root)
+        local slots = layoutSlots(mods.layout, root, w, h, 1)
+        place(root, x, y, w, h, 0, 0, 0, clip, root, 1, 1, slots)
+    end
+
+    -- Billboards first, furthest first, so the nearest and then the HUD
+    -- draw over them. The camera projects onto this window.
+    if camera != nil then
+        rawset(camera, "_viewportW", width)
+        rawset(camera, "_viewportH", height)
+    end
+    for _, item in billboards(playerGui, workspace, camera) do
+        local gui = item.gui
+        local p = gui._props
+        local scale = pixelsPerStud(camera, item.depth)
+        local w = p.Size.X.Scale * scale + p.Size.X.Offset
+        local h = p.Size.Y.Scale * scale + p.Size.Y.Offset
+        local x = item.x - w / 2 + p.SizeOffset.X * w
+        local y = item.y - h / 2 - p.SizeOffset.Y * h
+        rawset(gui, "_absX", x)
+        rawset(gui, "_absY", y)
+        rawset(gui, "_absW", w)
+        rawset(gui, "_absH", h)
+        rawset(gui, "_absAngle", 0)
+        placeRoot(gui, x, y, w, h, p.ClipsDescendants and { x, y, x + w, y + h } or nil)
     end
 
     local list = screens(playerGui)
@@ -639,7 +1238,7 @@ function Gui.layout(playerGui: any, width: number, height: number): {any}
         rawset(screen, "_absH", height)
         rawset(screen, "_absAngle", 0)
         if screen._props.Enabled then
-            place(screen, 0, 0, width, height, 0, 0, 0, nil, screen)
+            placeRoot(screen, 0, 0, width, height, nil)
         end
     end
 
@@ -692,6 +1291,235 @@ local function activeAt(entries: {any}, x: number, y: number): any
     return nil
 end
 
+-- TEXT EDITING ------------------------------------------------------------
+
+-- The start of the character before byte `pos` (1-based caret), or 1.
+local function prevChar(text: string, pos: number): number
+    if pos <= 1 then return 1 end
+    local ok, at = pcall(utf8.offset, text, -1, pos)
+    if ok and at != nil then return at end
+    return pos - 1
+end
+
+-- The start of the character after the one at byte `pos`, or #text + 1.
+local function nextChar(text: string, pos: number): number
+    if pos > #text then return #text + 1 end
+    local ok, at = pcall(utf8.offset, text, 2, pos)
+    if ok and at != nil then return at end
+    return pos + 1
+end
+
+-- The start of the word before `pos`, for ctrl+arrow and ctrl+backspace.
+local function prevWord(text: string, pos: number): number
+    local at = pos
+    while at > 1 and string.sub(text, at - 1, at - 1):match("%s") do at -= 1 end
+    while at > 1 and not string.sub(text, at - 1, at - 1):match("%s") do at -= 1 end
+    return at
+end
+
+local function nextWord(text: string, pos: number): number
+    local at = pos
+    local n = #text
+    while at <= n and not string.sub(text, at, at):match("%s") do at += 1 end
+    while at <= n and string.sub(text, at, at):match("%s") do at += 1 end
+    return at
+end
+
+-- The selected byte range [from, to), or nil when nothing is selected.
+local function selection(box: any): (number?, number?)
+    local p = box._props
+    local a, b = p.SelectionStart, p.CursorPosition
+    if a < 1 or b < 1 or a == b then return nil, nil end
+    return math.min(a, b), math.max(a, b)
+end
+
+local function setCaret(box: any, pos: number, extend: boolean)
+    local p = box._props
+    local text = p.Text
+    pos = math.clamp(pos, 1, #text + 1)
+    if extend then
+        if p.SelectionStart < 1 then box.SelectionStart = p.CursorPosition end
+    else
+        box.SelectionStart = -1
+    end
+    box.CursorPosition = pos
+    rawset(box, "_blink", os.clock())
+end
+
+-- Replaces the selection (or inserts at the caret) with `insert`.
+local function replaceSelection(box: any, insert: string)
+    local p = box._props
+    if not p.TextEditable then return end
+    local text = p.Text
+    if not p.MultiLine then insert = string.gsub(insert, "[\r\n]+", " ") end
+    -- No control characters but newlines and tabs.
+    insert = string.gsub(insert, "[\0-\8\11-\31\127]", "")
+    local from, to = selection(box)
+    if from == nil then
+        from = math.clamp(p.CursorPosition, 1, #text + 1)
+        to = from
+    end
+    box.Text = string.sub(text, 1, from - 1) .. insert .. string.sub(text, to)
+    box.SelectionStart = -1
+    box.CursorPosition = from + #insert
+    rawset(box, "_blink", os.clock())
+end
+
+local function clipboard(): any?
+    if not uiOk then return nil end
+    return uiModule.clipboard
+end
+
+-- One key press while a TextBox has focus. Returns true when the key was
+-- the box's: all of them are, so typing never walks the character.
+local function editKey(box: any, event: any)
+    local p = box._props
+    local key = event.key
+    local mods = event.mods ?? {}
+    local command = mods.ctrl or mods.meta
+    local shift = mods.shift == true
+    local text = p.Text
+    local caret = math.clamp(p.CursorPosition, 1, #text + 1)
+
+    if key == "enter" then
+        if p.MultiLine and not shift then
+            replaceSelection(box, "\n")
+        else
+            releaseFocus(box, true, table.freeze({ UserInputType = "Keyboard", KeyCode = "enter" }))
+        end
+    elseif key == "escape" then
+        releaseFocus(box, false, table.freeze({ UserInputType = "Keyboard", KeyCode = "escape" }))
+    elseif key == "tab" then
+        if p.MultiLine then replaceSelection(box, "\t") end
+    elseif key == "backspace" then
+        local from = selection(box)
+        if from != nil then
+            replaceSelection(box, "")
+        elseif caret > 1 then
+            local start = command and prevWord(text, caret) or prevChar(text, caret)
+            box.SelectionStart = start
+            replaceSelection(box, "")
+        end
+    elseif key == "delete" then
+        local from = selection(box)
+        if from != nil then
+            replaceSelection(box, "")
+        elseif caret <= #text then
+            local stop = command and nextWord(text, caret) or nextChar(text, caret)
+            box.SelectionStart = stop
+            replaceSelection(box, "")
+        end
+    elseif key == "arrowleft" then
+        local from, to = selection(box)
+        if from != nil and not shift then
+            setCaret(box, from, false)
+        else
+            setCaret(box, command and prevWord(text, caret) or prevChar(text, caret), shift)
+        end
+    elseif key == "arrowright" then
+        local from, to = selection(box)
+        if to != nil and not shift then
+            setCaret(box, to, false)
+        else
+            setCaret(box, command and nextWord(text, caret) or nextChar(text, caret), shift)
+        end
+    elseif key == "home" or key == "arrowup" then
+        setCaret(box, 1, shift)
+    elseif key == "end" or key == "arrowdown" then
+        setCaret(box, #text + 1, shift)
+    elseif command and key == "a" then
+        box.SelectionStart = 1
+        box.CursorPosition = #text + 1
+    elseif command and (key == "c" or key == "x") then
+        local from, to = selection(box)
+        local board = clipboard()
+        if from != nil and board != nil then
+            pcall(board.set, string.sub(text, from, to - 1))
+            if key == "x" then replaceSelection(box, "") end
+        end
+    elseif command and key == "v" then
+        local board = clipboard()
+        if board != nil then
+            local ok, pasted = pcall(board.get)
+            if ok and type(pasted) == "string" then replaceSelection(box, pasted) end
+        end
+    end
+end
+
+-- The caret position nearest a window point, in a TextBox's entry.
+local function caretAt(entry: any, sx: number, sy: number): number
+    local box = entry.object
+    local p = box._props
+    local text = p.Text
+    if text == "" then return 1 end
+    local lx = toLocal(entry, sx, sy)
+    local size = p.TextSize * (entry.scale ?? 1)
+    local width = Gui.measure(text, p, nil, size)
+    local ALIGN_TEXT = { Left = 0, Center = 0.5, Right = 1 }
+    local origin = entry.cx + (entry.cw - width) * (ALIGN_TEXT[p.TextXAlignment] ?? 0)
+    local target = lx - origin
+    if target <= 0 then return 1 end
+    if target >= width then return #text + 1 end
+    -- Walk the characters: text in a field is short.
+    local best, bestDistance = 1, math.abs(target)
+    local pos = 1
+    while pos <= #text do
+        pos = nextChar(text, pos)
+        local w = Gui.measure(string.sub(text, 1, pos - 1), p, nil, size)
+        local d = math.abs(target - w)
+        if d < bestDistance then best, bestDistance = pos, d end
+        if w > target then break end
+    end
+    return best
+end
+
+-- The entry of an object in the last layout.
+local function entryOf(entries: {any}, object: any): any?
+    for i = #entries, 1, -1 do
+        if entries[i].object == object then return entries[i] end
+    end
+    return nil
+end
+
+-- The topmost ScrollingFrame under a point that can still scroll.
+local function scrollerAt(entries: {any}, x: number, y: number, dx: number, dy: number): any?
+    for i = #entries, 1, -1 do
+        local entry = entries[i]
+        if entry.canvasW != nil and entry.object._props.ScrollingEnabled and contains(entry, x, y) then
+            local maxX = entry.canvasW - entry.cw
+            local maxY = entry.canvasH - entry.ch
+            local direction = entry.object._props.ScrollingDirection
+            local canY = direction != "X" and maxY > 0
+                and ((dy > 0 and entry.scrollY > 0) or (dy < 0 and entry.scrollY < maxY))
+            local canX = direction != "Y" and maxX > 0
+                and ((dx > 0 and entry.scrollX > 0) or (dx < 0 and entry.scrollX < maxX))
+            -- A vertical wheel scrolls sideways in a box that only scrolls
+            -- that way.
+            if direction == "X" and dx == 0 and maxX > 0 then
+                canX = (dy > 0 and entry.scrollX > 0) or (dy < 0 and entry.scrollX < maxX)
+            end
+            if canX or canY then return entry end
+        end
+    end
+    return nil
+end
+
+local function scroll(entry: any, event: any)
+    local object = entry.object
+    local p = object._props
+    local step = event.unit == "pixels" and 1 or p.ScrollingSpeed
+    local dx, dy = (event.dx ?? 0) * step, (event.dy ?? 0) * step
+    if p.ScrollingDirection == "X" and dx == 0 then dx, dy = dy, 0 end
+    if p.ScrollingDirection == "Y" then dx = 0 end
+    local maxX = math.max(entry.canvasW - entry.cw, 0)
+    local maxY = math.max(entry.canvasH - entry.ch, 0)
+    local x = math.clamp(entry.scrollX - dx, 0, maxX)
+    local y = math.clamp(entry.scrollY - dy, 0, maxY)
+    -- Kept on the entry too, so a second wheel event this frame adds up.
+    entry.scrollX, entry.scrollY = x, y
+    object.CanvasPosition = Vector2.new(x, y)
+end
+
 -- INPUT -------------------------------------------------------------------
 
 local BUTTONS = { left = 1, right = 2 }
@@ -729,11 +1557,72 @@ function Gui.input(playerGui: any, events: {any}): {any}
 
         if kind == "mousemove" then
             state.mouseX, state.mouseY = event.x, event.y
-            if activeAt(entries, event.x, event.y) != nil then consumed[event] = true end
+            local target = activeAt(entries, event.x, event.y)
+            if target != nil then consumed[event] = true end
+            -- Dragging across a focused box selects.
+            local selecting = state.selecting
+            if selecting != nil and focus.box == selecting then
+                local entry = entryOf(entries, selecting)
+                if entry != nil then
+                    local at = caretAt(entry, event.x, event.y)
+                    if at != selecting._props.CursorPosition then setCaret(selecting, at, true) end
+                end
+                consumed[event] = true
+            end
+            if target != nil then
+                Instance.fire(target, "MouseMoved", event.x, event.y)
+            end
+
+        elseif kind == "keydown" or kind == "keyup" then
+            local box = Gui.focusedTextBox()
+            if box != nil then
+                consumed[event] = true
+                if kind == "keydown" then editKey(box, event) end
+            end
+
+        elseif kind == "textinput" then
+            local box = Gui.focusedTextBox()
+            if box != nil then
+                consumed[event] = true
+                local text = event.text ?? ""
+                if text != "" then replaceSelection(box, text) end
+            end
+
+        elseif kind == "ime" then
+            local box = Gui.focusedTextBox()
+            if box != nil then
+                consumed[event] = true
+                if event.phase == "commit" and event.text != nil then
+                    rawset(box, "_preedit", nil)
+                    replaceSelection(box, event.text)
+                elseif event.phase == "preedit" then
+                    rawset(box, "_preedit", event.text)
+                elseif event.phase == "end" then
+                    rawset(box, "_preedit", nil)
+                end
+            end
 
         elseif kind == "mousedown" then
             state.mouseX, state.mouseY = event.x, event.y
             local target = activeAt(entries, event.x, event.y)
+            local focused = Gui.focusedTextBox()
+            -- A click anywhere but the focused box lets go of it.
+            if focused != nil and focused != target then
+                releaseFocus(focused, false, inputObject(BUTTONS[event.button] ?? 1, event.x, event.y))
+            end
+            if target != nil and target._class.name == "TextBox" and event.button == "left" then
+                local wasFocused = focus.box == target
+                captureFocus(target)
+                local entry = entryOf(entries, target)
+                if entry != nil and (wasFocused or not target._props.ClearTextOnFocus) then
+                    local at = caretAt(entry, event.x, event.y)
+                    setCaret(target, at, event.mods != nil and event.mods.shift == true)
+                    state.selecting = target
+                end
+            end
+            if target != nil then
+                Instance.fire(target, "InputBegan", inputObject(BUTTONS[event.button] ?? 1, event.x, event.y), false)
+            end
             if target != nil then
                 consumed[event] = true
                 local button = BUTTONS[event.button]
@@ -748,6 +1637,13 @@ function Gui.input(playerGui: any, events: {any}): {any}
             local target = activeAt(entries, event.x, event.y)
             local button = BUTTONS[event.button]
             local pressed = button != nil and state.pressed[button] or nil
+            if state.selecting != nil then
+                state.selecting = nil
+                consumed[event] = true
+            end
+            if target != nil then
+                Instance.fire(target, "InputEnded", inputObject(button ?? 1, event.x, event.y), false)
+            end
             -- A release that ends a GUI press is the GUI's, wherever it
             -- lands, so the world never sees half a click.
             if target != nil or pressed != nil then consumed[event] = true end
@@ -766,12 +1662,31 @@ function Gui.input(playerGui: any, events: {any}): {any}
 
         elseif kind == "scroll" then
             local x, y = event.x ?? state.mouseX, event.y ?? state.mouseY
-            if x != nil and activeAt(entries, x, y) != nil then consumed[event] = true end
+            if x != nil then
+                local dx, dy = event.dx ?? 0, event.dy ?? 0
+                local scroller = scrollerAt(entries, x, y, dx, dy)
+                if scroller != nil then
+                    scroll(scroller, event)
+                    consumed[event] = true
+                end
+                local target = activeAt(entries, x, y)
+                if target != nil then
+                    consumed[event] = true
+                    if dy > 0 then
+                        Instance.fire(target, "MouseWheelForward", x, y)
+                    elseif dy < 0 then
+                        Instance.fire(target, "MouseWheelBackward", x, y)
+                    end
+                end
+            end
 
         elseif kind == "mouseleave" or kind == "blur" then
             -- No position to test any more, so nothing is under the mouse.
             state.mouseX, state.mouseY = nil, nil
-            if kind == "blur" then state.pressed = {} end
+            if kind == "blur" then
+                state.pressed = {}
+                state.selecting = nil
+            end
         end
     end
 

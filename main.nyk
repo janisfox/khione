@@ -88,6 +88,12 @@ khione.Materials = Materials
 khione.Physics = Physics
 khione.Enum = require("@pkg/janis/khione/engine/enum").Enum
 khione.Ray = require("@pkg/janis/khione/engine/misc").Ray
+local Sequences = require("@pkg/janis/khione/engine/sequence")
+khione.ColorSequence = Sequences.ColorSequence
+khione.ColorSequenceKeypoint = Sequences.ColorSequenceKeypoint
+khione.NumberSequence = Sequences.NumberSequence
+khione.NumberSequenceKeypoint = Sequences.NumberSequenceKeypoint
+khione.NumberRange = Sequences.NumberRange
 -- Exposed because a script writing its own shader pass needs the same
 -- matrix conventions the renderer uses, and guessing them is how scenes end
 -- up mirrored.
@@ -259,7 +265,7 @@ step = function(game: {any}, events: {any}, dt: number, read: boolean?)
         -- state; queued now, drawn inside the renderer's frame.
         local overlay = game._guiRenderer
         if overlay != nil then
-            overlay:draw(game._playerGui)
+            overlay:draw(game._playerGui, camera, workspace)
         end
 
         if camera != nil then

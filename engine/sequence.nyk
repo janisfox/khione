@@ -1,0 +1,137 @@
+--!importall
+-- ColorSequence, NumberSequence and NumberRange: Roblox's value types for
+-- gradients, particle curves and ranges. Immutable, like every value here.
+--
+--     ColorSequence.new(Color3.new(1, 0, 0))                  -- one colour
+--     ColorSequence.new(red, blue)                            -- red to blue
+--     ColorSequence.new({ ColorSequenceKeypoint.new(0, red),
+--                         ColorSequenceKeypoint.new(0.5, white),
+--                         ColorSequenceKeypoint.new(1, blue) })
+--
+-- `sequence:Evaluate(t)` (a Khione addition) reads the value at t in 0..1.
+
+local Color3 = require("@pkg/janis/khione/engine/color3")
+
+local function frozen(kind: string, fields: {any}, methods: {any}?, tostr: ((any) -> string)?)
+    return table.freeze(setmetatable(fields, {
+        __kind = kind,
+        __index = methods,
+        __tostring = tostr,
+        __newindex = function() error(kind .. " is immutable") end
+    }))
+end
+
+local function isKind(value: any, kind: string): boolean
+    if type(value) != "table" then return false end
+    local meta = getmetatable(value)
+    return meta != nil and meta.__kind == kind
+end
+
+-- KEYPOINTS ---------------------------------------------------------------
+
+local ColorSequenceKeypoint = {}
+function ColorSequenceKeypoint.new(time: number, value: any)
+    if not Color3.is(value) then error("ColorSequenceKeypoint.new expects a Color3") end
+    return frozen("ColorSequenceKeypoint", { Time = math.clamp(time, 0, 1), Value = value }, nil,
+        function(k) return string.format("%g %s", k.Time, tostring(k.Value)) end)
+end
+
+local NumberSequenceKeypoint = {}
+function NumberSequenceKeypoint.new(time: number, value: number, envelope: number?)
+    return frozen("NumberSequenceKeypoint",
+        { Time = math.clamp(time, 0, 1), Value = value, Envelope = envelope ?? 0 }, nil,
+        function(k) return string.format("%g %g %g", k.Time, k.Value, k.Envelope) end)
+end
+
+-- SEQUENCES ---------------------------------------------------------------
+
+local function checkKeypoints(points: {any}, kind: string, where: string)
+    if #points < 2 then error(where .. " needs at least two keypoints") end
+    for i = 1, #points do
+        if not isKind(points[i], kind) then error(where .. " expects " .. kind .. "s") end
+    end
+    if points[1].Time != 0 or points[#points].Time != 1 then
+        error(where .. ": the first keypoint must be at time 0 and the last at time 1")
+    end
+    for i = 2, #points do
+        if points[i].Time < points[i - 1].Time then
+            error(where .. ": keypoints must be in time order")
+        end
+    end
+end
+
+-- The two keypoints around t, and how far between them.
+local function bracket(points: {any}, t: number): (any, any, number)
+    t = math.clamp(t, 0, 1)
+    for i = 2, #points do
+        local b = points[i]
+        if t <= b.Time then
+            local a = points[i - 1]
+            local span = b.Time - a.Time
+            return a, b, span > 0 and (t - a.Time) / span or 0
+        end
+    end
+    return points[#points], points[#points], 0
+end
+
+local colorMethods = {}
+function colorMethods.Evaluate(self, t: number)
+    local a, b, f = bracket(self.Keypoints, t)
+    return a.Value:Lerp(b.Value, f)
+end
+
+local ColorSequence = {}
+function ColorSequence.new(a: any, b: any?)
+    local points
+    if Color3.is(a) then
+        local last = b ?? a
+        points = { ColorSequenceKeypoint.new(0, a), ColorSequenceKeypoint.new(1, last) }
+    elseif type(a) == "table" then
+        points = table.clone(a)
+        checkKeypoints(points, "ColorSequenceKeypoint", "ColorSequence.new")
+    else
+        error("ColorSequence.new expects a Color3, two Color3s or a list of keypoints")
+    end
+    return frozen("ColorSequence", { Keypoints = table.freeze(points) }, colorMethods,
+        function(s) return "ColorSequence(" .. #s.Keypoints .. " keypoints)" end)
+end
+function ColorSequence.is(value: any): boolean return isKind(value, "ColorSequence") end
+
+local numberMethods = {}
+function numberMethods.Evaluate(self, t: number): number
+    local a, b, f = bracket(self.Keypoints, t)
+    return a.Value + (b.Value - a.Value) * f
+end
+
+local NumberSequence = {}
+function NumberSequence.new(a: any, b: number?)
+    local points
+    if type(a) == "number" then
+        points = { NumberSequenceKeypoint.new(0, a), NumberSequenceKeypoint.new(1, b ?? a) }
+    elseif type(a) == "table" then
+        points = table.clone(a)
+        checkKeypoints(points, "NumberSequenceKeypoint", "NumberSequence.new")
+    else
+        error("NumberSequence.new expects a number, two numbers or a list of keypoints")
+    end
+    return frozen("NumberSequence", { Keypoints = table.freeze(points) }, numberMethods,
+        function(s) return "NumberSequence(" .. #s.Keypoints .. " keypoints)" end)
+end
+function NumberSequence.is(value: any): boolean return isKind(value, "NumberSequence") end
+
+local NumberRange = {}
+function NumberRange.new(min: number, max: number?)
+    local hi = max ?? min
+    if hi < min then error("NumberRange.new: max is less than min") end
+    return frozen("NumberRange", { Min = min, Max = hi }, nil,
+        function(r) return string.format("%g %g", r.Min, r.Max) end)
+end
+function NumberRange.is(value: any): boolean return isKind(value, "NumberRange") end
+
+return table.freeze({
+    ColorSequence = table.freeze(ColorSequence),
+    ColorSequenceKeypoint = table.freeze(ColorSequenceKeypoint),
+    NumberSequence = table.freeze(NumberSequence),
+    NumberSequenceKeypoint = table.freeze(NumberSequenceKeypoint),
+    NumberRange = table.freeze(NumberRange)
+})

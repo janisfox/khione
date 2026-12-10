@@ -172,6 +172,10 @@ Instance.defineClass({
             return down != nil and down[button] == true
         end,
 
+        GetFocusedTextBox = function(self): any?
+            return require("@pkg/janis/khione/engine/gui").focusedTextBox()
+        end,
+
         GetKeysDown = function(self): {any}
             local out = {}
             if self._down != nil then
@@ -208,7 +212,9 @@ Instance.defineClass({
                     -- means began: a script firing a shot per InputBegan
                     -- should not fire thirty because the key was held.
                     if not event["repeat"] then
-                        down[event.key] = true
+                        -- A key typed into a TextBox is not held for the
+                        -- game: typing "w" in a chat box walks nobody.
+                        if not processed[event] then down[event.key] = true end
                         Instance.fire(self, "InputBegan", makeInput("Keyboard", event.key,
                             self._mouse ?? Vector3.zero, Vector3.zero, event.mods),
                             processed[event] == true)

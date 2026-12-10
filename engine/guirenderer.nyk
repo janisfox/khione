@@ -19,6 +19,9 @@ local frost = require("@pkg/janis/frost")
 local Gui = require("@pkg/janis/khione/engine/gui")
 local Color3 = require("@pkg/janis/khione/engine/color3")
 
+-- The caret blinks at this period, in seconds.
+local BLINK = 1.0
+
 local GuiRenderer = {}
 local methods = {}
 local mt = { __index = methods, __kind = "GuiRenderer" }
@@ -30,6 +33,9 @@ function GuiRenderer.new(window: any)
         -- path -> Image, or false once loading it has failed, so a missing
         -- file is reported once rather than sixty times a second.
         images = {},
+        -- object -> { key, size }: the size TextScaled found, kept until
+        -- the text or box changes, since finding it measures several times.
+        scaled = setmetatable({}, { __mode = "k" }),
         stats = { objects = 0 }
     }, mt)
 end
@@ -81,6 +87,97 @@ local function cornerRadius(corner: any?, w: number, h: number): number
     return math.clamp(radius, 0, math.min(w, h) / 2)
 end
 
+-- The largest text size that fits the content box, for TextScaled.
+function methods.scaledSize(self, entry: any, text: string, props: any): number
+    local constraint = entry.textSize
+    local low, high = 1, 100
+    if constraint != nil then
+        low = math.max(constraint._props.MinTextSize, 1)
+        high = math.max(constraint._props.MaxTextSize, low)
+    end
+    local cw, ch = entry.cw, entry.ch
+    local key = table.concat({ text, tostring(cw), tostring(ch), tostring(props.Font),
+        tostring(props.TextWrapped), tostring(props.LineHeight), tostring(low), tostring(high) }, "\0")
+    local cached = self.scaled[entry.object]
+    if cached != nil and cached.key == key then return cached.size end
+
+    local hud = self.layer
+    local function fits(size: number): boolean
+        local options = { size = size, font = props.Font, lineHeight = props.LineHeight != 1 and props.LineHeight or nil }
+        if props.TextWrapped then
+            options.maxWidth = math.max(cw, 1)
+            options.overflow = "wrap"
+        end
+        local ok, w, h = pcall(hud.measure, hud, text, options)
+        if not ok then return true end
+        return w <= cw + 0.5 and h <= ch + 0.5
+    end
+    -- Whole sizes, as Roblox picks.
+    local size = low
+    if fits(high) then
+        size = high
+    else
+        local lo, hi = low, high
+        while hi - lo > 1 do
+            local mid = math.floor((lo + hi) / 2)
+            if fits(mid) then lo = mid else hi = mid end
+        end
+        size = lo
+    end
+    self.scaled[entry.object] = { key = key, size = size }
+    return size
+end
+
+-- A UIGradient over the background, as a cached panel: the gradient's
+-- colours multiply the BackgroundColor3 and its transparency adds to the
+-- BackgroundTransparency.
+local function gradientStops(gradient: any, color: any, transparency: number): {any}
+    local gp = gradient._props
+    local angle = math.rad(gp.Rotation)
+    -- Offset moves the gradient along its own direction, in box fractions.
+    local shift = gp.Offset.X * math.cos(angle) + gp.Offset.Y * math.sin(angle)
+    local times = {}
+    for i = 0, 10 do times[i / 10] = true end
+    for _, k in gp.Color.Keypoints do
+        local t = k.Time + shift
+        if t > 0 and t < 1 then times[t] = true end
+    end
+    for _, k in gp.Transparency.Keypoints do
+        local t = k.Time + shift
+        if t > 0 and t < 1 then times[t] = true end
+    end
+    local sorted = {}
+    for t, _ in times do table.insert(sorted, t) end
+    table.sort(sorted)
+    local stops = {}
+    for _, t in sorted do
+        local u = math.clamp(t - shift, 0, 1)
+        local c = gp.Color:Evaluate(u)
+        local a = gp.Transparency:Evaluate(u)
+        local tint = Color3.new(color.R * c.R, color.G * c.G, color.B * c.B)
+        local alpha = 1 - math.clamp(1 - (1 - transparency) * (1 - a), 0, 1)
+        table.insert(stops, { t, rgba(tint, 1 - alpha) })
+    end
+    return stops
+end
+
+-- The text an entry shows, and its colour and transparency: a TextBox
+-- shows its PlaceholderText while empty.
+local function shownText(object: any, props: any): (string, any, number)
+    local text = Gui.contentText(props)
+    if object._class.name == "TextBox" then
+        local preedit = object._preedit
+        if preedit != nil and preedit != "" then
+            local at = math.clamp(props.CursorPosition, 1, #text + 1)
+            text = string.sub(text, 1, at - 1) .. preedit .. string.sub(text, at)
+        end
+        if text == "" then
+            return props.PlaceholderText, props.PlaceholderColor3, props.TextTransparency
+        end
+    end
+    return text, props.TextColor3, props.TextTransparency
+end
+
 -- Frost rotates radians clockwise, which on a +Y-down screen is the same
 -- sense as the layout's angle.
 function methods.drawEntry(self, playerGui: any, entry: any)
@@ -91,6 +188,7 @@ function methods.drawEntry(self, playerGui: any, entry: any)
     local w, h = entry.w, entry.h
     local angle = entry.angle
     local rotation = angle != 0 and angle or nil
+    local scale = entry.scale ?? 1
 
     -- The centre of the box in the window: the point a rotated box turns
     -- about, so every shape is drawn anchored there.
@@ -108,9 +206,26 @@ function methods.drawEntry(self, playerGui: any, entry: any)
                 color = darken(color, 0.12)
             end
         end
-        hud:rect(centreX, centreY, w, h, rgba(color, props.BackgroundTransparency), {
-            anchor = "center", radius = radius, rotation = rotation
-        })
+        local gradient = entry.gradient
+        if gradient != nil and gradient._props.Enabled then
+            local stops = gradientStops(gradient, color, props.BackgroundTransparency)
+            local parts = {}
+            for _, stop in stops do table.insert(parts, string.format("%.4f%s", stop[1], stop[2])) end
+            local version = table.concat(parts, ",") .. "|" .. tostring(gradient._props.Rotation) .. "|" .. radius
+            local degrees = gradient._props.Rotation
+            hud:panel(object, centreX, centreY, w, h, function(canvas, cw, ch)
+                local ui_stops = {}
+                for _, stop in stops do table.insert(ui_stops, { stop[1], stop[2] }) end
+                canvas:fillRect(0, 0, cw, ch, "#ffffff", {
+                    radius = radius,
+                    gradient = { stops = ui_stops, angle = degrees }
+                })
+            end, { version = version, anchor = "center", rotation = rotation })
+        else
+            hud:rect(centreX, centreY, w, h, rgba(color, props.BackgroundTransparency), {
+                anchor = "center", radius = radius, rotation = rotation
+            })
+        end
     end
 
     -- Image.
@@ -140,25 +255,35 @@ function methods.drawEntry(self, playerGui: any, entry: any)
     -- Text.
     local stroke = entry.stroke
     local strokeText = false
-    if ancestry.TextLabel or ancestry.TextButton then
+    local isText = ancestry.TextLabel or ancestry.TextButton or ancestry.TextBox
+    if isText then
         strokeText = stroke != nil and stroke._props.ApplyStrokeMode == "Contextual"
-        local text = props.Text
-        if text != "" and props.TextTransparency < 1 then
+        local text, textColor3, textTransparency = shownText(object, props)
+        local size = props.TextSize * scale
+        if props.TextScaled and text != "" then
+            size = self:scaledSize(entry, text, props)
+        elseif entry.textSize != nil then
+            local tp = entry.textSize._props
+            size = math.clamp(size, tp.MinTextSize, math.max(tp.MaxTextSize, tp.MinTextSize))
+        end
+        local focused = object._class.name == "TextBox" and Gui.focusedTextBox() == object
+        if text != "" and textTransparency < 1 then
             -- Placed in the content box, which UIPadding insets.
             local ax, ay = ALIGN_X[props.TextXAlignment], ALIGN_Y[props.TextYAlignment]
             local options = {
-                size = props.TextSize,
-                color = rgba(props.TextColor3, props.TextTransparency),
+                size = size,
+                color = rgba(textColor3, textTransparency),
                 font = props.Font,
                 lineHeight = props.LineHeight != 1 and props.LineHeight or nil,
                 rotation = rotation
             }
             local px = entry.cx + entry.cw * ax
-            if props.TextWrapped or props.TextTruncate == "AtEnd" then
+            if props.TextWrapped or props.TextTruncate == "AtEnd" or props.TextScaled then
                 -- Bounded to the box: frost aligns inside maxWidth, so the
                 -- anchor is the box's left edge.
-                options.maxWidth = entry.cw
+                options.maxWidth = math.max(entry.cw, 1)
                 options.overflow = props.TextTruncate == "AtEnd" and "ellipsis" or "wrap"
+                if not props.TextWrapped and props.TextScaled then options.overflow = "clip" end
                 options.align = string.lower(props.TextXAlignment)
                 px = entry.cx
                 ax = 0
@@ -167,13 +292,31 @@ function methods.drawEntry(self, playerGui: any, entry: any)
             local sx, sy = Gui.toScreen(entry, px, py)
             options.anchor = { ax, ay }
 
+            -- The selection, behind the text, on one line.
+            if focused and not props.MultiLine then
+                local from = props.SelectionStart
+                local to = props.CursorPosition
+                if from >= 1 and to >= 1 and from != to then
+                    local a, b = math.min(from, to), math.max(from, to)
+                    local measure = { size = size, font = props.Font }
+                    local full = hud:measure(text, measure)
+                    local left = hud:measure(string.sub(text, 1, a - 1), measure)
+                    local right = hud:measure(string.sub(text, 1, b - 1), measure)
+                    local origin = entry.cx + (entry.cw - full) * ALIGN_X[props.TextXAlignment]
+                    local lineH = size * 1.3
+                    local top = entry.cy + (entry.ch - lineH) * ALIGN_Y[props.TextYAlignment]
+                    local mx, my = Gui.toScreen(entry, origin + left, top)
+                    hud:rect(mx, my, right - left, lineH, "#3a7bd580", { rotation = rotation })
+                end
+            end
+
             local outline = nil
             local outlineWidth = 0
             if strokeText then
                 local sp = stroke._props
                 if sp.Transparency < 1 and sp.Thickness > 0 then
                     outline = rgba(sp.Color, sp.Transparency)
-                    outlineWidth = sp.Thickness
+                    outlineWidth = sp.Thickness * scale
                 end
             elseif props.TextStrokeTransparency < 1 then
                 outline = rgba(props.TextStrokeColor3, props.TextStrokeTransparency)
@@ -182,22 +325,62 @@ function methods.drawEntry(self, playerGui: any, entry: any)
             if outline != nil then
                 -- Copies of the same cached texture, so an outline costs
                 -- eight quads and no drawing.
-                local textColor = options.color
+                local color = options.color
                 options.color = outline
                 for i = 1, #STROKE do
                     local dx, dy = STROKE[i][1] * outlineWidth, STROKE[i][2] * outlineWidth
                     hud:text(sx + dx, sy + dy, text, options)
                 end
-                options.color = textColor
+                options.color = color
             end
             hud:text(sx, sy, text, options)
+        end
+
+        -- The caret, after the character before it, blinking.
+        if focused and not props.MultiLine then
+            local blink = object._blink ?? 0
+            if ((os.clock() - blink) % BLINK) < BLINK / 2 then
+                local real = Gui.contentText(props)
+                local measure = { size = size, font = props.Font }
+                local full = real != "" and hud:measure(real, measure) or 0
+                local at = math.clamp(props.CursorPosition, 1, #real + 1)
+                local before = at > 1 and hud:measure(string.sub(real, 1, at - 1), measure) or 0
+                local origin = entry.cx + (entry.cw - full) * ALIGN_X[props.TextXAlignment]
+                local lineH = size * 1.3
+                local top = entry.cy + (entry.ch - lineH) * ALIGN_Y[props.TextYAlignment]
+                local cx, cy = Gui.toScreen(entry, origin + before, top)
+                hud:rect(cx, cy, math.max(1, scale), lineH, rgba(props.TextColor3, 0), { rotation = rotation })
+            end
+        end
+    end
+
+    -- Scroll bars: a thumb sized to how much of the canvas shows.
+    if entry.canvasW != nil and props.ScrollBarThickness > 0 and props.ScrollBarImageTransparency < 1 then
+        local t = props.ScrollBarThickness * scale
+        local color = rgba(props.ScrollBarImageColor3, props.ScrollBarImageTransparency)
+        local direction = props.ScrollingDirection
+        if direction != "X" and entry.canvasH > entry.ch + 0.5 and h > 0 then
+            local thumb = math.max(h * entry.ch / entry.canvasH, t)
+            local travel = h - thumb
+            local y = entry.y + travel * (entry.scrollY / math.max(entry.canvasH - entry.ch, 1))
+            local x = entry.x + w - t
+            local sx, sy = Gui.toScreen(entry, x, y)
+            hud:rect(sx, sy, t, thumb, color, { radius = t / 2, rotation = rotation })
+        end
+        if direction != "Y" and entry.canvasW > entry.cw + 0.5 and w > 0 then
+            local thumb = math.max(w * entry.cw / entry.canvasW, t)
+            local travel = w - thumb
+            local x = entry.x + travel * (entry.scrollX / math.max(entry.canvasW - entry.cw, 1))
+            local y = entry.y + h - t
+            local sx, sy = Gui.toScreen(entry, x, y)
+            hud:rect(sx, sy, thumb, t, color, { radius = t / 2, rotation = rotation })
         end
     end
 
     -- Border stroke, outside the box, as Roblox draws it.
     if stroke != nil and not strokeText then
         local sp = stroke._props
-        local t = sp.Thickness
+        local t = sp.Thickness * scale
         if t > 0 and sp.Transparency < 1 and w > 0 and h > 0 then
             hud:strokeRect(centreX, centreY, w + t * 2, h + t * 2, rgba(sp.Color, sp.Transparency), {
                 anchor = "center",
@@ -206,14 +389,22 @@ function methods.drawEntry(self, playerGui: any, entry: any)
                 rotation = rotation
             })
         end
+    elseif (props.BorderSizePixel ?? 0) > 0 and props.BackgroundTransparency < 1 and w > 0 and h > 0 then
+        -- The classic border, outside the box, as transparent as the
+        -- background.
+        local t = props.BorderSizePixel * scale
+        hud:strokeRect(centreX, centreY, w + t * 2, h + t * 2,
+            rgba(props.BorderColor3, props.BackgroundTransparency), {
+                anchor = "center", width = t, rotation = rotation
+            })
     end
 end
 
 -- Lays out the PlayerGui and queues it into the frost layer. Nothing is
 -- drawn until `render` hands the layer a frame.
-function methods.draw(self, playerGui: any)
+function methods.draw(self, playerGui: any, camera: any?, workspace: any?)
     local width, height = self.window:size()
-    local entries = Gui.layout(playerGui, width, height)
+    local entries = Gui.layout(playerGui, width, height, camera, workspace)
     self.stats.objects = #entries
 
     local hud = self.layer
@@ -230,7 +421,17 @@ function methods.draw(self, playerGui: any)
                     math.max(clipped[3] - clipped[1], 0), math.max(clipped[4] - clipped[2], 0))
             end
         end
-        self:drawEntry(playerGui, entry)
+        -- A CanvasGroup's GroupTransparency fades its subtree.
+        local opacity = entry.opacity ?? 1
+        if opacity < 1 then
+            if opacity > 0 then
+                hud:pushOpacity(opacity)
+                self:drawEntry(playerGui, entry)
+                hud:popOpacity()
+            end
+        else
+            self:drawEntry(playerGui, entry)
+        end
     end
     if clipped != nil then hud:popClip() end
 end

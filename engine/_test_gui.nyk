@@ -407,6 +407,187 @@ do
     lscreen:Destroy()
 end
 
+print("UIGridLayout")
+do
+    local g = Instance.new("PlayerGui")
+    local screen = Instance.new("ScreenGui", { Parent = g })
+    local holder = Instance.new("Frame", { Size = UDim2.fromOffset(180, 300), Parent = screen })
+    local grid = Instance.new("UIGridLayout", {
+        CellSize = UDim2.fromOffset(50, 40), CellPadding = UDim2.fromOffset(10, 10), Parent = holder
+    })
+    local cells = {}
+    for i = 1, 5 do
+        cells[i] = Instance.new("Frame", { Name = "C" .. i, LayoutOrder = i, Size = UDim2.fromOffset(5, 5), Parent = holder })
+    end
+    Gui.layout(g, 800, 600)
+    check("cells fill a row first", cells[2].AbsolutePosition == Vector2.new(60, 0), tostring(cells[2].AbsolutePosition))
+    check("and wrap when the row is full", cells[4].AbsolutePosition == Vector2.new(0, 50), tostring(cells[4].AbsolutePosition))
+    check("CellSize replaces Size", cells[1].AbsoluteSize == Vector2.new(50, 40))
+    check("AbsoluteCellCount", grid.AbsoluteCellCount == Vector2.new(3, 2), tostring(grid.AbsoluteCellCount))
+    check("AbsoluteContentSize", grid.AbsoluteContentSize == Vector2.new(170, 90), tostring(grid.AbsoluteContentSize))
+    grid.FillDirectionMaxCells = 2
+    Gui.layout(g, 800, 600)
+    check("FillDirectionMaxCells caps a row", cells[3].AbsolutePosition == Vector2.new(0, 50))
+    grid.StartCorner = "TopRight"
+    Gui.layout(g, 800, 600)
+    check("StartCorner TopRight starts on the right", cells[1].AbsolutePosition == Vector2.new(60, 0),
+        tostring(cells[1].AbsolutePosition))
+end
+
+print("Size modifiers")
+do
+    local g = Instance.new("PlayerGui")
+    local screen = Instance.new("ScreenGui", { Parent = g })
+    local scaled = Instance.new("Frame", { Position = UDim2.fromOffset(10, 10), Size = UDim2.fromOffset(100, 50), Parent = screen })
+    Instance.new("UIScale", { Scale = 2, Parent = scaled })
+    local inner = Instance.new("Frame", { Position = UDim2.fromOffset(10, 5), Size = UDim2.fromOffset(20, 20), Parent = scaled })
+    local aspect = Instance.new("Frame", { Size = UDim2.fromOffset(200, 100), Parent = screen })
+    Instance.new("UIAspectRatioConstraint", { AspectRatio = 1, Parent = aspect })
+    local clamped = Instance.new("Frame", { Size = UDim2.fromScale(1, 1), Parent = screen })
+    Instance.new("UISizeConstraint", { MaxSize = Vector2.new(50, 60), Parent = clamped })
+    local square = Instance.new("Frame", { Size = UDim2.fromScale(0.5, 0.5), SizeConstraint = "RelativeXX", Parent = screen })
+    local grow = Instance.new("TextLabel", { Size = UDim2.fromOffset(0, 20), AutomaticSize = "X",
+        Text = "A fairly long label that grows", Parent = screen })
+    Gui.layout(g, 800, 600)
+    check("UIScale scales its object", scaled.AbsoluteSize == Vector2.new(200, 100), tostring(scaled.AbsoluteSize))
+    check("and the offsets inside it", inner.AbsoluteSize == Vector2.new(40, 40) and inner.AbsolutePosition == Vector2.new(30, 20),
+        tostring(inner.AbsolutePosition) .. " " .. tostring(inner.AbsoluteSize))
+    check("UIAspectRatioConstraint fits the ratio", aspect.AbsoluteSize == Vector2.new(100, 100), tostring(aspect.AbsoluteSize))
+    check("UISizeConstraint caps the size", clamped.AbsoluteSize == Vector2.new(50, 60), tostring(clamped.AbsoluteSize))
+    check("SizeConstraint RelativeXX sizes against the width", square.AbsoluteSize == Vector2.new(400, 400), tostring(square.AbsoluteSize))
+    check("AutomaticSize X grows to the text", grow.AbsoluteSize.X > 100 and grow.AbsoluteSize.Y == 20, tostring(grow.AbsoluteSize))
+    check("TextBounds measures the text", grow.TextBounds.X > 100)
+    local rich = Instance.new("TextLabel", { RichText = true, Text = "<b>Hi</b> &amp; <font color=\"#f00\">bye</font>" })
+    check("ContentText strips RichText markup", rich.ContentText == "Hi & bye", rich.ContentText)
+end
+
+print("ScrollingFrame")
+do
+    local g = Instance.new("PlayerGui")
+    local screen = Instance.new("ScreenGui", { Parent = g })
+    local scroller = Instance.new("ScrollingFrame", {
+        Position = UDim2.fromOffset(100, 100), Size = UDim2.fromOffset(200, 200),
+        CanvasSize = UDim2.fromOffset(0, 1000), Parent = screen
+    })
+    local deep = Instance.new("TextButton", { Position = UDim2.fromOffset(0, 500), Size = UDim2.fromOffset(100, 40), Parent = scroller })
+    Gui.layout(g, 800, 600)
+    check("children sit on the canvas", deep.AbsolutePosition == Vector2.new(100, 600), tostring(deep.AbsolutePosition))
+    check("AbsoluteCanvasSize", scroller.AbsoluteCanvasSize == Vector2.new(200, 1000), tostring(scroller.AbsoluteCanvasSize))
+    scroller.CanvasPosition = Vector2.new(0, 300)
+    Gui.layout(g, 800, 600)
+    check("CanvasPosition shifts the canvas", deep.AbsolutePosition == Vector2.new(100, 300), tostring(deep.AbsolutePosition))
+    local wheel = { kind = "scroll", dx = 0, dy = -1, unit = "lines", x = 150, y = 150 }
+    local consumed = Gui.input(g, { wheel })
+    check("the wheel scrolls it by ScrollingSpeed", scroller.CanvasPosition == Vector2.new(0, 340), tostring(scroller.CanvasPosition))
+    check("and is consumed", consumed[wheel] == true)
+    Gui.layout(g, 800, 600)
+    Gui.input(g, { { kind = "scroll", dx = 0, dy = -100, unit = "lines", x = 150, y = 150 } })
+    check("scrolling stops at the end", scroller.CanvasPosition == Vector2.new(0, 800), tostring(scroller.CanvasPosition))
+    Gui.layout(g, 800, 600)
+    local hidden = Gui.objectsAt(g, 150, 50)
+    check("what is scrolled out is clipped from hit tests", #hidden == 0)
+    local outside = { kind = "scroll", dx = 0, dy = -1, unit = "lines", x = 500, y = 500 }
+    check("a wheel elsewhere is not consumed", Gui.input(g, { outside })[outside] == nil)
+
+    local listed = Instance.new("ScrollingFrame", {
+        Position = UDim2.fromOffset(400, 0), Size = UDim2.fromOffset(100, 100),
+        CanvasSize = UDim2.new(), AutomaticCanvasSize = "Y", Parent = screen
+    })
+    Instance.new("UIListLayout", { Parent = listed })
+    for i = 1, 6 do Instance.new("Frame", { Size = UDim2.new(1, 0, 0, 50), LayoutOrder = i, Parent = listed }) end
+    Gui.layout(g, 800, 600)
+    check("AutomaticCanvasSize grows to the content", listed.AbsoluteCanvasSize.Y == 300, tostring(listed.AbsoluteCanvasSize))
+end
+
+print("TextBox")
+do
+    local g = Instance.new("PlayerGui")
+    local screen = Instance.new("ScreenGui", { Parent = g })
+    local box = Instance.new("TextBox", { Position = UDim2.fromOffset(10, 10), Size = UDim2.fromOffset(200, 30),
+        Text = "old", PlaceholderText = "Type here", Parent = screen })
+    local other = Instance.new("TextButton", { Position = UDim2.fromOffset(300, 10), Size = UDim2.fromOffset(50, 30), Parent = screen })
+    local focused, lost, enter = 0, 0, nil
+    box.Focused:Connect(function() focused += 1 end)
+    box.FocusLost:Connect(function(pressed) lost += 1; enter = pressed end)
+    Gui.layout(g, 800, 600)
+    Gui.input(g, { { kind = "mousedown", button = "left", x = 50, y = 20 }, { kind = "mouseup", button = "left", x = 50, y = 20 } })
+    check("a click focuses a TextBox", box:IsFocused() and focused == 1)
+    check("ClearTextOnFocus empties it", box.Text == "")
+    local typed = { kind = "textinput", text = "hello" }
+    local key = { kind = "keydown", key = "h", mods = {} }
+    local consumed = Gui.input(g, { key, typed })
+    check("typing inserts text", box.Text == "hello", box.Text)
+    check("keys are the box's while it has focus", consumed[key] == true and consumed[typed] == true)
+    check("the caret follows", box.CursorPosition == 6)
+    Gui.input(g, { { kind = "keydown", key = "backspace", mods = {} } })
+    check("backspace deletes a character", box.Text == "hell", box.Text)
+    Gui.input(g, { { kind = "keydown", key = "arrowleft", mods = {} }, { kind = "keydown", key = "arrowleft", mods = {} },
+        { kind = "textinput", text = "é" } })
+    check("arrows move the caret for an insert", box.Text == "heéll", box.Text)
+    Gui.input(g, { { kind = "keydown", key = "backspace", mods = {} } })
+    check("backspace takes a whole UTF-8 character", box.Text == "hell", box.Text)
+    Gui.input(g, { { kind = "keydown", key = "a", mods = { ctrl = true } }, { kind = "textinput", text = "new" } })
+    check("ctrl+a selects all, typing replaces it", box.Text == "new", box.Text)
+    Gui.input(g, { { kind = "keydown", key = "home", mods = {} }, { kind = "keydown", key = "delete", mods = {} } })
+    check("home and delete", box.Text == "ew", box.Text)
+    Gui.input(g, { { kind = "textinput", text = "a\nb" } })
+    check("a single-line box turns newlines into spaces", box.Text == "a bew", box.Text)
+    Gui.input(g, { { kind = "keydown", key = "enter", mods = {} } })
+    check("enter releases focus with enterPressed", not box:IsFocused() and lost == 1 and enter == true)
+    check("the caret is gone", box.CursorPosition == -1)
+    local after = { kind = "textinput", text = "x" }
+    Gui.input(g, { after })
+    check("typing without focus changes nothing", box.Text == "a bew")
+
+    box.ClearTextOnFocus = false
+    box:CaptureFocus()
+    check("CaptureFocus focuses", box:IsFocused() and focused == 2 and box.Text == "a bew")
+    Gui.input(g, { { kind = "mousedown", button = "left", x = 320, y = 20 }, { kind = "mouseup", button = "left", x = 320, y = 20 } })
+    check("a click elsewhere releases it", not box:IsFocused() and lost == 2 and enter == false)
+    box.MultiLine = true
+    box:CaptureFocus()
+    Gui.input(g, { { kind = "keydown", key = "end", mods = {} }, { kind = "keydown", key = "enter", mods = {} },
+        { kind = "textinput", text = "z" } })
+    check("enter in a MultiLine box is a newline", box.Text == "a bew\nz", box.Text)
+    Gui.input(g, { { kind = "keydown", key = "escape", mods = {} } })
+    check("escape releases it without enterPressed", not box:IsFocused() and enter == false)
+    box:CaptureFocus()
+    box:Destroy()
+    check("a destroyed box loses focus", Gui.focusedTextBox() == nil)
+end
+
+print("CanvasGroup and BillboardGui")
+do
+    local g = Instance.new("PlayerGui")
+    local screen = Instance.new("ScreenGui", { Parent = g })
+    local group = Instance.new("CanvasGroup", { GroupTransparency = 0.5, Size = UDim2.fromOffset(100, 100), Parent = screen })
+    local child = Instance.new("Frame", { Size = UDim2.fromOffset(10, 10), Parent = group })
+    local entries = Gui.layout(g, 800, 600)
+    local found = nil
+    for _, entry in entries do if entry.object == child then found = entry end end
+    check("a CanvasGroup fades its children", found != nil and near(found.opacity, 0.5))
+
+    local world = Instance.new("DataModel")
+    local camera = world.Workspace.CurrentCamera
+    camera.CFrame = khione.CFrame.new(0, 0, 0)
+    camera.FieldOfView = 70
+    local part = Instance.new("Part", { CFrame = khione.CFrame.new(0, 0, -10), Parent = world.Workspace })
+    local board = Instance.new("BillboardGui", { Size = UDim2.new(2, 0, 1, 0), Adornee = part, Parent = world.PlayerGui })
+    local label = Instance.new("TextLabel", { Size = UDim2.fromScale(1, 1), Parent = board })
+    Gui.layout(world.PlayerGui, 800, 600, camera, world.Workspace)
+    local pps = 600 / (2 * math.tan(math.rad(35)) * 10)
+    check("a BillboardGui is sized in studs at its distance", near(label.AbsoluteSize.X, 2 * pps, 0.01),
+        tostring(label.AbsoluteSize) .. " vs " .. tostring(2 * pps))
+    check("and centred on its part", near(label.AbsolutePosition.X + label.AbsoluteSize.X / 2, 400, 0.01)
+        and near(label.AbsolutePosition.Y + label.AbsoluteSize.Y / 2, 300, 0.01), tostring(label.AbsolutePosition))
+    part.CFrame = khione.CFrame.new(0, 0, 10)
+    local list = Gui.layout(world.PlayerGui, 800, 600, camera, world.Workspace)
+    check("one behind the camera is not drawn", #list == 0)
+    part.CFrame = khione.CFrame.new(0, 0, -10)
+    board.MaxDistance = 5
+    check("nor one beyond MaxDistance", #Gui.layout(world.PlayerGui, 800, 600, camera, world.Workspace) == 0)
+end
+
 -- RENDERING -----------------------------------------------------------------
 
 if not gpu.isAvailable() or not ui.isAvailable() then
@@ -581,6 +762,123 @@ draw()
 check("a rotated Frame turns about its centre",
     is(70, 70, 200, 40, 60) and is(30, 30, 0, 0, 0), rgb(70, 70) .. " / " .. rgb(30, 30))
 box.Rotation = 0
+
+print("Rendering UI elements")
+do
+    layer.Enabled = false
+    local ui2 = Instance.new("ScreenGui", { Parent = hud })
+
+    -- A gradient from red to blue, left to right.
+    local graded = Instance.new("Frame", {
+        Position = UDim2.fromOffset(10, 10), Size = UDim2.fromOffset(100, 40),
+        BackgroundColor3 = Color3.new(1, 1, 1), Parent = ui2
+    })
+    Instance.new("UIGradient", {
+        Color = khione.ColorSequence.new(Color3.new(1, 0, 0), Color3.new(0, 0, 1)), Parent = graded
+    })
+    draw()
+    local lr, lg, lb = pixel(14, 30)
+    local rr, rg, rb = pixel(106, 30)
+    check("a UIGradient shades the background", lr > 200 and lb < 60 and rb > 200 and rr < 60,
+        rgb(14, 30) .. " / " .. rgb(106, 30))
+    graded:Destroy()
+
+    -- A border, outside the box.
+    local bordered = Instance.new("Frame", {
+        Position = UDim2.fromOffset(20, 20), Size = UDim2.fromOffset(40, 40),
+        BackgroundColor3 = Color3.fromRGB(0, 0, 0), BorderSizePixel = 3,
+        BorderColor3 = Color3.fromRGB(0, 255, 0), Parent = ui2
+    })
+    draw()
+    check("BorderSizePixel draws a border around the box", is(18, 40, 0, 255, 0, 30), rgb(18, 40))
+    bordered:Destroy()
+
+    -- A CanvasGroup at half transparency over black.
+    local group = Instance.new("CanvasGroup", {
+        Position = UDim2.fromOffset(10, 10), Size = UDim2.fromOffset(60, 60),
+        BackgroundColor3 = Color3.fromRGB(200, 200, 200), GroupTransparency = 0.5, Parent = ui2
+    })
+    local inGroup = Instance.new("Frame", {
+        Position = UDim2.fromOffset(30, 30), Size = UDim2.fromOffset(20, 20),
+        BackgroundColor3 = Color3.fromRGB(200, 0, 0), Parent = group
+    })
+    draw()
+    local gr = pixel(40, 40)
+    -- Faded per object, so the child shows the faded parent through it:
+    -- 0.5 * 200 + 0.5 * (0.5 * 200) = 150.
+    check("GroupTransparency fades a CanvasGroup's children", gr > 135 and gr < 165, rgb(40, 40))
+    group:Destroy()
+
+    -- A ScrollingFrame: scrolled content, clipped, with a bar.
+    local scroller = Instance.new("ScrollingFrame", {
+        Position = UDim2.fromOffset(100, 50), Size = UDim2.fromOffset(100, 100),
+        CanvasSize = UDim2.fromOffset(0, 400), BackgroundTransparency = 1,
+        ScrollBarImageColor3 = Color3.fromRGB(255, 255, 255), ScrollBarImageTransparency = 0,
+        Parent = ui2
+    })
+    Instance.new("Frame", {
+        Position = UDim2.fromOffset(0, 150), Size = UDim2.fromOffset(80, 50),
+        BackgroundColor3 = Color3.fromRGB(0, 0, 255), Parent = scroller
+    })
+    draw()
+    check("content below the window is clipped", is(130, 140, 0, 0, 0), rgb(130, 140))
+    check("a scroll bar shows how much is visible", is(194, 60, 255, 255, 255, 3) and is(194, 140, 0, 0, 0),
+        rgb(194, 60) .. " / " .. rgb(194, 140))
+    scroller.CanvasPosition = Vector2.new(0, 120)
+    draw()
+    check("scrolled into view", is(130, 90, 0, 0, 255), rgb(130, 90))
+    scroller:Destroy()
+
+    -- TextScaled grows the text to the box.
+    local small = Instance.new("TextLabel", {
+        Position = UDim2.fromOffset(0, 0), Size = UDim2.fromOffset(300, 120),
+        BackgroundTransparency = 1, Text = "WW", TextColor3 = Color3.new(1, 1, 1),
+        TextSize = 8, Parent = ui2
+    })
+    local function lit(): number
+        local count = 0
+        for y = 0, 119, 4 do
+            for x = 0, 299, 4 do
+                local r = pixel(x, y)
+                if r > 128 then count += 1 end
+            end
+        end
+        return count
+    end
+    draw()
+    local before = lit()
+    small.TextScaled = true
+    draw()
+    local after = lit()
+    check("TextScaled fills the box", after > before * 10, tostring(before) .. " -> " .. tostring(after))
+    small:Destroy()
+
+    -- A TextBox shows its placeholder while empty.
+    local field = Instance.new("TextBox", {
+        Position = UDim2.fromOffset(0, 0), Size = UDim2.fromOffset(300, 120),
+        BackgroundTransparency = 1, Text = "", PlaceholderText = "WWWW", TextSize = 60,
+        PlaceholderColor3 = Color3.new(1, 1, 1), Parent = ui2
+    })
+    draw()
+    check("an empty TextBox shows its PlaceholderText", lit() > 20, tostring(lit()))
+    field:Destroy()
+
+    -- A BillboardGui over a part in the world.
+    camera.CFrame = khione.CFrame.new(0, 0, 0)
+    local part = Instance.new("Part", { CFrame = khione.CFrame.new(0, 0, -20), Transparency = 1, Parent = world.Workspace })
+    local board = Instance.new("BillboardGui", { Size = UDim2.fromOffset(40, 40), Adornee = part, Parent = hud })
+    Instance.new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.fromRGB(255, 0, 255), Parent = board })
+    overlay:draw(hud, camera, world.Workspace)
+    local presented, read, pw, ph = renderer:render(world.Workspace, world.Lighting, camera, true, overlay)
+    pixels, pixelWidth = read, pw
+    local lw, lh = window:size()
+    check("a BillboardGui draws over its part", is(lw / 2, lh / 2, 255, 0, 255), rgb(lw / 2, lh / 2))
+    board:Destroy()
+    part:Destroy()
+
+    ui2:Destroy()
+    layer.Enabled = true
+end
 
 print("Over a 3D world")
 Instance.new("Part", {
