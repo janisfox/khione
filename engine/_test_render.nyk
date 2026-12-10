@@ -249,6 +249,183 @@ for x = 0, pixelWidth - 1, 7 do
 end
 check("both batches reached the screen", painted > 200, tostring(painted) .. " sampled pixels lit")
 
+workspace:ClearAllChildren()
+camera = Instance.new("Camera", { Parent = workspace })
+camera.CFrame = CFrame.lookAt(Vector3.new(0, 0, 12), Vector3.zero)
+
+print("Shapes")
+local ball = Instance.new("Part", {
+    Shape = "Ball", Size = Vector3.new(8, 8, 8), CFrame = CFrame.new(0, 0, 0),
+    Color = Color3.fromRGB(0, 255, 0), Material = "Neon", Parent = workspace
+})
+draw()
+r, g, b, a = centre()
+check("a ball covers its centre", g > 250 and r < 5, describe(r, g, b, a))
+-- The corner of the ball's bounding square, just inside it: a box would
+-- cover it, a ball does not.
+local function project(x: number, y: number, z: number): (number, number)
+    local vp = camera:WorldToViewportPoint(Vector3.new(x, y, z))
+    return math.floor(vp.X / camera.ViewportSize.X * pixelWidth), math.floor(vp.Y / camera.ViewportSize.Y * pixelHeight)
+end
+local cx, cy = project(3.6, 3.6, 4)
+r, g, b, a = pixelAt(cx, cy)
+check("a ball is round: its bounding corner is sky", g < 5, describe(r, g, b, a))
+ball.Shape = "Block"
+draw()
+r, g, b, a = pixelAt(cx, cy)
+check("the same part as a block covers the corner", g > 250, describe(r, g, b, a))
+ball:Destroy()
+
+local wedge = Instance.new("WedgePart", {
+    Size = Vector3.new(8, 8, 8), CFrame = CFrame.new(0, 0, 0) * CFrame.Angles(0, math.pi / 2, 0),
+    Color = Color3.fromRGB(0, 0, 255), Material = "Neon", Parent = workspace
+})
+draw()
+-- Seen from the side: the slope leaves the upper-left triangle empty.
+local ux, uy = project(-3, 3, 4)
+local lx, ly = project(3, -3, 4)
+local ur, ug, ub = pixelAt(ux, uy)
+local lr, lg, lb = pixelAt(lx, ly)
+check("a wedge is cut on its slope", (ub < 5) != (lb < 5),
+    describe(ur, ug, ub, 255) .. " / " .. describe(lr, lg, lb, 255))
+wedge:Destroy()
+
+print("Culling")
+for i = 1, 10 do
+    Instance.new("Part", { Size = Vector3.new(1, 1, 1), CFrame = CFrame.new(0, 0, 40 + i), Parent = workspace })
+end
+Instance.new("Part", { Size = Vector3.new(1, 1, 1), CFrame = CFrame.new(0, 0, 0), Parent = workspace })
+draw()
+check("parts behind the camera are culled", renderer.stats.culled == 10 and renderer.stats.parts == 1,
+    tostring(renderer.stats.culled) .. " culled, " .. tostring(renderer.stats.parts) .. " drawn")
+workspace:ClearAllChildren()
+camera = Instance.new("Camera", { Parent = workspace })
+camera.CFrame = CFrame.lookAt(Vector3.new(0, 0, 12), Vector3.zero)
+
+print("Shadows")
+lighting.Ambient = Color3.fromRGB(40, 40, 40)
+lighting.SunColor = Color3.white
+lighting.Brightness = 1
+lighting.SunDirection = Vector3.new(0, 0, -1)
+local screen = Instance.new("Part", {
+    Size = Vector3.new(200, 200, 1), CFrame = CFrame.new(0, 0, 0),
+    Color = Color3.white, Material = "SmoothPlastic", Parent = workspace
+})
+-- A blocker between the sun and the screen, off to one side and out of
+-- the camera's view of the middle.
+local blocker = Instance.new("Part", {
+    Size = Vector3.new(2, 2, 2), CFrame = CFrame.new(0, 0, 4),
+    Color = Color3.white, Parent = workspace, Transparency = 0
+})
+blocker.CFrame = CFrame.new(0, 0, 4)
+-- The camera looks from the side so the blocker does not hide the patch.
+camera.CFrame = CFrame.lookAt(Vector3.new(6, 0, 10), Vector3.new(0, 0, 0))
+draw()
+local sx, sy = project(0, 0, 0.5)
+local shadowR = select(1, pixelAt(sx, sy))
+local litX, litY = project(-4, 0, 0.5)
+local litR2 = select(1, pixelAt(litX, litY))
+check("a part casts a shadow on what is behind it", shadowR < litR2 - 100,
+    tostring(shadowR) .. " in shadow vs " .. tostring(litR2) .. " lit")
+check("the shadow is the ambient level", math.abs(shadowR - 40) <= 6, tostring(shadowR))
+check("casters are counted", renderer.stats.casters == 2, tostring(renderer.stats.casters))
+blocker.CastShadow = false
+draw()
+check("CastShadow false casts none", select(1, pixelAt(sx, sy)) > 200, tostring(select(1, pixelAt(sx, sy))))
+blocker.CastShadow = true
+lighting.GlobalShadows = false
+draw()
+check("GlobalShadows false turns shadows off", select(1, pixelAt(sx, sy)) > 200)
+lighting.GlobalShadows = true
+blocker.Transparency = 0.5
+blocker.CFrame = CFrame.new(0, 0, 4)
+draw()
+local half = select(1, pixelAt(sx, sy))
+check("a half-transparent part casts a lighter shadow", half > shadowR + 30 and half < litR2 - 30, tostring(half))
+blocker:Destroy()
+
+print("Lights")
+lighting.Ambient = Color3.fromRGB(0, 0, 0)
+lighting.Brightness = 0
+camera.CFrame = CFrame.lookAt(Vector3.new(0, 0, 12), Vector3.zero)
+draw()
+check("no sun, no ambient: black", select(1, centre()) < 3, tostring(select(1, centre())))
+local bulb = Instance.new("Part", {
+    Size = Vector3.new(0.5, 0.5, 0.5), CFrame = CFrame.new(0, 0, 3), Material = "Neon",
+    Color = Color3.white, Parent = workspace
+})
+local point = Instance.new("PointLight", { Range = 12, Brightness = 2, Color = Color3.fromRGB(255, 120, 0), Parent = bulb })
+local cxp, cyp = project(2, 0, 0.5)
+draw()
+local pr, pg, pb = pixelAt(cxp, cyp)
+check("a point light lights the wall in its colour", pr > 100 and pg > 20 and pg < pr and pb < 10,
+    describe(pr, pg, pb, 255))
+check("lights are counted", renderer.stats.lights == 1)
+point.Range = 8
+draw()
+local fx, fy = project(9, 0, 0.5)
+check("beyond its range it adds nothing", select(1, pixelAt(fx, fy)) < 3, tostring(select(1, pixelAt(fx, fy))))
+point.Enabled = false
+draw()
+check("a disabled light is off", select(1, pixelAt(cxp, cyp)) < 3)
+point:Destroy()
+local spot = Instance.new("SpotLight", { Range = 20, Brightness = 3, Angle = 30, Face = "Back", Parent = bulb })
+draw()
+local inside = select(1, centre())
+local ox, oy = project(5, 0, 0.5)
+local outside = select(1, pixelAt(ox, oy))
+check("a spot light lights its cone", inside > 50 and outside < 5,
+    tostring(inside) .. " inside, " .. tostring(outside) .. " outside")
+spot:Destroy()
+bulb:Destroy()
+lighting.Brightness = 1
+lighting.Ambient = Color3.fromRGB(60, 60, 60)
+
+print("Sky, fog and grading")
+screen:Destroy()
+draw()
+r, g, b = centre()
+check("no Sky: the clear colour", r == 0 and g == 0 and b == 0, describe(r, g, b, 255))
+local skyObject = Instance.new("Sky", { Parent = lighting })
+lighting.SunDirection = Vector3.new(0.3, -1, 0.2)
+draw()
+r, g, b = centre()
+check("a Sky draws a sky", b > 100 and b > r, describe(r, g, b, 255))
+check("the sky is not a part", renderer.stats.drawCalls == 0)
+skyObject:Destroy()
+
+local fogged = Instance.new("Part", {
+    Size = Vector3.new(200, 200, 1), CFrame = CFrame.new(0, 0, -50),
+    Color = Color3.fromRGB(255, 0, 0), Material = "Neon", Parent = workspace
+})
+lighting.FogColor = Color3.fromRGB(0, 0, 255)
+lighting.FogStart = 0
+lighting.FogEnd = 70
+draw()
+r, g, b = centre()
+check("fog blends distant parts into the fog colour", r > 60 and b > 100, describe(r, g, b, 255))
+lighting.FogEnd = 100000
+local cc = Instance.new("ColorCorrectionEffect", { Saturation = -1, Parent = lighting })
+draw()
+r, g, b = centre()
+check("ColorCorrection desaturates", math.abs(r - g) <= 2 and math.abs(g - b) <= 2 and r > 20, describe(r, g, b, 255))
+cc.Saturation = 0
+cc.TintColor = Color3.fromRGB(0, 255, 255)
+draw()
+r, g, b = centre()
+check("ColorCorrection tints", r < 3, describe(r, g, b, 255))
+cc:Destroy()
+lighting.ExposureCompensation = -2
+fogged.Material = "SmoothPlastic"
+fogged.Color = Color3.white
+lighting.SunDirection = Vector3.new(0, 0, -1)
+draw()
+local dim = select(1, centre())
+lighting.ExposureCompensation = 0
+draw()
+check("exposure compensation darkens", dim < select(1, centre()) - 40, tostring(dim))
+check("the camera learns the viewport size", camera.ViewportSize.X > 0)
+
 renderer:close()
 window:close()
 

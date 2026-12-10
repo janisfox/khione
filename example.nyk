@@ -49,12 +49,19 @@ local run = game:GetService("RunService")
 local input = game:GetService("UserInputService")
 
 lighting.SkyColor = Color3.fromHex("#141824")
-lighting.Ambient = Color3.fromHex("#3a4458")
-lighting.SunColor = Color3.fromHex("#fff4e0")
-lighting.Brightness = 1.1
--- Down and across, so a box shows three distinguishable faces: bright top,
--- mid side, dark side. Straight down would leave all four walls identical.
-lighting.SunDirection = Vector3.new(-0.5, -1, -0.35)
+lighting.Ambient = Color3.fromHex("#2a3040")
+lighting.OutdoorAmbient = Color3.fromHex("#5a6478")
+lighting.SunColor = Color3.fromHex("#fff1dc")
+lighting.Brightness = 1.4
+lighting.ShadowSoftness = 0.3
+-- Late afternoon: the sun low enough to throw long shadows across the
+-- plaza. ClockTime moves the sun along its arc, as in Roblox.
+lighting.ClockTime = 16.2
+-- A sky with clouds, and a little haze to soften the distance.
+Instance.new("Sky", { Parent = lighting })
+Instance.new("Atmosphere", { Density = 0.25, Haze = 1, Color = Color3.fromHex("#c7d3e3"), Parent = lighting })
+Instance.new("Clouds", { Cover = 0.55, Density = 0.6, Parent = workspace })
+Instance.new("ColorCorrectionEffect", { Contrast = 0.06, Saturation = 0.08, Parent = lighting })
 
 Instance.new("Part", {
     Name = "Baseplate",
@@ -96,15 +103,43 @@ local monolith = Instance.new("Part", {
     Parent = workspace
 })
 
--- Neon, so it reads as something that emits rather than receives light.
+-- Neon, so it reads as something that emits rather than receives light --
+-- and a PointLight inside, so it actually does.
 local core = Instance.new("Part", {
     Name = "Core",
-    Size = Vector3.new(1.2, 1.2, 1.2),
+    Shape = "Ball",
+    Size = Vector3.new(1.4, 1.4, 1.4),
     CFrame = CFrame.new(0, 11, 0),
     Color = Color3.fromHex("#5ad1ff"),
     Material = "Neon",
+    CastShadow = false,
     Parent = workspace
 })
+Instance.new("PointLight", { Range = 24, Brightness = 2, Color = Color3.fromHex("#5ad1ff"), Parent = core })
+
+-- A ramp and a pile of loose parts that tumble down it: everything below
+-- is unanchored, so the physics step moves it.
+Instance.new("WedgePart", {
+    Name = "Ramp",
+    Size = Vector3.new(8, 5, 14),
+    CFrame = CFrame.new(-24, 2.5, -6) * CFrame.Angles(0, math.rad(90), 0),
+    Color = Color3.fromHex("#8a7f72"),
+    Material = "Brick",
+    Parent = workspace
+})
+for i = 1, 10 do
+    Instance.new("Part", {
+        Name = "Crate" .. tostring(i),
+        Shape = i % 3 == 0 and "Ball" or (i % 3 == 1 and "Block" or "Cylinder"),
+        Size = Vector3.new(1.8, 1.8, 1.8),
+        CFrame = CFrame.new(-29 + (i % 3) * 0.3, 7 + i * 2.2, -6 + (i % 2) * 1.5)
+            * CFrame.Angles(i * 0.4, i * 0.7, 0),
+        Color = Color3.fromHSV(0.02 + i * 0.06, 0.6, 0.9),
+        Material = i % 2 == 0 and "WoodPlanks" or "SmoothPlastic",
+        Anchored = false,
+        Parent = workspace
+    })
+end
 
 -- Exercises the blended pass: drawn after the solid parts, back to front.
 local pane = Instance.new("Part", {
@@ -372,10 +407,10 @@ run.Heartbeat:Connect(function(dt: number)
 end)
 
 if shotPath != nil then
-    -- Stepped first so the animation is somewhere interesting, and so the
-    -- camera handler has run at least once: the camera sits at its default
-    -- CFrame until PreRender moves it.
-    for _ = 1, 40 do
+    -- Stepped first so the animation is somewhere interesting, the crates
+    -- have landed, and the camera handler has run at least once: the
+    -- camera sits at its default CFrame until PreRender moves it.
+    for _ = 1, 150 do
         game:Step(1 / 60)
     end
 

@@ -1,243 +1,101 @@
 --!importall
 -- Walks the Workspace and draws it.
 --
--- One unit cube is uploaded at startup. Every Part is that same cube drawn
+-- One mesh per shape (Block, Ball, Cylinder, Wedge, CornerWedge, from
+-- engine/shapes.nyk) is uploaded once. Every part is its shape's mesh drawn
 -- again with a different matrix; nothing per-part is ever uploaded as
 -- geometry.
 --
--- A frame: collect visible parts into an opaque and a transparent list,
--- sort the transparent one back to front, write the scene uniform, write
--- the per-part data into uniform buffers of 512 parts each, then one
--- instanced draw per buffer.
+-- A frame:
+--   1. walk the Workspace: parts in view go into an opaque list per shape
+--      or the transparent list; shadow casters near the camera and lights
+--      are gathered on the same walk
+--   2. sort the transparent list back to front
+--   3. write the scene, light and caster uniforms
+--   4. write per-part data into uniform buffers of 512 parts each, then one
+--      instanced draw per buffer
+--   5. the sky behind it all, if the Lighting has a Sky
+--
+-- The shaders, and how shadows are traced without a shadow map, are in
+-- engine/shaders.nyk.
 --
 -- WHY INSTANCING, NOT A DRAW CALL PER PART
 --
 -- Forced by the runtime, not chosen for elegance. The obvious design -- one
 -- uniform buffer holding one matrix, write it, draw, repeat -- is broken
--- here, and silently. `buffer:write` is `queue.write_buffer`
--- (src/vm/libs/gpu.rs:1155), and queue writes are ordered BEFORE the
--- command buffer the draws are recorded into, so all the writes land first
--- and every draw reads the last one: every part renders with the final
--- part's transform, stacked in one place. No error, just one box where
--- there should be fifty.
+-- here, and silently. `buffer:write` is `queue.write_buffer`, and queue
+-- writes are ordered BEFORE the command buffer the draws are recorded into,
+-- so all the writes land first and every draw reads the last one: every
+-- part renders with the final part's transform, stacked in one place. No
+-- error, just one box where there should be fifty.
 --
 -- An array of per-part data indexed by @builtin(instance_index) needs one
 -- write and one draw instead. A uniform binding is only guaranteed 64 KiB,
 -- hence batching -- and a separate buffer per batch, because the write
 -- ordering above applies just as much to two writes of one buffer.
 --
--- WHY THE PER-PART DATA IS 96 BYTES
+-- WHY THE PER-PART DATA IS 112 BYTES
 --
--- Lighting needs the normal matrix, which is the inverse transpose of the
--- model matrix -- another 64 bytes and more CPU work per part per frame.
--- It is not needed: model3x3 = R * S, so its column j is R_j * s_j, and the
+-- Lighting needs the normal matrix, the inverse transpose of the model
+-- matrix -- another 64 bytes and more CPU work per part per frame. It is
+-- not needed: model3x3 = R * S, so its column j is R_j * s_j, and the
 -- normal matrix R * S^-1 has column j equal to model_j / s_j^2. The whole
 -- thing is recoverable from the model matrix plus three numbers.
 --
 --     model   mat4x4   64
 --     color   vec4     16   rgb + alpha
 --     params  vec4     16   1/sx^2, 1/sy^2, 1/sz^2, specular
+--     extra   vec4     16   own caster index, pattern, reflectance, -
 --
--- which is 16-byte aligned as a uniform array element must be, and fits 512
--- to a 48 KiB buffer.
+-- 512 of them is 57344 bytes, inside the 64 KiB.
 
 local gpu = require("@pkg/nyk/gpu")
 
 local Vector3 = require("@pkg/janis/khione/engine/vector3")
 local Matrix4 = require("@pkg/janis/khione/engine/matrix4")
+local Shapes = require("@pkg/janis/khione/engine/shapes")
+local Materials = require("@pkg/janis/khione/engine/materials")
+local Shaders = require("@pkg/janis/khione/engine/shaders")
 
 local Renderer = {}
 
--- 512 * 96 = 49152 bytes, inside the 64 KiB a uniform binding is
--- guaranteed. Past 682 it would exceed that and fail at the first draw,
--- not at allocation.
 local MAX_INSTANCES = 512
-local INSTANCE_STRIDE = 96
-local SCENE_BYTES = 128
+local INSTANCE_STRIDE = 112
+local SCENE_BYTES = 384
+local MAX_LIGHTS = 32
+local LIGHT_STRIDE = 64
+local MAX_CASTERS = 256
+local CASTER_STRIDE = 80
+-- Lights whose shadows are traced: each is a second shadow ray per pixel.
+local MAX_SHADOWED_LIGHTS = 4
+-- Parts further than this from the camera cast no shadow.
+local SHADOW_DISTANCE = 400
 
--- Specular strength per material. Negative is the sentinel for unlit, which
--- rides in the spare lane of `params` rather than costing a larger stride.
-local MATERIAL_SHINE = {
-    Plastic = 0.15,
-    SmoothPlastic = 0.35,
-    Metal = 0.8,
-    Wood = 0.05,
-    Concrete = 0.02,
-    Glass = 0.6,
-    Neon = -1
+local SHAPE_IDS = { Block = 0, Ball = 1, Cylinder = 2, Wedge = 3, CornerWedge = 4 }
+local SHAPE_ORDER = { "Block", "Ball", "Cylinder", "Wedge", "CornerWedge" }
+
+-- SpecialMesh.MeshType to the shape it is drawn as. FileMesh and the
+-- character meshes have no geometry here and stay boxes.
+local MESH_TYPES = { Brick = "Block", Sphere = "Ball", Cylinder = "Cylinder", Wedge = "Wedge" }
+
+-- A part's face as a direction in its own space, for SpotLight and
+-- SurfaceLight.
+local FACE_DIRECTIONS = {
+    Front = { 0, 0, -1 }, Back = { 0, 0, 1 }, Top = { 0, 1, 0 },
+    Bottom = { 0, -1, 0 }, Right = { 1, 0, 0 }, Left = { -1, 0, 0 }
 }
 
--- A unit cube spanning -0.5..0.5, so multiplying by a Part's Size gives
--- exactly those extents.
---
--- 24 vertices, not 8: a vertex carries one normal, so sharing corners
--- between faces would average each normal over three faces, rounding the
--- lighting off the edges and making a box look like a pebble.
---
--- Each face is wound counter-clockwise seen from outside, which is what
--- `cull = "back"` keeps. Wind one the other way and that face alone turns
--- invisible.
-local CUBE_FACES = {
-    { n = {  0,  0,  1 }, v = { { -0.5, -0.5,  0.5 }, {  0.5, -0.5,  0.5 }, {  0.5,  0.5,  0.5 }, { -0.5,  0.5,  0.5 } } },
-    { n = {  0,  0, -1 }, v = { {  0.5, -0.5, -0.5 }, { -0.5, -0.5, -0.5 }, { -0.5,  0.5, -0.5 }, {  0.5,  0.5, -0.5 } } },
-    { n = {  1,  0,  0 }, v = { {  0.5, -0.5,  0.5 }, {  0.5, -0.5, -0.5 }, {  0.5,  0.5, -0.5 }, {  0.5,  0.5,  0.5 } } },
-    { n = { -1,  0,  0 }, v = { { -0.5, -0.5, -0.5 }, { -0.5, -0.5,  0.5 }, { -0.5,  0.5,  0.5 }, { -0.5,  0.5, -0.5 } } },
-    { n = {  0,  1,  0 }, v = { { -0.5,  0.5,  0.5 }, {  0.5,  0.5,  0.5 }, {  0.5,  0.5, -0.5 }, { -0.5,  0.5, -0.5 } } },
-    { n = {  0, -1,  0 }, v = { { -0.5, -0.5, -0.5 }, {  0.5, -0.5, -0.5 }, {  0.5, -0.5,  0.5 }, { -0.5, -0.5,  0.5 } } }
-}
-
--- position vec3 + normal vec3, both f32
-local VERTEX_STRIDE = 24
-local TRIANGLE_ORDER = { 0, 1, 2, 0, 2, 3 }
-local INDEX_COUNT = #CUBE_FACES * 6
-
-local function buildCubeVertices()
-    local bytes = buffer.create(#CUBE_FACES * 4 * VERTEX_STRIDE)
-    local offset = 0
-    for f = 1, #CUBE_FACES do
-        local face = CUBE_FACES[f]
-        for c = 1, 4 do
-            local v = face.v[c]
-            buffer.writef32(bytes, offset, v[1])
-            buffer.writef32(bytes, offset + 4, v[2])
-            buffer.writef32(bytes, offset + 8, v[3])
-            buffer.writef32(bytes, offset + 12, face.n[1])
-            buffer.writef32(bytes, offset + 16, face.n[2])
-            buffer.writef32(bytes, offset + 20, face.n[3])
-            offset += VERTEX_STRIDE
-        end
+-- A triangle that covers the screen, for the sky.
+local function buildSkyTriangle()
+    local bytes = buffer.create(3 * 12)
+    local corners = { { -1, -1 }, { 3, -1 }, { -1, 3 } }
+    for i = 1, 3 do
+        buffer.writef32(bytes, (i - 1) * 12, corners[i][1])
+        buffer.writef32(bytes, (i - 1) * 12 + 4, corners[i][2])
+        buffer.writef32(bytes, (i - 1) * 12 + 8, 0)
     end
     return bytes
 end
-
-local function buildCubeIndices()
-    local bytes = buffer.create(#CUBE_FACES * 6 * 2)
-    local offset = 0
-    for f = 1, #CUBE_FACES do
-        local base = (f - 1) * 4
-        for i = 1, 6 do
-            buffer.writeu16(bytes, offset, base + TRIANGLE_ORDER[i])
-            offset += 2
-        end
-    end
-    return bytes
-end
-
-local SHADER = [[
-struct Scene {
-    viewProjection: mat4x4<f32>,
-    // The w lanes are padding: a vec3 field in a uniform struct still
-    // occupies 16 bytes, so the spare lane is used where there is something
-    // to put in it (sunColor.w is the brightness) and ignored otherwise.
-    cameraPosition: vec4<f32>,
-    sunDirection: vec4<f32>,
-    sunColor: vec4<f32>,
-    ambient: vec4<f32>,
-}
-
-struct Instance {
-    model: mat4x4<f32>,
-    color: vec4<f32>,
-    // xyz = 1 / scale^2 per axis, to recover the normal matrix from the
-    // model matrix. w = specular strength, negative meaning unlit.
-    params: vec4<f32>,
-}
-
-struct Batch {
-    items: array<Instance, 512>,
-}
-
-@group(0) @binding(0) var<uniform> scene: Scene;
-@group(0) @binding(1) var<uniform> batch: Batch;
-
-struct VertexOut {
-    @builtin(position) clip: vec4<f32>,
-    @location(0) worldPosition: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) color: vec4<f32>,
-    @location(3) params: vec4<f32>,
-}
-
-@vertex
-fn vertex(
-    @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @builtin(instance_index) index: u32
-) -> VertexOut {
-    let item = batch.items[index];
-    let world = item.model * vec4<f32>(position, 1.0);
-
-    var out: VertexOut;
-    out.clip = scene.viewProjection * world;
-    out.worldPosition = world.xyz;
-
-    // The normal matrix times the normal, without the matrix: column j of
-    // the model divided by scale_j squared is column j of the inverse
-    // transpose.
-    out.normal =
-        item.model[0].xyz * (normal.x * item.params.x) +
-        item.model[1].xyz * (normal.y * item.params.y) +
-        item.model[2].xyz * (normal.z * item.params.z);
-
-    out.color = item.color;
-    out.params = item.params;
-    return out;
-}
-
-// Exactly as the standard defines it, including the small linear segment
-// near black that a plain pow(c, 2.2) gets wrong.
-//
-// Done by hand because @nyk/gpu configures the surface with the plain,
-// non-sRGB format on purpose (src/vm/libs/gpu.rs:451), so no hardware
-// conversion happens.
-fn srgbToLinear(c: vec3<f32>) -> vec3<f32> {
-    let low = c / 12.92;
-    let high = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
-    return select(high, low, c <= vec3<f32>(0.04045));
-}
-
-fn linearToSrgb(c: vec3<f32>) -> vec3<f32> {
-    let safe = max(c, vec3<f32>(0.0));
-    let low = safe * 12.92;
-    let high = 1.055 * pow(safe, vec3<f32>(1.0 / 2.4)) - 0.055;
-    return select(high, low, safe <= vec3<f32>(0.0031308));
-}
-
-@fragment
-fn fragment(in: VertexOut) -> @location(0) vec4<f32> {
-    let albedo = srgbToLinear(in.color.rgb);
-    let alpha = in.color.a;
-    let shine = in.params.w;
-
-    if (shine < 0.0) {
-        // Premultiplied, because blend = "alpha" blends premultiplied.
-        // Straight alpha here would make every transparent surface too
-        // bright, in proportion to how transparent it is.
-        return vec4<f32>(linearToSrgb(albedo) * alpha, alpha);
-    }
-
-    // Interpolating a unit normal across a face does not keep it unit
-    // length.
-    let n = normalize(in.normal);
-    // sunDirection is the direction the light travels, so towards the light
-    // is its negation.
-    let l = normalize(-scene.sunDirection.xyz);
-    let v = normalize(scene.cameraPosition.xyz - in.worldPosition);
-    let h = normalize(l + v);
-
-    let sun = srgbToLinear(scene.sunColor.rgb) * scene.sunColor.w;
-    let ambient = srgbToLinear(scene.ambient.rgb);
-
-    let facing = dot(n, l);
-    let diffuse = max(facing, 0.0);
-    // Suppressed on faces turned away from the light, or a grazing
-    // highlight appears on the dark side of every object.
-    let specular = select(0.0, pow(max(dot(n, h), 0.0), 48.0) * shine, facing > 0.0);
-
-    let lit = albedo * (ambient + sun * diffuse) + sun * specular;
-    return vec4<f32>(linearToSrgb(lit) * alpha, alpha);
-}
-]]
 
 local methods = {}
 local mt = { __index = methods, __kind = "Renderer" }
@@ -249,55 +107,74 @@ function Renderer.new(window: {any})
     end
 
     local device = gpu.device(window)
-    local shader = device:shader(SHADER)
+    local shader = device:shader(Shaders.WORLD)
+    local skyShader = device:shader(Shaders.SKY)
 
     -- The two pipelines differ only in blending, but a pipeline is
     -- immutable once built, so "the same shader with blending on" is a
     -- second object.
     local opaquePipeline = device:pipeline({
-        shader = shader,
-        vertex = { "vec3", "vec3" },
-        depth = true,
-        cull = "back"
+        shader = shader, vertex = { "vec3", "vec3" }, depth = true, cull = "back"
+    })
+    local blendPipeline = device:pipeline({
+        shader = shader, vertex = { "vec3", "vec3" }, depth = true, cull = "back", blend = "alpha"
+    })
+    local skyPipeline = device:pipeline({
+        shader = skyShader, vertex = { "vec3" }, depth = true, cull = "none"
     })
 
-    local blendPipeline = device:pipeline({
-        shader = shader,
-        vertex = { "vec3", "vec3" },
-        depth = true,
-        cull = "back",
-        blend = "alpha"
-    })
+    local meshes = {}
+    for _, kind in SHAPE_ORDER do
+        local mesh = Shapes.mesh(kind)
+        meshes[kind] = {
+            vertices = device:buffer(mesh.vertices, "vertex"),
+            indices = device:buffer(mesh.indices, "index"),
+            count = mesh.count
+        }
+    end
+
+    local opaque = {}
+    for _, kind in SHAPE_ORDER do opaque[kind] = { items = {}, count = 0 } end
 
     return setmetatable({
         window = window,
         device = device,
         shader = shader,
+        skyShader = skyShader,
+        meshes = meshes,
+        skyMesh = device:buffer(buildSkyTriangle(), "vertex"),
 
-        mesh = device:buffer(buildCubeVertices(), "vertex"),
-        elements = device:buffer(buildCubeIndices(), "index"),
         sceneBuffer = device:buffer(SCENE_BYTES, "uniform"),
+        lightBuffer = device:buffer(MAX_LIGHTS * LIGHT_STRIDE, "uniform"),
+        casterBuffer = device:buffer(MAX_CASTERS * CASTER_STRIDE, "uniform"),
 
         opaquePipeline = opaquePipeline,
         blendPipeline = blendPipeline,
+        skyPipeline = skyPipeline,
 
         -- Grown on demand, one per batch, and kept for the life of the
         -- renderer: a scene that needed three batches will need them again
         -- next frame.
         batchBuffers = {},
 
-        -- Reused every frame, so a steady scene allocates nothing here.
+        -- Reused every frame, so a steady scene allocates little here.
         sceneBytes = buffer.create(SCENE_BYTES),
+        lightBytes = buffer.create(MAX_LIGHTS * LIGHT_STRIDE),
+        casterBytes = buffer.create(MAX_CASTERS * CASTER_STRIDE),
         instanceBytes = buffer.create(MAX_INSTANCES * INSTANCE_STRIDE),
-        opaque = {},
-        opaqueCount = 0,
+        opaque = opaque,
         blended = {},
         blendedCount = 0,
+
+        startClock = os.clock(),
 
         stats = {
             parts = 0,
             opaque = 0,
             transparent = 0,
+            culled = 0,
+            casters = 0,
+            lights = 0,
             batches = 0,
             drawCalls = 0,
             presented = false
@@ -319,40 +196,118 @@ function methods.batchBuffer(self, index: number)
     return created
 end
 
--- Sorts every drawable part into the opaque or the transparent list.
---
--- The lists are reused and their lengths tracked in counters, so a steady
--- scene allocates nothing; entries past the counter are stale and not read.
+-- The six planes of the view volume, normalised, from a view-projection
+-- matrix (column-major). Clip depth runs 0..1, so near is row 2 alone.
+local function frustumPlanes(m: {number}): {number}
+    local function row(i: number): (number, number, number, number)
+        return m[i + 1], m[4 + i + 1], m[8 + i + 1], m[12 + i + 1]
+    end
+    local r0x, r0y, r0z, r0w = row(0)
+    local r1x, r1y, r1z, r1w = row(1)
+    local r2x, r2y, r2z, r2w = row(2)
+    local r3x, r3y, r3z, r3w = row(3)
+    local planes = {
+        r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w,
+        r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w,
+        r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w,
+        r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w,
+        r2x, r2y, r2z, r2w,
+        r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w
+    }
+    for p = 0, 5 do
+        local i = p * 4 + 1
+        local len = math.sqrt(planes[i] ^ 2 + planes[i + 1] ^ 2 + planes[i + 2] ^ 2)
+        if len > 0 then
+            for k = 0, 3 do planes[i + k] /= len end
+        end
+    end
+    return planes
+end
+
+local function sphereVisible(planes: {number}, x: number, y: number, z: number, r: number): boolean
+    for i = 1, 24, 4 do
+        if planes[i] * x + planes[i + 1] * y + planes[i + 2] * z + planes[i + 3] < -r then
+            return false
+        end
+    end
+    return true
+end
+
+-- The shape a part is drawn as, and the full extents it is drawn at.
+local function drawShape(part: any, mesh: any?): (string, number, number, number)
+    local kind = Shapes.kindOf(part)
+    local size = part._props.Size
+    if mesh != nil then
+        local meshKind = MESH_TYPES[mesh._props.MeshType]
+        if meshKind != nil then kind = meshKind end
+        local scale = mesh._props.Scale
+        local hx, hy, hz = Shapes.halfExtents(kind, size)
+        return kind, hx * 2 * scale.X, hy * 2 * scale.Y, hz * 2 * scale.Z
+    end
+    local hx, hy, hz = Shapes.halfExtents(kind, size)
+    return kind, hx * 2, hy * 2, hz * 2
+end
+
+-- Sorts every drawable part into an opaque list per shape or the
+-- transparent list, culling what the camera cannot see, and gathers the
+-- shadow casters and lights on the same walk.
 --
 -- `_props` is read directly rather than through the property metamethods.
 -- That is the one place in Khione that reaches past the public API, and it
 -- is deliberate: this runs over every part in the world every frame, and
 -- `part.CFrame` is a metamethod call where `props.CFrame` is a lookup.
-function methods.collect(self, root: {any})
-    self.opaqueCount = 0
+function methods.collect(self, root: {any}, planes: {number}, eye: any)
+    for _, kind in SHAPE_ORDER do self.opaque[kind].count = 0 end
     self.blendedCount = 0
-
     local opaque = self.opaque
     local blended = self.blended
+    local casters = {}
+    local lights = {}
+    local meshOf = {}
+    local culled = 0
+    local ex, ey, ez = eye.X, eye.Y, eye.Z
 
     local function walk(node)
         local children = node._children
         for i = 1, #children do
             local child = children[i]
             local props = child._props
+            local ancestry = child._class.ancestry
 
-            -- IsA through the flattened ancestry: one set lookup, no walk.
-            if child._class.ancestry.BasePart and props.Visible then
+            if ancestry.BasePart then
+                local transparency = props.Transparency
+                local cf = props.CFrame
+                local size = props.Size
+                local radius = 0.5 * math.sqrt(size.X * size.X + size.Y * size.Y + size.Z * size.Z)
+                local dx, dy, dz = cf.X - ex, cf.Y - ey, cf.Z - ez
+                local distance = math.sqrt(dx * dx + dy * dy + dz * dz)
+
+                if props.CastShadow and transparency < 0.98 and props.Visible
+                    and distance - radius < SHADOW_DISTANCE then
+                    table.insert(casters, { part = child, distance = distance - radius, radius = radius })
+                end
+
                 -- A fully transparent part is dropped rather than drawn: a
                 -- draw that cannot change a pixel still costs a sort, a
-                -- matrix and 96 bytes of bandwidth.
-                if props.Transparency <= 0 then
-                    self.opaqueCount += 1
-                    opaque[self.opaqueCount] = child
-                elseif props.Transparency < 1 then
-                    self.blendedCount += 1
-                    blended[self.blendedCount] = child
+                -- matrix and 112 bytes of bandwidth.
+                if props.Visible and transparency < 1 then
+                    if not sphereVisible(planes, cf.X, cf.Y, cf.Z, radius) then
+                        culled += 1
+                    elseif transparency <= 0 then
+                        local list = opaque[Shapes.kindOf(child)]
+                        list.count += 1
+                        list.items[list.count] = child
+                    else
+                        self.blendedCount += 1
+                        blended[self.blendedCount] = child
+                    end
                 end
+            elseif ancestry.Light then
+                if props.Enabled and props.Brightness > 0 then
+                    table.insert(lights, child)
+                end
+            elseif child._class.name == "SpecialMesh" and node._class.ancestry.BasePart then
+                meshOf[node] = child
             end
 
             walk(child)
@@ -360,18 +315,45 @@ function methods.collect(self, root: {any})
     end
 
     walk(root)
+
+    -- A SpecialMesh can turn a Part into another shape: move those parts
+    -- to the list for the shape they are drawn as.
+    for part, mesh in meshOf do
+        local kind = MESH_TYPES[mesh._props.MeshType]
+        local natural = Shapes.kindOf(part)
+        if kind != nil and kind != natural and part._props.Transparency <= 0 then
+            local from = opaque[natural]
+            for i = 1, from.count do
+                if from.items[i] == part then
+                    from.items[i] = from.items[from.count]
+                    from.count -= 1
+                    local to = opaque[kind]
+                    to.count += 1
+                    to.items[to.count] = part
+                    break
+                end
+            end
+        end
+    end
+
+    self.meshOf = meshOf
+    self.culled = culled
+    return casters, lights
 end
 
 -- Built straight into the buffer rather than through
 -- Matrix4.fromTransform, which would allocate a 16-element table per part
 -- per frame. Same arithmetic, without the garbage.
-local function writeInstance(bytes: any, offset: number, part: {any})
+local function writeInstance(bytes: any, offset: number, part: {any}, mesh: any?, casterIndex: number)
     local props = part._props
     local cf = props.CFrame
-    local size = props.Size
     local color = props.Color
-
-    local sx, sy, sz = size.X, size.Y, size.Z
+    local _, sx, sy, sz = drawShape(part, mesh)
+    local ox, oy, oz = 0, 0, 0
+    if mesh != nil then
+        local o = mesh._props.Offset
+        ox, oy, oz = o.X, o.Y, o.Z
+    end
 
     -- model = T * R * S, column-major: columns 0..2 are the rotation
     -- columns scaled, column 3 is the position.
@@ -390,9 +372,9 @@ local function writeInstance(bytes: any, offset: number, part: {any})
     buffer.writef32(bytes, offset + 40, cf.R22 * sz)
     buffer.writef32(bytes, offset + 44, 0)
 
-    buffer.writef32(bytes, offset + 48, cf.X)
-    buffer.writef32(bytes, offset + 52, cf.Y)
-    buffer.writef32(bytes, offset + 56, cf.Z)
+    buffer.writef32(bytes, offset + 48, cf.X + cf.R00 * ox + cf.R01 * oy + cf.R02 * oz)
+    buffer.writef32(bytes, offset + 52, cf.Y + cf.R10 * ox + cf.R11 * oy + cf.R12 * oz)
+    buffer.writef32(bytes, offset + 56, cf.Z + cf.R20 * ox + cf.R21 * oy + cf.R22 * oz)
     buffer.writef32(bytes, offset + 60, 1)
 
     buffer.writef32(bytes, offset + 64, color.R)
@@ -400,43 +382,251 @@ local function writeInstance(bytes: any, offset: number, part: {any})
     buffer.writef32(bytes, offset + 72, color.B)
     buffer.writef32(bytes, offset + 76, 1 - props.Transparency)
 
+    local material = Materials.get(props.Material)
     -- Safe without a guard: the Size setter clamps away from zero.
     buffer.writef32(bytes, offset + 80, 1 / (sx * sx))
     buffer.writef32(bytes, offset + 84, 1 / (sy * sy))
     buffer.writef32(bytes, offset + 88, 1 / (sz * sz))
-    buffer.writef32(bytes, offset + 92, MATERIAL_SHINE[props.Material] ?? 0.15)
+    buffer.writef32(bytes, offset + 92, material.Shine)
+
+    buffer.writef32(bytes, offset + 96, casterIndex)
+    buffer.writef32(bytes, offset + 100, material.Pattern)
+    buffer.writef32(bytes, offset + 104, props.Reflectance ?? 0)
+    buffer.writef32(bytes, offset + 108, 0)
 end
 
-local function writeScene(bytes: any, viewProjection: {number}, camera: {any}, lighting: {any})
+-- A caster: the world-to-local transform that maps its shape onto -1..1,
+-- its bounding sphere, and its kind and opacity.
+local function writeCaster(bytes: any, offset: number, part: any, mesh: any?, radius: number)
+    local props = part._props
+    local cf = props.CFrame
+    local kind, sx, sy, sz = drawShape(part, mesh)
+    local hx, hy, hz = sx / 2, sy / 2, sz / 2
+    -- local = R^T (p - t) / h: row i is R's column i over h_i.
+    local function row(o: number, rx: number, ry: number, rz: number, h: number)
+        buffer.writef32(bytes, offset + o, rx / h)
+        buffer.writef32(bytes, offset + o + 4, ry / h)
+        buffer.writef32(bytes, offset + o + 8, rz / h)
+        buffer.writef32(bytes, offset + o + 12, -(rx * cf.X + ry * cf.Y + rz * cf.Z) / h)
+    end
+    row(0, cf.R00, cf.R10, cf.R20, hx)
+    row(16, cf.R01, cf.R11, cf.R21, hy)
+    row(32, cf.R02, cf.R12, cf.R22, hz)
+    buffer.writef32(bytes, offset + 48, cf.X)
+    buffer.writef32(bytes, offset + 52, cf.Y)
+    buffer.writef32(bytes, offset + 56, cf.Z)
+    buffer.writef32(bytes, offset + 60, radius * 1.01)
+    buffer.writef32(bytes, offset + 64, SHAPE_IDS[kind] ?? 0)
+    buffer.writef32(bytes, offset + 68, 1 - props.Transparency)
+    buffer.writef32(bytes, offset + 72, 0)
+    buffer.writef32(bytes, offset + 76, 0)
+end
+
+-- Where a light is and which way it points: from its parent part, or its
+-- parent attachment.
+local function lightFrame(light: any): any?
+    local parent = light._parent
+    if parent == nil then return nil end
+    local ancestry = parent._class.ancestry
+    if ancestry.BasePart then return parent._props.CFrame, parent end
+    if ancestry.Attachment then
+        local part = parent._parent
+        if part != nil and part._class.ancestry.BasePart then
+            return part._props.CFrame * parent._props.CFrame, part
+        end
+    end
+    return nil
+end
+
+function methods.writeLights(self, lights: {any}, eye: any, casterIndexOf: {any}): number
+    local bytes = self.lightBytes
+    local entries = {}
+    for _, light in lights do
+        local cf, part = lightFrame(light)
+        if cf != nil then
+            local d = (cf.Position - eye).Magnitude - light._props.Range
+            table.insert(entries, { light = light, cf = cf, part = part, distance = d })
+        end
+    end
+    table.sort(entries, function(a, b) return a.distance < b.distance end)
+    local count = math.min(#entries, MAX_LIGHTS)
+    local shadowed = 0
+    for i = 1, count do
+        local entry = entries[i]
+        local props = entry.light._props
+        local class = entry.light._class.name
+        local cf = entry.cf
+        local o = (i - 1) * LIGHT_STRIDE
+        local px, py, pz = cf.X, cf.Y, cf.Z
+        local dx, dy, dz, cosAngle = 0, 0, 0, -2
+        if class == "SpotLight" or class == "SurfaceLight" then
+            local face = FACE_DIRECTIONS[props.Face] ?? FACE_DIRECTIONS.Front
+            dx = cf.R00 * face[1] + cf.R01 * face[2] + cf.R02 * face[3]
+            dy = cf.R10 * face[1] + cf.R11 * face[2] + cf.R12 * face[3]
+            dz = cf.R20 * face[1] + cf.R21 * face[2] + cf.R22 * face[3]
+            cosAngle = math.cos(math.rad(math.clamp(props.Angle, 1, 179) / 2))
+            if class == "SurfaceLight" and entry.part != nil then
+                -- From the face it lights, not the middle of the part.
+                local size = entry.part._props.Size
+                local half = math.abs(face[1]) * size.X / 2 + math.abs(face[2]) * size.Y / 2
+                    + math.abs(face[3]) * size.Z / 2
+                px += dx * half
+                py += dy * half
+                pz += dz * half
+            end
+        end
+        buffer.writef32(bytes, o, px)
+        buffer.writef32(bytes, o + 4, py)
+        buffer.writef32(bytes, o + 8, pz)
+        buffer.writef32(bytes, o + 12, props.Range)
+        local color = props.Color
+        buffer.writef32(bytes, o + 16, color.R)
+        buffer.writef32(bytes, o + 20, color.G)
+        buffer.writef32(bytes, o + 24, color.B)
+        buffer.writef32(bytes, o + 28, props.Brightness)
+        buffer.writef32(bytes, o + 32, dx)
+        buffer.writef32(bytes, o + 36, dy)
+        buffer.writef32(bytes, o + 40, dz)
+        buffer.writef32(bytes, o + 44, cosAngle)
+        local shadows = props.Shadows and shadowed < MAX_SHADOWED_LIGHTS
+        if shadows then shadowed += 1 end
+        buffer.writef32(bytes, o + 48, shadows and 1 or 0)
+        -- The light's own part would shadow everything it lights.
+        local own = entry.part != nil and casterIndexOf[entry.part] or nil
+        buffer.writef32(bytes, o + 52, own ?? -1)
+        buffer.writef32(bytes, o + 56, 0)
+        buffer.writef32(bytes, o + 60, 0)
+    end
+    self.lightBuffer:write(bytes)
+    return count
+end
+
+function methods.writeCasters(self, casters: {any}): ({any}, number)
+    if #casters > MAX_CASTERS then
+        table.sort(casters, function(a, b) return a.distance < b.distance end)
+    end
+    local count = math.min(#casters, MAX_CASTERS)
+    local indexOf = {}
+    local bytes = self.casterBytes
+    local meshOf = self.meshOf ?? {}
+    for i = 1, count do
+        local entry = casters[i]
+        writeCaster(bytes, (i - 1) * CASTER_STRIDE, entry.part, meshOf[entry.part], entry.radius)
+        indexOf[entry.part] = i - 1
+    end
+    self.casterBuffer:write(bytes)
+    return indexOf, count
+end
+
+local function writeColor(bytes: any, offset: number, color: any, w: number)
+    buffer.writef32(bytes, offset, color.R)
+    buffer.writef32(bytes, offset + 4, color.G)
+    buffer.writef32(bytes, offset + 8, color.B)
+    buffer.writef32(bytes, offset + 12, w)
+end
+
+local function writeVec(bytes: any, offset: number, x: number, y: number, z: number, w: number)
+    buffer.writef32(bytes, offset, x)
+    buffer.writef32(bytes, offset + 4, y)
+    buffer.writef32(bytes, offset + 8, z)
+    buffer.writef32(bytes, offset + 12, w)
+end
+
+-- The effects that apply this frame: ColorCorrectionEffects in the
+-- Lighting or the Camera combine.
+local function grading(lighting: any, camera: any)
+    local brightness, contrast, saturation = 0, 0, 0
+    local tr, tg, tb = 1, 1, 1
+    for _, holder in { lighting, camera } do
+        for _, child in holder._children do
+            if child._class.name == "ColorCorrectionEffect" and child._props.Enabled then
+                local p = child._props
+                brightness += p.Brightness
+                contrast += p.Contrast
+                saturation += p.Saturation
+                tr *= p.TintColor.R
+                tg *= p.TintColor.G
+                tb *= p.TintColor.B
+            end
+        end
+    end
+    return brightness, contrast, saturation, tr, tg, tb
+end
+
+function methods.writeScene(self, viewProjection: {number}, camera: {any}, lighting: {any},
+                            workspace: any, aspect: number, lightCount: number, casterCount: number)
+    local bytes = self.sceneBytes
     Matrix4.write(bytes, 0, viewProjection)
 
-    local eye = camera._props.CFrame
-    buffer.writef32(bytes, 64, eye.X)
-    buffer.writef32(bytes, 68, eye.Y)
-    buffer.writef32(bytes, 72, eye.Z)
-    buffer.writef32(bytes, 76, 0)
+    local cprops = camera._props
+    local eye = cprops.CFrame
+    local tanY = math.tan(math.rad(cprops.FieldOfView) / 2)
+    writeVec(bytes, 64, eye.X, eye.Y, eye.Z, os.clock() - self.startClock)
+    writeVec(bytes, 80, eye.R00, eye.R10, eye.R20, tanY * aspect)
+    writeVec(bytes, 96, eye.R01, eye.R11, eye.R21, tanY)
+    writeVec(bytes, 112, -eye.R02, -eye.R12, -eye.R22, 0)
 
     local light = lighting._props
-    -- Normalized on the CPU once per frame, rather than per pixel.
+    -- SunDirection is the way the light travels; the shader wants the way
+    -- to the sun.
     local direction = light.SunDirection
     if direction.Magnitude == 0 then direction = Vector3.new(0, -1, 0) end
-    direction = direction.Unit
-    buffer.writef32(bytes, 80, direction.X)
-    buffer.writef32(bytes, 84, direction.Y)
-    buffer.writef32(bytes, 88, direction.Z)
-    buffer.writef32(bytes, 92, 0)
+    local toSun = -direction.Unit
+    -- Above the horizon the sun is fully up; it sets over a few degrees.
+    local sunUp = math.clamp((toSun.Y + 0.1) / 0.1, 0, 1)
+    writeVec(bytes, 128, toSun.X, toSun.Y, toSun.Z, sunUp)
+    writeColor(bytes, 144, light.SunColor, light.Brightness)
+    local moonUp = math.clamp((-toSun.Y - 0.05) / 0.15, 0, 1)
+    writeVec(bytes, 160, -toSun.X, -toSun.Y, -toSun.Z, moonUp * 0.12 * math.min(light.Brightness, 2))
 
-    local sun = light.SunColor
-    buffer.writef32(bytes, 96, sun.R)
-    buffer.writef32(bytes, 100, sun.G)
-    buffer.writef32(bytes, 104, sun.B)
-    buffer.writef32(bytes, 108, light.Brightness)
+    writeColor(bytes, 176, light.Ambient, light.GlobalShadows and 1 or 0)
+    writeColor(bytes, 192, light.OutdoorAmbient, light.ShadowSoftness)
 
-    local ambient = light.Ambient
-    buffer.writef32(bytes, 112, ambient.R)
-    buffer.writef32(bytes, 116, ambient.G)
-    buffer.writef32(bytes, 120, ambient.B)
-    buffer.writef32(bytes, 124, 0)
+    local sky = lighting:FindFirstChildOfClass("Sky")
+    local atmosphere = lighting:FindFirstChildOfClass("Atmosphere")
+    local clouds = workspace:FindFirstChildOfClass("Clouds") ?? lighting:FindFirstChildOfClass("Clouds")
+    local terrain = workspace:FindFirstChild("Terrain")
+    if clouds == nil and terrain != nil then clouds = terrain:FindFirstChildOfClass("Clouds") end
+
+    writeColor(bytes, 208, light.FogColor, light.FogStart)
+    local density, haze, glare = 0, 0, 0
+    if atmosphere != nil then
+        local a = atmosphere._props
+        density, haze, glare = a.Density, a.Haze, a.Glare
+    end
+    writeVec(bytes, 224, light.FogEnd, density, haze, glare)
+    if atmosphere != nil then
+        writeColor(bytes, 240, atmosphere._props.Color, 1)
+    else
+        writeVec(bytes, 240, 0, 0, 0, 0)
+    end
+
+    if sky != nil then
+        local s = sky._props
+        writeColor(bytes, 256, s.SkyTopColor, 1)
+        writeColor(bytes, 272, s.SkyHorizonColor, s.SunAngularSize)
+        local cover = 0
+        if clouds != nil and clouds._props.Enabled then cover = clouds._props.Cover end
+        writeVec(bytes, 288, s.MoonAngularSize, s.StarCount / 5000, s.CelestialBodiesShown and 1 or 0, cover)
+    else
+        writeVec(bytes, 256, 0, 0, 0, 0)
+        writeColor(bytes, 272, light.SkyColor, 0)
+        writeVec(bytes, 288, 0, 0, 0, 0)
+    end
+    if clouds != nil then
+        writeColor(bytes, 304, clouds._props.Color, clouds._props.Density)
+    else
+        writeVec(bytes, 304, 1, 1, 1, 0)
+    end
+
+    local brightness, contrast, saturation, tr, tg, tb = grading(lighting, camera)
+    writeVec(bytes, 320, brightness, contrast, saturation, 2 ^ light.ExposureCompensation)
+    writeVec(bytes, 336, tr, tg, tb, 0)
+    writeColor(bytes, 352, light.ColorShift_Top, lightCount)
+    writeColor(bytes, 368, light.ColorShift_Bottom, casterCount)
+
+    self.sceneBuffer:write(bytes)
+    return sky != nil
 end
 
 -- Records and presents one frame. `read` also reads the pixels back, which
@@ -462,6 +652,9 @@ function methods.render(self, workspace: {any}, lighting: {any}, camera: {any}, 
         if overlay != nil then overlay:discard() end
         return false
     end
+    -- What Camera.ViewportSize and the screen-ray methods read.
+    camera._viewportW = width
+    camera._viewportH = height
 
     -- An error between device:frame() and frame:finish() leaves the frame
     -- open, and an open frame holds the window's next image, so every later
@@ -469,27 +662,27 @@ function methods.render(self, workspace: {any}, lighting: {any}, camera: {any}, 
     -- one bad frame cannot wedge the window for good.
     gpu.cancelFrame()
 
-    self:collect(workspace)
+    local props = camera._props
+    local aspect = width / height
+    local projection = Matrix4.perspective(math.rad(props.FieldOfView), aspect, props.NearPlane, props.FarPlane)
+    local viewProjection = Matrix4.multiply(projection, Matrix4.view(props.CFrame))
+    local eye = props.CFrame.Position
 
-    local opaqueCount = self.opaqueCount
+    local casters, lights = self:collect(workspace, frustumPlanes(viewProjection), eye)
+    local opaqueCount = 0
+    for _, kind in SHAPE_ORDER do opaqueCount += self.opaque[kind].count end
     local blendedCount = self.blendedCount
     stats.opaque = opaqueCount
     stats.transparent = blendedCount
     stats.parts = opaqueCount + blendedCount
+    stats.culled = self.culled
 
     -- Transparent surfaces are drawn far to near, because blending is not
     -- commutative. Sorted on squared distance: the square root would not
     -- change the order.
     if blendedCount > 1 then
-        local eye = camera._props.CFrame
         local ex, ey, ez = eye.X, eye.Y, eye.Z
         local blended = self.blended
-
-        -- Both tables are fresh each frame. The depth table is keyed by
-        -- part, so keeping it would hold a strong reference to every
-        -- transparent part the scene ever had; the copy is needed because
-        -- only the first `blendedCount` entries are live and table.sort
-        -- would drag the stale tail in.
         local depths = {}
         local order = {}
         for i = 1, blendedCount do
@@ -499,62 +692,85 @@ function methods.render(self, workspace: {any}, lighting: {any}, camera: {any}, 
             depths[part] = dx * dx + dy * dy + dz * dz
             order[i] = part
         end
-
         table.sort(order, function(a, b) return depths[a] > depths[b] end)
         for i = 1, blendedCount do blended[i] = order[i] end
     end
 
-    local props = camera._props
-    local projection = Matrix4.perspective(
-        math.rad(props.FieldOfView), width / height, props.NearPlane, props.FarPlane)
-    local viewProjection = Matrix4.multiply(projection, Matrix4.view(props.CFrame))
-
-    writeScene(self.sceneBytes, viewProjection, camera, lighting)
-    self.sceneBuffer:write(self.sceneBytes)
+    local casterIndexOf, casterCount = self:writeCasters(casters)
+    if not lighting._props.GlobalShadows then casterCount = 0 end
+    local lightCount = self:writeLights(lights, eye, casterIndexOf)
+    stats.casters = casterCount
+    stats.lights = lightCount
+    local hasSky = self:writeScene(viewProjection, camera, lighting, workspace, aspect, lightCount, casterCount)
 
     -- Staged before the frame is opened. Queue writes are ordered ahead of
     -- the command buffer either way, so doing them first is honest about
     -- what happens, and it holds the window's next image for less time.
     local batches = {}
+    local meshOf = self.meshOf
 
-    local function stage(list: {any}, count: number, pipeline: any)
-        local index = 1
-        while index <= count do
-            local size = math.min(MAX_INSTANCES, count - index + 1)
+    local function stage(list: {any}, first: number, count: number, kind: string, pipeline: any)
+        local index = first
+        local last = first + count - 1
+        while index <= last do
+            local size = math.min(MAX_INSTANCES, last - index + 1)
             local bytes = self.instanceBytes
             for slot = 0, size - 1 do
-                writeInstance(bytes, slot * INSTANCE_STRIDE, list[index + slot])
+                local part = list[index + slot]
+                writeInstance(bytes, slot * INSTANCE_STRIDE, part, meshOf[part], casterIndexOf[part] ?? -1)
             end
-
             stats.batches += 1
             local target = self:batchBuffer(stats.batches)
             target:write(bytes)
-            table.insert(batches, { buffer = target, count = size, pipeline = pipeline })
-
+            table.insert(batches, { buffer = target, count = size, pipeline = pipeline, mesh = self.meshes[kind] })
             index += size
         end
     end
 
-    stage(self.opaque, opaqueCount, self.opaquePipeline)
-    stage(self.blended, blendedCount, self.blendPipeline)
+    for _, kind in SHAPE_ORDER do
+        local list = self.opaque[kind]
+        if list.count > 0 then stage(list.items, 1, list.count, kind, self.opaquePipeline) end
+    end
+    -- Transparent parts keep their back-to-front order across shapes: a
+    -- run of one shape is one batch.
+    local blended = self.blended
+    local runStart = 1
+    while runStart <= blendedCount do
+        local kind = drawShape(blended[runStart], meshOf[blended[runStart]])
+        local runEnd = runStart
+        while runEnd < blendedCount and drawShape(blended[runEnd + 1], meshOf[blended[runEnd + 1]]) == kind do
+            runEnd += 1
+        end
+        stage(blended, runStart, runEnd - runStart + 1, kind, self.blendPipeline)
+        runStart = runEnd + 1
+    end
 
     local sky = lighting._props.SkyColor
     local frame = self.device:frame({ clear = sky:ToHex() })
 
+    if hasSky then
+        frame:pipeline(self.skyPipeline)
+        frame:bind(0, self.sceneBuffer)
+        frame:vertices(self.skyMesh)
+        frame:draw(3)
+    end
+
     local activePipeline = nil
     for i = 1, #batches do
         local batch = batches[i]
-        -- Switching pipelines clears the bindings, so the scene is bound
-        -- again after a switch, and only after a switch.
+        -- Switching pipelines clears the bindings, so they are bound again
+        -- after a switch, and only after a switch.
         if batch.pipeline != activePipeline then
             frame:pipeline(batch.pipeline)
             frame:bind(0, self.sceneBuffer)
+            frame:bind(2, self.lightBuffer)
+            frame:bind(3, self.casterBuffer)
             activePipeline = batch.pipeline
         end
         frame:bind(1, batch.buffer)
-        frame:vertices(self.mesh)
-        frame:indices(self.elements, "u16")
-        frame:draw(INDEX_COUNT, batch.count)
+        frame:vertices(batch.mesh.vertices)
+        frame:indices(batch.mesh.indices, "u16")
+        frame:draw(batch.mesh.count, batch.count)
         stats.drawCalls += 1
     end
 
@@ -578,15 +794,24 @@ function methods.close(self)
     for _, batch in self.batchBuffers do batch:close() end
     self.batchBuffers = {}
     self.sceneBuffer:close()
-    self.mesh:close()
-    self.elements:close()
+    self.lightBuffer:close()
+    self.casterBuffer:close()
+    for _, mesh in self.meshes do
+        mesh.vertices:close()
+        mesh.indices:close()
+    end
+    self.skyMesh:close()
     self.opaquePipeline:close()
     self.blendPipeline:close()
+    self.skyPipeline:close()
     self.shader:close()
+    self.skyShader:close()
 end
 
 Renderer.MAX_INSTANCES = MAX_INSTANCES
 Renderer.INSTANCE_STRIDE = INSTANCE_STRIDE
-Renderer.INDEX_COUNT = INDEX_COUNT
+Renderer.MAX_CASTERS = MAX_CASTERS
+Renderer.MAX_LIGHTS = MAX_LIGHTS
+Renderer.INDEX_COUNT = Shapes.mesh("Block").count
 
 return table.freeze(Renderer)
