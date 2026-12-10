@@ -637,7 +637,11 @@ Instance.defineClass({
     }
 })
 
--- Stored for compatibility; drawn as a plain frame.
+-- A box that shows a little world of its own: the parts and models inside
+-- it, seen through CurrentCamera, lit by Ambient and a light of LightColor
+-- shining along LightDirection. Drawn by the 3D renderer into the box, in
+-- its place among the GUI, so GUI behind it stays behind and GUI in front
+-- stays in front.
 Instance.defineClass({
     name = "ViewportFrame",
     super = "GuiObject",
@@ -645,6 +649,7 @@ Instance.defineClass({
         CurrentCamera = { default = nil, check = function(value) return value end },
         Ambient = { default = Color3.fromRGB(200, 200, 200), check = checks.Color3 },
         LightColor = { default = Color3.fromRGB(140, 140, 140), check = checks.Color3 },
+        LightDirection = { default = Vector3.new(-1, -1, -1), check = checks.Vector3 },
         ImageColor3 = { default = Color3.white, check = checks.Color3 },
         ImageTransparency = { default = 0, check = checks.range(0, 1) }
     }
@@ -1329,7 +1334,7 @@ function Gui.surfaceInput(workspace: any, camera: any, events: {any}, consumed: 
                 if result != nil then
                     for gui, part in live do
                         if part == result.Instance and Shapes.faceOf(part, result.Normal) == gui._props.Face then
-                            local centre, right, up, _, w, h = Shapes.faceFrame(part, gui._props.Face)
+                            local centre, right, up, _normal, w, h = Shapes.faceFrame(part, gui._props.Face)
                             local rel = result.Position - centre
                             local u = rel:Dot(right) / w + 0.5
                             local v = 0.5 - rel:Dot(up) / h

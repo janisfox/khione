@@ -276,6 +276,46 @@ r, g, b, a = pixelAt(cx, cy)
 check("the same part as a block covers the corner", g > 250, describe(r, g, b, a))
 ball:Destroy()
 
+-- A MeshPart with its mesh here is drawn as the mesh: the pyramid leaves
+-- its bounding box's upper corners empty and covers the base.
+local pyramid = Instance.new("MeshPart", {
+    MeshId = "fixtures/meshes/pyramid-v2.00.mesh", Size = Vector3.new(8, 8, 8), CFrame = CFrame.new(0, 0, 0),
+    Color = Color3.fromRGB(255, 0, 255), Material = "Neon", Parent = workspace
+})
+draw()
+local px, py = project(-3.5, 3.5, 4)
+r, g, b, a = pixelAt(px, py)
+check("a MeshPart is its mesh: the box's corner is empty", r < 5, describe(r, g, b, a))
+px, py = project(0, -3, 4)
+r, g, b, a = pixelAt(px, py)
+check("and the mesh is there", r > 250 and b > 250, describe(r, g, b, a))
+pyramid.MeshId = "rbxassetid://1"
+draw()
+px, py = project(-3.5, 3.5, 4)
+r, g, b, a = pixelAt(px, py)
+check("a mesh that is not here is drawn as the box", r > 250, describe(r, g, b, a))
+pyramid:Destroy()
+
+local headPart = Instance.new("Part", {
+    Size = Vector3.new(8, 8, 8), CFrame = CFrame.new(0, 0, 0),
+    Color = Color3.fromRGB(255, 255, 0), Material = "Neon", Parent = workspace
+})
+local special = Instance.new("SpecialMesh", { MeshType = "FileMesh", MeshId = "fixtures/meshes/pyramid.obj",
+    Scale = Vector3.new(4, 4, 4), Parent = headPart })
+draw()
+px, py = project(0, -3, 4)
+r, g, b, a = pixelAt(px, py)
+local ux2, uy2 = project(-3.5, 3.5, 4)
+local r2 = pixelAt(ux2, uy2)
+check("a FileMesh is drawn at its Scale", r > 250 and r2 < 5, describe(r, g, b, a) .. " / " .. tostring(r2))
+special.MeshType = "Head"
+special.Scale = Vector3.new(1, 1, 1)
+draw()
+r, g, b, a = centre()
+local cr, cg = pixelAt(project(-3.95, 3.95, 4))
+check("a Head mesh is round at the rim", r > 250 and cr < 5, describe(r, g, b, a) .. " / " .. tostring(cr))
+headPart:Destroy()
+
 local wedge = Instance.new("WedgePart", {
     Size = Vector3.new(8, 8, 8), CFrame = CFrame.new(0, 0, 0) * CFrame.Angles(0, math.pi / 2, 0),
     Color = Color3.fromRGB(0, 0, 255), Material = "Neon", Parent = workspace
@@ -491,6 +531,34 @@ end
 check("a Texture repeats", changes >= 4, tostring(changes))
 texture:Destroy()
 board:Destroy()
+
+print("Glow")
+camera.CFrame = CFrame.lookAt(Vector3.new(0, 0, 12), Vector3.zero)
+local glowing = Instance.new("Part", {
+    Size = Vector3.new(2, 2, 2), Color = Color3.fromRGB(255, 80, 20), Material = "Neon", Parent = workspace
+})
+local gx, gy = project(1.6, 0, 1)
+draw()
+local before = select(1, pixelAt(gx, gy))
+check("without a BloomEffect nothing glows", renderer.stats.glows == 0, tostring(renderer.stats.glows))
+local bloom = Instance.new("BloomEffect", { Intensity = 1, Size = 24, Parent = lighting })
+draw()
+local after = select(1, pixelAt(gx, gy))
+check("a BloomEffect puts a halo round a Neon part", renderer.stats.glows == 1 and after > before + 20,
+    tostring(before) .. " -> " .. tostring(after))
+local inner = select(1, pixelAt(project(1.2, 0, 1)))
+check("the halo fades outwards", inner >= after, tostring(inner) .. " / " .. tostring(after))
+local wall = Instance.new("Part", {
+    Size = Vector3.new(20, 20, 1), CFrame = CFrame.new(0, 0, 4), Color = Color3.fromRGB(0, 0, 0), Parent = workspace
+})
+draw()
+check("a Neon part behind a wall does not glow", renderer.stats.glows == 0, tostring(renderer.stats.glows))
+wall:Destroy()
+bloom.Enabled = false
+draw()
+check("a disabled BloomEffect does nothing", renderer.stats.glows == 0)
+bloom:Destroy()
+glowing:Destroy()
 
 renderer:close()
 window:close()

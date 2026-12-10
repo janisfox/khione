@@ -57,7 +57,9 @@ local Shapes = require("@pkg/janis/khione/engine/shapes")
 local Materials = require("@pkg/janis/khione/engine/materials")
 local Shaders = require("@pkg/janis/khione/engine/shaders")
 local Content = require("@pkg/janis/khione/engine/content")
+local Meshes = require("@pkg/janis/khione/engine/meshes")
 local Instance = require("@pkg/janis/khione/engine/instance")
+local Physics = require("@pkg/janis/khione/engine/physics")
 
 -- Loaded on first use: the GUI modules are only needed once a SurfaceGui
 -- turns up, and they need @janis/frost.
@@ -70,7 +72,7 @@ local Color3White = { R = 1, G = 1, B = 1 }
 
 local MAX_INSTANCES = 512
 local INSTANCE_STRIDE = 112
-local SCENE_BYTES = 384
+local SCENE_BYTES = 400
 local MAX_LIGHTS = 32
 local LIGHT_STRIDE = 64
 local MAX_CASTERS = 256
@@ -83,9 +85,29 @@ local SHADOW_DISTANCE = 400
 local SHAPE_IDS = { Block = 0, Ball = 1, Cylinder = 2, Wedge = 3, CornerWedge = 4 }
 local SHAPE_ORDER = { "Block", "Ball", "Cylinder", "Wedge", "CornerWedge" }
 
--- SpecialMesh.MeshType to the shape it is drawn as. FileMesh and the
--- character meshes have no geometry here and stay boxes.
-local MESH_TYPES = { Brick = "Block", Sphere = "Ball", Cylinder = "Cylinder", Wedge = "Wedge" }
+-- SpecialMesh.MeshType to the shape it is drawn as. A FileMesh is its
+-- MeshId's geometry when that is here (engine/meshes.nyk); the torso and
+-- other character meshes stay boxes.
+local MESH_TYPES = { Brick = "Block", Sphere = "Ball", Cylinder = "Cylinder", Wedge = "Wedge", Head = "Head" }
+
+-- The kind a part is drawn as: a shape, "Head", or "mesh:" and a MeshId
+-- whose file was found.
+local function drawKind(part: any, mesh: any?): string
+    if mesh != nil then
+        local props = mesh._props
+        if props.MeshType == "FileMesh" then
+            local id = props.MeshId
+            if id != "" and Meshes.load(id) != nil then return "mesh:" .. id end
+        else
+            local kind = MESH_TYPES[props.MeshType]
+            if kind != nil then return kind end
+        end
+    elseif part._class.name == "MeshPart" then
+        local id = part._props.MeshId
+        if id != "" and Meshes.load(id) != nil then return "mesh:" .. id end
+    end
+    return Shapes.kindOf(part)
+end
 
 -- A part's face as a direction in its own space, for SpotLight and
 -- SurfaceLight.
@@ -95,6 +117,8 @@ local FACE_DIRECTIONS = {
 }
 
 local QUAD_STRIDE = 112
+local MAX_GLOWS = 256
+local GLOW_STRIDE = 32
 -- A SurfaceGui's canvas is at most this many pixels on a side.
 local MAX_SURFACE_PIXELS = 1024
 
@@ -163,6 +187,10 @@ function Renderer.new(window: {any})
         shader = decalShader, vertex = { "vec3", "vec2" }, depth = false, cull = "back", blend = "alpha"
     })
     local quadVertices, quadIndices = buildQuad()
+    local glowShader = device:shader(Shaders.GLOW)
+    local glowPipeline = device:pipeline({
+        shader = glowShader, vertex = { "vec3", "vec2" }, depth = false, cull = "none", blend = "alpha"
+    })
 
     local meshes = {}
     for _, kind in SHAPE_ORDER do
@@ -170,10 +198,12 @@ function Renderer.new(window: {any})
         meshes[kind] = {
             vertices = device:buffer(mesh.vertices, "vertex"),
             indices = device:buffer(mesh.indices, "index"),
-            count = mesh.count
+            count = mesh.count,
+            format = "u16"
         }
     end
 
+    -- One list per kind drawn, made when a kind first turns up.
     local opaque = {}
     for _, kind in SHAPE_ORDER do opaque[kind] = { items = {}, count = 0 } end
 
@@ -185,6 +215,10 @@ function Renderer.new(window: {any})
         meshes = meshes,
         skyMesh = device:buffer(buildSkyTriangle(), "vertex"),
         decalShader = decalShader,
+        glowShader = glowShader,
+        glowPipeline = glowPipeline,
+        glowBuffer = device:buffer(MAX_GLOWS * GLOW_STRIDE, "uniform"),
+        glowBytes = buffer.create(MAX_GLOWS * GLOW_STRIDE),
         decalPipeline = decalPipeline,
         onTopPipeline = onTopPipeline,
         quadVertices = device:buffer(quadVertices, "vertex"),
@@ -246,6 +280,28 @@ function Renderer.is(value: any): boolean
     return meta != nil and meta.__kind == "Renderer"
 end
 
+-- The GPU mesh for a kind: a shape, the Head, or a mesh file.
+function methods.meshFor(self, kind: string): any
+    local existing = self.meshes[kind]
+    if existing != nil then return existing end
+    local data = nil
+    local format = "u16"
+    if string.sub(kind, 1, 5) == "mesh:" then
+        data = Meshes.load(string.sub(kind, 6))
+        format = "u32"
+    else
+        data = Shapes.mesh(kind)
+    end
+    local mesh = {
+        vertices = self.device:buffer(data.vertices, "vertex"),
+        indices = self.device:buffer(data.indices, "index"),
+        count = data.count,
+        format = format
+    }
+    self.meshes[kind] = mesh
+    return mesh
+end
+
 function methods.batchBuffer(self, index: number)
     local existing = self.batchBuffers[index]
     if existing != nil then return existing end
@@ -291,19 +347,42 @@ local function sphereVisible(planes: {number}, x: number, y: number, z: number, 
     return true
 end
 
--- The shape a part is drawn as, and the full extents it is drawn at.
-local function drawShape(part: any, mesh: any?): (string, number, number, number)
-    local kind = Shapes.kindOf(part)
+-- What a part is drawn as: its kind, the scale of the mesh along each of
+-- the part's axes, and where the mesh's origin sits in the part. A shape's
+-- mesh spans -0.5..0.5, so its scale is the part's extents; a MeshPart's
+-- mesh is stretched from its own bounding box to Size; a FileMesh keeps
+-- its own studs, times the SpecialMesh's Scale.
+local function drawShape(part: any, mesh: any?): (string, number, number, number, number, number, number)
+    local kind = drawKind(part, mesh)
     local size = part._props.Size
+    local ox, oy, oz = 0, 0, 0
     if mesh != nil then
-        local meshKind = MESH_TYPES[mesh._props.MeshType]
-        if meshKind != nil then kind = meshKind end
-        local scale = mesh._props.Scale
-        local hx, hy, hz = Shapes.halfExtents(kind, size)
-        return kind, hx * 2 * scale.X, hy * 2 * scale.Y, hz * 2 * scale.Z
+        local o = mesh._props.Offset
+        ox, oy, oz = o.X, o.Y, o.Z
     end
-    local hx, hy, hz = Shapes.halfExtents(kind, size)
-    return kind, hx * 2, hy * 2, hz * 2
+    if string.sub(kind, 1, 5) == "mesh:" then
+        local data = Meshes.load(string.sub(kind, 6))
+        local mn, mx = data.min, data.max
+        local bx = math.max(mx[1] - mn[1], 1e-4)
+        local by = math.max(mx[2] - mn[2], 1e-4)
+        local bz = math.max(mx[3] - mn[3], 1e-4)
+        local cx, cy, cz = (mn[1] + mx[1]) / 2, (mn[2] + mx[2]) / 2, (mn[3] + mx[3]) / 2
+        local sx, sy, sz
+        if mesh != nil then
+            local scale = mesh._props.Scale
+            sx, sy, sz = scale.X, scale.Y, scale.Z
+        else
+            sx, sy, sz = size.X / bx, size.Y / by, size.Z / bz
+        end
+        -- Centred on the part, as Roblox centres a mesh's bounds.
+        return kind, sx, sy, sz, ox - cx * sx, oy - cy * sy, oz - cz * sz
+    end
+    local hx, hy, hz = Shapes.halfExtents(kind == "Head" and "Block" or kind, size)
+    if mesh != nil then
+        local scale = mesh._props.Scale
+        return kind, hx * 2 * scale.X, hy * 2 * scale.Y, hz * 2 * scale.Z, ox, oy, oz
+    end
+    return kind, hx * 2, hy * 2, hz * 2, 0, 0, 0
 end
 
 -- Sorts every drawable part into an opaque list per shape or the
@@ -314,8 +393,8 @@ end
 -- That is the one place in Khione that reaches past the public API, and it
 -- is deliberate: this runs over every part in the world every frame, and
 -- `part.CFrame` is a metamethod call where `props.CFrame` is a lookup.
-function methods.collect(self, root: {any}, planes: {number}, eye: any)
-    for _, kind in SHAPE_ORDER do self.opaque[kind].count = 0 end
+function methods.collect(self, root: {any}, planes: {number}, eye: any, inViewport: boolean?)
+    for _, list in self.opaque do list.count = 0 end
     self.blendedCount = 0
     local opaque = self.opaque
     local blended = self.blended
@@ -323,6 +402,7 @@ function methods.collect(self, root: {any}, planes: {number}, eye: any)
     local lights = {}
     local meshOf = {}
     local decals = {}
+    local neon = {}
     local culled = 0
     local ex, ey, ez = eye.X, eye.Y, eye.Z
 
@@ -353,7 +433,15 @@ function methods.collect(self, root: {any}, planes: {number}, eye: any)
                     if not sphereVisible(planes, cf.X, cf.Y, cf.Z, radius) then
                         culled += 1
                     elseif transparency <= 0 then
-                        local list = opaque[Shapes.kindOf(child)]
+                        if props.Material == "Neon" then
+                            table.insert(neon, { part = child, distance = distance, radius = radius })
+                        end
+                        local kind = drawKind(child, nil)
+                        local list = opaque[kind]
+                        if list == nil then
+                            list = { items = {}, count = 0 }
+                            opaque[kind] = list
+                        end
                         list.count += 1
                         list.items[list.count] = child
                     else
@@ -389,15 +477,19 @@ function methods.collect(self, root: {any}, planes: {number}, eye: any)
     -- A SpecialMesh can turn a Part into another shape: move those parts
     -- to the list for the shape they are drawn as.
     for part, mesh in meshOf do
-        local kind = MESH_TYPES[mesh._props.MeshType]
-        local natural = Shapes.kindOf(part)
-        if kind != nil and kind != natural and part._props.Transparency <= 0 then
-            local from = opaque[natural]
+        local kind = drawKind(part, mesh)
+        local natural = drawKind(part, nil)
+        local from = opaque[natural]
+        if kind != natural and part._props.Transparency <= 0 and from != nil then
             for i = 1, from.count do
                 if from.items[i] == part then
                     from.items[i] = from.items[from.count]
                     from.count -= 1
                     local to = opaque[kind]
+                    if to == nil then
+                        to = { items = {}, count = 0 }
+                        opaque[kind] = to
+                    end
                     to.count += 1
                     to.items[to.count] = part
                     break
@@ -408,7 +500,7 @@ function methods.collect(self, root: {any}, planes: {number}, eye: any)
 
     -- SurfaceGuis kept in the PlayerGui, shown on their Adornee.
     local guiRoot = self.guiRoot
-    if guiRoot != nil then
+    if guiRoot != nil and not inViewport then
         local function find(node)
             for _, child in node._children do
                 if child._class.name == "SurfaceGui" then
@@ -426,6 +518,7 @@ function methods.collect(self, root: {any}, planes: {number}, eye: any)
     end
 
     self.decals = decals
+    self.neon = neon
     self.meshOf = meshOf
     self.culled = culled
     return casters, lights
@@ -438,12 +531,7 @@ local function writeInstance(bytes: any, offset: number, part: {any}, mesh: any?
     local props = part._props
     local cf = props.CFrame
     local color = props.Color
-    local _, sx, sy, sz = drawShape(part, mesh)
-    local ox, oy, oz = 0, 0, 0
-    if mesh != nil then
-        local o = mesh._props.Offset
-        ox, oy, oz = o.X, o.Y, o.Z
-    end
+    local _, sx, sy, sz, ox, oy, oz = drawShape(part, mesh)
 
     -- model = T * R * S, column-major: columns 0..2 are the rotation
     -- columns scaled, column 3 is the position.
@@ -491,7 +579,25 @@ local function writeCaster(bytes: any, offset: number, part: any, mesh: any?, ra
     local props = part._props
     local cf = props.CFrame
     local kind, sx, sy, sz = drawShape(part, mesh)
-    local hx, hy, hz = sx / 2, sy / 2, sz / 2
+    if string.sub(kind, 1, 5) == "mesh:" or kind == "Head" then
+        -- Shadowed as a box: the part's own, or the mesh's bounds.
+        if mesh == nil then
+            local size = props.Size
+            sx, sy, sz = size.X, size.Y, size.Z
+        elseif kind != "Head" then
+            local data = Meshes.load(string.sub(kind, 6))
+            sx *= data.max[1] - data.min[1]
+            sy *= data.max[2] - data.min[2]
+            sz *= data.max[3] - data.min[3]
+        end
+        kind = kind == "Head" and "Cylinder" or "Block"
+        if kind == "Cylinder" then
+            -- The head stands on Y; a caster cylinder lies on X. Close
+            -- enough as a ball.
+            kind = "Ball"
+        end
+    end
+    local hx, hy, hz = math.max(sx, 1e-3) / 2, math.max(sy, 1e-3) / 2, math.max(sz, 1e-3) / 2
     -- local = R^T (p - t) / h: row i is R's column i over h_i.
     local function row(o: number, rx: number, ry: number, rz: number, h: number)
         buffer.writef32(bytes, offset + o, rx / h)
@@ -644,7 +750,8 @@ local function grading(lighting: any, camera: any)
 end
 
 function methods.writeScene(self, viewProjection: {number}, camera: {any}, lighting: {any},
-                            workspace: any, aspect: number, lightCount: number, casterCount: number)
+                            workspace: any, aspect: number, lightCount: number, casterCount: number,
+                            target: any?, clip: {number}?)
     local bytes = self.sceneBytes
     Matrix4.write(bytes, 0, viewProjection)
 
@@ -714,8 +821,13 @@ function methods.writeScene(self, viewProjection: {number}, camera: {any}, light
     writeVec(bytes, 336, tr, tg, tb, 0)
     writeColor(bytes, 352, light.ColorShift_Top, lightCount)
     writeColor(bytes, 368, light.ColorShift_Bottom, casterCount)
+    if clip != nil then
+        writeVec(bytes, 384, clip[1], clip[2], clip[3], clip[4])
+    else
+        writeVec(bytes, 384, 0, 0, 0, 0)
+    end
 
-    self.sceneBuffer:write(bytes)
+    ;(target ?? self.sceneBuffer):write(bytes)
     return sky != nil
 end
 
@@ -870,6 +982,256 @@ function methods.stageDecals(self, planes: {number}, casterIndexOf: {any}): {any
     return draws
 end
 
+-- The first enabled effect of a class, in the Lighting or the Camera.
+local function effect(lighting: any, camera: any, className: string): any?
+    for _, holder in { camera, lighting } do
+        for _, child in holder._children do
+            if child._class.name == className and child._props.Enabled then return child end
+        end
+    end
+    return nil
+end
+
+local function writeGlow(bytes: any, index: number, x: number, y: number, z: number, w: number,
+                         r: number, g: number, b: number, sharpness: number)
+    local o = index * GLOW_STRIDE
+    buffer.writef32(bytes, o, x)
+    buffer.writef32(bytes, o + 4, y)
+    buffer.writef32(bytes, o + 8, z)
+    buffer.writef32(bytes, o + 12, w)
+    buffer.writef32(bytes, o + 16, r)
+    buffer.writef32(bytes, o + 20, g)
+    buffer.writef32(bytes, o + 24, b)
+    buffer.writef32(bytes, o + 28, sharpness)
+end
+
+-- The sprites that stand in for BloomEffect and SunRaysEffect, which a
+-- real post pass would do with render targets @nyk/gpu does not have:
+-- BloomEffect puts a soft halo around every Neon part and light, sized by
+-- its Size and as strong as its Intensity; SunRaysEffect a glare around
+-- the sun while nothing stands between the camera and it. Returns how
+-- many to draw.
+-- Glows are drawn without the depth test, like real bloom spilling over
+-- the edges of what is in front, so whether one shows at all is decided
+-- here: by a ray from the eye to its centre that hits nothing on the way
+-- but the thing glowing.
+local glowParams = Physics.RaycastParams.new()
+local function glowVisible(workspace: any, eye: any, centre: any, owner: any): boolean
+    local offset = centre - eye
+    local distance = offset.Magnitude
+    if distance < 0.05 then return true end
+    glowParams.FilterDescendantsInstances = { owner }
+    local hit = workspace:Raycast(eye, offset, glowParams)
+    glowParams.FilterDescendantsInstances = {}
+    return hit == nil or hit.Distance >= distance - 0.05
+end
+
+function methods.stageGlow(self, workspace: any, lighting: any, camera: any, viewProjection: {number},
+                           lights: {any}): number
+    local bloom = effect(lighting, camera, "BloomEffect")
+    local rays = effect(lighting, camera, "SunRaysEffect")
+    if bloom == nil and rays == nil then return 0 end
+    local bytes = self.glowBytes
+    local count = 0
+    local eye = camera._props.CFrame.Position
+
+    if rays != nil and rays._props.Intensity > 0 then
+        local direction = lighting._props.SunDirection
+        if direction.Magnitude > 0 then
+            local toSun = -direction.Unit
+            local up = math.clamp((toSun.Y + 0.1) / 0.1, 0, 1)
+            local far = eye + toSun * 1000
+            local m = viewProjection
+            local cx = m[1] * far.X + m[5] * far.Y + m[9] * far.Z + m[13]
+            local cy = m[2] * far.X + m[6] * far.Y + m[10] * far.Z + m[14]
+            local cw = m[4] * far.X + m[8] * far.Y + m[12] * far.Z + m[16]
+            if cw > 0 and up > 0 then
+                local nx, ny = cx / cw, cy / cw
+                local hit = workspace:Raycast(eye, toSun * 5000)
+                if hit == nil and math.abs(nx) < 1.6 and math.abs(ny) < 1.6 then
+                    local p = rays._props
+                    local strength = p.Intensity * up * 1.6
+                    local sun = lighting._props.SunColor
+                    writeGlow(bytes, count, nx, ny, 0, -(0.18 + 0.3 * math.clamp(p.Spread, 0, 1)),
+                        sun.R * strength, sun.G * strength, sun.B * strength, 2.5)
+                    count += 1
+                end
+            end
+        end
+    end
+
+    if bloom != nil and bloom._props.Intensity > 0 then
+        local p = bloom._props
+        local grow = 1 + 0.6 * math.clamp(p.Size / 24, 0.1, 3)
+        local strength = math.clamp(p.Intensity, 0, 4) * 0.45
+        local neon = self.neon ?? {}
+        if #neon > MAX_GLOWS - count then
+            table.sort(neon, function(a, b) return a.distance < b.distance end)
+        end
+        for _, item in neon do
+            if count >= MAX_GLOWS then break end
+            local pp = item.part._props
+            if not glowVisible(workspace, eye, pp.CFrame.Position, item.part) then continue end
+            local c = pp.Color
+            -- A part's halo shows round its outline: as wide as the part
+            -- and then some.
+            writeGlow(bytes, count, pp.CFrame.X, pp.CFrame.Y, pp.CFrame.Z, item.radius * grow,
+                c.R * strength, c.G * strength, c.B * strength, 3)
+            count += 1
+        end
+        for _, light in lights do
+            if count >= MAX_GLOWS then break end
+            local cf, part = lightFrame(light)
+            if cf != nil and glowVisible(workspace, eye, cf.Position, part) then
+                local lp = light._props
+                local s = strength * math.min(lp.Brightness, 4) * 0.5
+                local c = lp.Color
+                writeGlow(bytes, count, cf.X, cf.Y, cf.Z, (0.6 + 0.3 * math.min(lp.Brightness, 4)) * grow,
+                    c.R * s, c.G * s, c.B * s, 4)
+                count += 1
+            end
+        end
+    end
+    if count > 0 then self.glowBuffer:write(bytes) end
+    return count
+end
+
+-- What a ViewportFrame's world is lit by: its Ambient, and a sun of
+-- LightColor along LightDirection. No sky, fog or shadows.
+local BLACK = { R = 0, G = 0, B = 0 }
+local function viewportLighting(frame: any): any
+    local p = frame._props
+    return {
+        _children = {},
+        _props = {
+            SunDirection = p.LightDirection, SunColor = p.LightColor, Brightness = 1,
+            Ambient = p.Ambient, OutdoorAmbient = BLACK, GlobalShadows = false, ShadowSoftness = 0,
+            FogColor = BLACK, FogStart = 0, FogEnd = 1e9, SkyColor = BLACK, ExposureCompensation = 0,
+            ColorShift_Top = BLACK, ColorShift_Bottom = BLACK
+        },
+        FindFirstChildOfClass = function() return nil end
+    }
+end
+local NO_WORLD = {
+    FindFirstChildOfClass = function() return nil end,
+    FindFirstChild = function() return nil end
+}
+
+function methods.viewportScene(self, index: number)
+    self.viewportScenes = self.viewportScenes ?? {}
+    local existing = self.viewportScenes[index]
+    if existing != nil then return existing end
+    local created = self.device:buffer(SCENE_BYTES, "uniform")
+    self.viewportScenes[index] = created
+    return created
+end
+
+-- Stages one ViewportFrame's world: its parts seen through its
+-- CurrentCamera, projected into its box on the window, in front of the
+-- world (its depth squeezed towards the near plane) and clipped to what
+-- shows of the box.
+function methods.stageViewport(self, index: number, viewport: any, width: number, height: number): any?
+    local frame = viewport.object
+    local camera = frame._props.CurrentCamera
+    if camera == nil or camera._destroyed or not camera._class.ancestry.Camera then return nil end
+    local cp = camera._props
+    rawset(camera, "_viewportW", viewport.boxW)
+    rawset(camera, "_viewportH", viewport.boxH)
+    local aspect = viewport.boxW / math.max(viewport.boxH, 1e-6)
+    local projection = Matrix4.perspective(math.rad(cp.FieldOfView), aspect, cp.NearPlane, cp.FarPlane)
+    local viewProjection = Matrix4.multiply(projection, Matrix4.view(cp.CFrame))
+    local planes = frustumPlanes(viewProjection)
+
+    -- Clip space to the box: x' = x * w/W + ox * w_clip, the same for y,
+    -- and depth into the first thousandth.
+    local sx, sy = viewport.boxW / width, viewport.boxH / height
+    local ox = 2 * (viewport.boxX + viewport.boxW / 2) / width - 1
+    local oy = 1 - 2 * (viewport.boxY + viewport.boxH / 2) / height
+    local remap = {
+        sx, 0, 0, 0,
+        0, sy, 0, 0,
+        0, 0, 0.001, 0,
+        ox, oy, 0, 1
+    }
+    local placed = Matrix4.multiply(remap, viewProjection)
+
+    self:collect(frame, planes, cp.CFrame.Position, true)
+    local batches = self:stageCollected(cp.CFrame.Position, {})
+    if #batches == 0 then return nil end
+
+    local scale = self.window:scale()
+    local clip = { viewport.x * scale, viewport.y * scale, (viewport.x + viewport.w) * scale,
+                   (viewport.y + viewport.h) * scale }
+    local scene = self:viewportScene(index)
+    self:writeScene(placed, camera, viewportLighting(frame), NO_WORLD, aspect, 0, 0, scene, clip)
+    return { scene = scene, batches = batches }
+end
+
+-- Turns what `collect` found into batches: per-part data written into
+-- uniform buffers, one instanced draw each. Opaque parts first, then the
+-- transparent ones far to near.
+function methods.stageCollected(self, eye: any, casterIndexOf: {any}): {any}
+    local stats = self.stats
+    local blendedCount = self.blendedCount
+    -- Transparent surfaces are drawn far to near, because blending is not
+    -- commutative. Sorted on squared distance: the square root would not
+    -- change the order.
+    if blendedCount > 1 then
+        local ex, ey, ez = eye.X, eye.Y, eye.Z
+        local blended = self.blended
+        local depths = {}
+        local order = {}
+        for i = 1, blendedCount do
+            local part = blended[i]
+            local position = part._props.CFrame
+            local dx, dy, dz = position.X - ex, position.Y - ey, position.Z - ez
+            depths[part] = dx * dx + dy * dy + dz * dz
+            order[i] = part
+        end
+        table.sort(order, function(a, b) return depths[a] > depths[b] end)
+        for i = 1, blendedCount do blended[i] = order[i] end
+    end
+
+    local batches = {}
+    local meshOf = self.meshOf
+    local function stage(list: {any}, first: number, count: number, kind: string, pipeline: any)
+        local index = first
+        local last = first + count - 1
+        while index <= last do
+            local size = math.min(MAX_INSTANCES, last - index + 1)
+            local bytes = self.instanceBytes
+            for slot = 0, size - 1 do
+                local part = list[index + slot]
+                writeInstance(bytes, slot * INSTANCE_STRIDE, part, meshOf[part], casterIndexOf[part] ?? -1)
+            end
+            stats.batches += 1
+            local target = self:batchBuffer(stats.batches)
+            target:write(bytes)
+            table.insert(batches, { buffer = target, count = size, pipeline = pipeline, mesh = self:meshFor(kind) })
+            index += size
+        end
+    end
+
+    for kind, list in self.opaque do
+        if list.count > 0 then stage(list.items, 1, list.count, kind, self.opaquePipeline) end
+    end
+    -- Transparent parts keep their back-to-front order across shapes: a
+    -- run of one shape is one batch.
+    local blended = self.blended
+    local runStart = 1
+    while runStart <= blendedCount do
+        local kind = drawShape(blended[runStart], meshOf[blended[runStart]])
+        local runEnd = runStart
+        while runEnd < blendedCount and drawShape(blended[runEnd + 1], meshOf[blended[runEnd + 1]]) == kind do
+            runEnd += 1
+        end
+        stage(blended, runStart, runEnd - runStart + 1, kind, self.blendPipeline)
+        runStart = runEnd + 1
+    end
+
+    return batches
+end
+
 -- Records and presents one frame. `read` also reads the pixels back, which
 -- is how a test checks what was drawn with no display involved; it waits
 -- for the GPU, so it is not for a draw loop.
@@ -912,31 +1274,12 @@ function methods.render(self, workspace: {any}, lighting: {any}, camera: {any}, 
     local planes = frustumPlanes(viewProjection)
     local casters, lights = self:collect(workspace, planes, eye)
     local opaqueCount = 0
-    for _, kind in SHAPE_ORDER do opaqueCount += self.opaque[kind].count end
+    for _, list in self.opaque do opaqueCount += list.count end
     local blendedCount = self.blendedCount
     stats.opaque = opaqueCount
     stats.transparent = blendedCount
     stats.parts = opaqueCount + blendedCount
     stats.culled = self.culled
-
-    -- Transparent surfaces are drawn far to near, because blending is not
-    -- commutative. Sorted on squared distance: the square root would not
-    -- change the order.
-    if blendedCount > 1 then
-        local ex, ey, ez = eye.X, eye.Y, eye.Z
-        local blended = self.blended
-        local depths = {}
-        local order = {}
-        for i = 1, blendedCount do
-            local part = blended[i]
-            local position = part._props.CFrame
-            local dx, dy, dz = position.X - ex, position.Y - ey, position.Z - ez
-            depths[part] = dx * dx + dy * dy + dz * dz
-            order[i] = part
-        end
-        table.sort(order, function(a, b) return depths[a] > depths[b] end)
-        for i = 1, blendedCount do blended[i] = order[i] end
-    end
 
     local casterIndexOf, casterCount = self:writeCasters(casters)
     if not lighting._props.GlobalShadows then casterCount = 0 end
@@ -948,47 +1291,22 @@ function methods.render(self, workspace: {any}, lighting: {any}, camera: {any}, 
     -- Staged before the frame is opened. Queue writes are ordered ahead of
     -- the command buffer either way, so doing them first is honest about
     -- what happens, and it holds the window's next image for less time.
-    local batches = {}
-    local meshOf = self.meshOf
-
-    local function stage(list: {any}, first: number, count: number, kind: string, pipeline: any)
-        local index = first
-        local last = first + count - 1
-        while index <= last do
-            local size = math.min(MAX_INSTANCES, last - index + 1)
-            local bytes = self.instanceBytes
-            for slot = 0, size - 1 do
-                local part = list[index + slot]
-                writeInstance(bytes, slot * INSTANCE_STRIDE, part, meshOf[part], casterIndexOf[part] ?? -1)
-            end
-            stats.batches += 1
-            local target = self:batchBuffer(stats.batches)
-            target:write(bytes)
-            table.insert(batches, { buffer = target, count = size, pipeline = pipeline, mesh = self.meshes[kind] })
-            index += size
-        end
-    end
-
-    for _, kind in SHAPE_ORDER do
-        local list = self.opaque[kind]
-        if list.count > 0 then stage(list.items, 1, list.count, kind, self.opaquePipeline) end
-    end
-    -- Transparent parts keep their back-to-front order across shapes: a
-    -- run of one shape is one batch.
-    local blended = self.blended
-    local runStart = 1
-    while runStart <= blendedCount do
-        local kind = drawShape(blended[runStart], meshOf[blended[runStart]])
-        local runEnd = runStart
-        while runEnd < blendedCount and drawShape(blended[runEnd + 1], meshOf[blended[runEnd + 1]]) == kind do
-            runEnd += 1
-        end
-        stage(blended, runStart, runEnd - runStart + 1, kind, self.blendPipeline)
-        runStart = runEnd + 1
-    end
-
+    local batches = self:stageCollected(eye, casterIndexOf)
     local decalDraws = self:stageDecals(planes, casterIndexOf)
     stats.decals = #decalDraws
+    local glowCount = self:stageGlow(workspace, lighting, camera, viewProjection, lights)
+    stats.glows = glowCount
+
+    -- ViewportFrames, after the world so their batches follow its own.
+    local viewportDraws = {}
+    local viewports = overlay != nil and overlay.viewports or nil
+    stats.viewports = 0
+    if viewports != nil then
+        for i, viewport in viewports do
+            viewportDraws[i] = self:stageViewport(i, viewport, width, height) ?? false
+            if viewportDraws[i] then stats.viewports += 1 end
+        end
+    end
 
     local sky = lighting._props.SkyColor
     local frame = self.device:frame({ clear = sky:ToHex() })
@@ -1038,15 +1356,43 @@ function methods.render(self, workspace: {any}, lighting: {any}, camera: {any}, 
         end
         frame:bind(1, batch.buffer)
         frame:vertices(batch.mesh.vertices)
-        frame:indices(batch.mesh.indices, "u16")
+        frame:indices(batch.mesh.indices, batch.mesh.format)
         frame:draw(batch.mesh.count, batch.count)
         stats.drawCalls += 1
     end
 
     if not decalsDrawn then drawDecals() end
 
+    if glowCount > 0 then
+        frame:pipeline(self.glowPipeline)
+        frame:bind(0, self.sceneBuffer)
+        frame:bind(1, self.glowBuffer)
+        frame:vertices(self.quadVertices)
+        frame:indices(self.quadIndices, "u16")
+        frame:draw(6, glowCount)
+        stats.drawCalls += 1
+    end
+
     if overlay != nil then
-        overlay:render(frame)
+        overlay:render(frame, function(i: number)
+            local draw = viewportDraws[i]
+            if not draw then return end
+            local active = nil
+            for _, batch in draw.batches do
+                if batch.pipeline != active then
+                    frame:pipeline(batch.pipeline)
+                    frame:bind(0, draw.scene)
+                    frame:bind(2, self.lightBuffer)
+                    frame:bind(3, self.casterBuffer)
+                    active = batch.pipeline
+                end
+                frame:bind(1, batch.buffer)
+                frame:vertices(batch.mesh.vertices)
+                frame:indices(batch.mesh.indices, batch.mesh.format)
+                frame:draw(batch.mesh.count, batch.count)
+                stats.drawCalls += 1
+            end
+        end)
     end
 
     if read then
@@ -1065,6 +1411,7 @@ function methods.close(self)
     for _, batch in self.batchBuffers do batch:close() end
     self.batchBuffers = {}
     self.sceneBuffer:close()
+    for _, scene in self.viewportScenes ?? {} do scene:close() end
     self.lightBuffer:close()
     self.casterBuffer:close()
     for _, mesh in self.meshes do
@@ -1086,6 +1433,9 @@ function methods.close(self)
     self.decalPipeline:close()
     self.onTopPipeline:close()
     self.decalShader:close()
+    self.glowBuffer:close()
+    self.glowPipeline:close()
+    self.glowShader:close()
     self.opaquePipeline:close()
     self.blendPipeline:close()
     self.skyPipeline:close()

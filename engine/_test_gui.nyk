@@ -946,6 +946,32 @@ do
     board:Destroy()
     part:Destroy()
 
+    -- A ViewportFrame: its own world, in its box, under the GUI after it.
+    local viewport = Instance.new("ViewportFrame", {
+        Position = UDim2.fromOffset(20, 20), Size = UDim2.fromOffset(100, 100),
+        BackgroundColor3 = Color3.fromRGB(0, 0, 0), Parent = ui2
+    })
+    local viewCamera = Instance.new("Camera", { Parent = viewport })
+    viewCamera.CFrame = khione.CFrame.lookAt(khione.Vector3.new(0, 0, 10), khione.Vector3.zero)
+    viewport.CurrentCamera = viewCamera
+    -- Far bigger than the view: what shows is clipped to the box.
+    Instance.new("Part", {
+        Size = khione.Vector3.new(100, 100, 1), Color = Color3.fromRGB(255, 128, 0), Material = "Neon", Parent = viewport
+    })
+    local cover = Instance.new("Frame", {
+        Position = UDim2.fromOffset(90, 90), Size = UDim2.fromOffset(20, 20),
+        BackgroundColor3 = Color3.fromRGB(0, 255, 0), Parent = ui2
+    })
+    draw()
+    check("a ViewportFrame shows its world", is(50, 50, 255, 128, 0, 3), rgb(50, 50))
+    check("clipped to its box", is(130, 50, 0, 0, 0), rgb(130, 50))
+    check("GUI after it draws over it", is(100, 100, 0, 255, 0), rgb(100, 100))
+    viewport.CurrentCamera = nil
+    draw()
+    check("without a camera it is its background", is(50, 50, 0, 0, 0), rgb(50, 50))
+    viewport:Destroy()
+    cover:Destroy()
+
     ui2:Destroy()
     layer.Enabled = true
 end

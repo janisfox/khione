@@ -1,0 +1,291 @@
+--!importall
+-- Mesh files, for MeshParts and FileMesh SpecialMeshes.
+--
+--     local mesh = Meshes.load("rbxassetid://12345")   -- or a path
+--     -- mesh.vertices: buffer of position (vec3) + normal (vec3)
+--     -- mesh.indices: buffer of u32 triangle indices, mesh.count of them
+--     -- mesh.min, mesh.max: the bounding box, in the file's studs
+--
+-- Reads Roblox's mesh formats -- the text "version 1.00" and "1.01", and
+-- the binary "version 2.00" to "5.00" -- and Wavefront .obj, through
+-- engine/content.nyk, so a MeshId may be a path, an rbxasset:// file or a
+-- registered asset id. Only the first (most detailed) level of detail is
+-- kept; bones, skinning and facial animation data are skipped. Version 6
+-- and 7 files are chunked and usually Draco-compressed, which is not read:
+-- those, and meshes that are nowhere on this machine, give nil, and the
+-- part is drawn as its box.
+
+local Content = require("@pkg/janis/khione/engine/content")
+
+local Meshes = {}
+
+local cache = {}
+
+local VERTEX_BYTES = 24
+
+-- A mesh from flat lists: positions and normals (three numbers each per
+-- vertex) and triangle indices (0-based).
+local function build(positions: {number}, normals: {number}, indices: {number}): any?
+    local vertexCount = #positions // 3
+    if vertexCount == 0 or #indices == 0 then return nil end
+    local vertices = buffer.create(vertexCount * VERTEX_BYTES)
+    local minX, minY, minZ = math.huge, math.huge, math.huge
+    local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
+    for i = 0, vertexCount - 1 do
+        local x, y, z = positions[i * 3 + 1], positions[i * 3 + 2], positions[i * 3 + 3]
+        local nx, ny, nz = normals[i * 3 + 1] ?? 0, normals[i * 3 + 2] ?? 1, normals[i * 3 + 3] ?? 0
+        local length = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if length > 1e-9 then nx, ny, nz = nx / length, ny / length, nz / length else nx, ny, nz = 0, 1, 0 end
+        local o = i * VERTEX_BYTES
+        buffer.writef32(vertices, o, x)
+        buffer.writef32(vertices, o + 4, y)
+        buffer.writef32(vertices, o + 8, z)
+        buffer.writef32(vertices, o + 12, nx)
+        buffer.writef32(vertices, o + 16, ny)
+        buffer.writef32(vertices, o + 20, nz)
+        if x < minX then minX = x end
+        if y < minY then minY = y end
+        if z < minZ then minZ = z end
+        if x > maxX then maxX = x end
+        if y > maxY then maxY = y end
+        if z > maxZ then maxZ = z end
+    end
+    local count = #indices
+    local indexBytes = buffer.create(count * 4)
+    for i = 1, count do
+        local index = indices[i]
+        if index < 0 or index >= vertexCount then return nil end
+        buffer.writeu32(indexBytes, (i - 1) * 4, index)
+    end
+    return {
+        vertices = vertices,
+        indices = indexBytes,
+        count = count,
+        vertexCount = vertexCount,
+        min = { minX, minY, minZ },
+        max = { maxX, maxY, maxZ }
+    }
+end
+
+-- Fills in normals for faces that came without them: each vertex gets the
+-- average of its triangles' normals.
+local function faceNormals(positions: {number}, indices: {number}): {number}
+    local normals = table.create(#positions, 0)
+    for i = 1, #indices, 3 do
+        local a, b, c = indices[i] * 3, indices[i + 1] * 3, indices[i + 2] * 3
+        local ux = positions[b + 1] - positions[a + 1]
+        local uy = positions[b + 2] - positions[a + 2]
+        local uz = positions[b + 3] - positions[a + 3]
+        local vx = positions[c + 1] - positions[a + 1]
+        local vy = positions[c + 2] - positions[a + 2]
+        local vz = positions[c + 3] - positions[a + 3]
+        local nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+        for _, v in { a, b, c } do
+            normals[v + 1] += nx
+            normals[v + 2] += ny
+            normals[v + 3] += nz
+        end
+    end
+    return normals
+end
+
+-- "version 1.00": a face count, then for every vertex of every face
+-- "[x,y,z][nx,ny,nz][u,v,w]". 1.00 is at half scale.
+local function readText(text: string, scale: number): any?
+    local positions, normals, indices = {}, {}, {}
+    local numbers = {}
+    local body = string.match(text, "^[^\n]*\n[^\n]*\n(.*)$") ?? ""
+    for group in string.gmatch(body, "%[([^%]]*)%]") do
+        local x, y, z = string.match(group, "^%s*([^,]+),%s*([^,]+),%s*([^,%]]+)")
+        table.insert(numbers, { tonumber(x) ?? 0, tonumber(y) ?? 0, tonumber(z) ?? 0 })
+    end
+    for i = 1, #numbers - 2, 3 do
+        local p, n = numbers[i], numbers[i + 1]
+        table.insert(positions, p[1] * scale)
+        table.insert(positions, p[2] * scale)
+        table.insert(positions, p[3] * scale)
+        table.insert(normals, n[1])
+        table.insert(normals, n[2])
+        table.insert(normals, n[3])
+        table.insert(indices, #indices)
+    end
+    return build(positions, normals, indices)
+end
+
+-- The binary versions share their vertex and face layout: a header whose
+-- first u16 is its own size, then vertices, then faces.
+local function readBinary(data: any, start: number, version: number): any?
+    local size = buffer.len(data)
+    local function u8(o: number): number return buffer.readu8(data, o) end
+    local function u16(o: number): number return buffer.readu16(data, o) end
+    local function u32(o: number): number return buffer.readu32(data, o) end
+
+    local h = start
+    local headerSize = u16(h)
+    local vertexSize, faceSize, numVerts, numFaces
+    local numLods, lodSize = 0, 4
+    local numBones, boneNamesSize, numSubsets = 0, 0, 0
+    if version < 3 then
+        vertexSize, faceSize = u8(h + 2), u8(h + 3)
+        numVerts, numFaces = u32(h + 4), u32(h + 8)
+    elseif version < 4 then
+        vertexSize, faceSize = u8(h + 2), u8(h + 3)
+        lodSize, numLods = u16(h + 4), u16(h + 6)
+        numVerts, numFaces = u32(h + 8), u32(h + 12)
+    else
+        -- 4.00 and 5.00: fixed 40-byte vertices and 12-byte faces.
+        vertexSize, faceSize = 40, 12
+        numVerts, numFaces = u32(h + 4), u32(h + 8)
+        numLods, numBones = u16(h + 12), u16(h + 14)
+        boneNamesSize, numSubsets = u32(h + 16), u16(h + 20)
+    end
+    local o = h + headerSize
+    if o + numVerts * vertexSize + numFaces * faceSize > size then return nil end
+
+    local positions = table.create(numVerts * 3, 0)
+    local normals = table.create(numVerts * 3, 0)
+    for i = 0, numVerts - 1 do
+        local v = o + i * vertexSize
+        positions[i * 3 + 1] = buffer.readf32(data, v)
+        positions[i * 3 + 2] = buffer.readf32(data, v + 4)
+        positions[i * 3 + 3] = buffer.readf32(data, v + 8)
+        normals[i * 3 + 1] = buffer.readf32(data, v + 12)
+        normals[i * 3 + 2] = buffer.readf32(data, v + 16)
+        normals[i * 3 + 3] = buffer.readf32(data, v + 20)
+    end
+    o += numVerts * vertexSize
+    -- Skinning: one envelope per vertex when there are bones.
+    if version >= 4 and numBones > 0 then o += numVerts * 8 end
+
+    local facesAt = o
+    o += numFaces * faceSize
+    -- Levels of detail: face offsets; the first level is faces lod[0] to
+    -- lod[1].
+    local first, last = 0, numFaces
+    if numLods >= 2 and o + numLods * lodSize <= size then
+        first = u32(o)
+        last = math.min(u32(o + lodSize), numFaces)
+        if last <= first then first, last = 0, numFaces end
+    end
+
+    local indices = table.create((last - first) * 3, 0)
+    local n = 0
+    for f = first, last - 1 do
+        local at = facesAt + f * faceSize
+        indices[n + 1] = u32(at)
+        indices[n + 2] = u32(at + 4)
+        indices[n + 3] = u32(at + 8)
+        n += 3
+    end
+    return build(positions, normals, indices)
+end
+
+-- Wavefront .obj: v, vn and f (polygons fanned into triangles; v/vt/vn
+-- index forms; negative indices count from the end).
+local function readObj(text: string): any?
+    local filePositions, fileNormals = {}, {}
+    local positions, normals, indices = {}, {}, {}
+    local seen = {}
+    local hasNormals = false
+    local function vertex(token: string): number
+        local cached = seen[token]
+        if cached != nil then return cached end
+        local vi, _, ni = string.match(token, "^(-?%d+)/?(-?%d*)/?(-?%d*)$")
+        local v = tonumber(vi) ?? 0
+        if v < 0 then v = #filePositions + 1 + v end
+        local p = filePositions[v] ?? { 0, 0, 0 }
+        table.insert(positions, p[1])
+        table.insert(positions, p[2])
+        table.insert(positions, p[3])
+        local n = tonumber(ni ?? "")
+        if n != nil then
+            if n < 0 then n = #fileNormals + 1 + n end
+            local nn = fileNormals[n] ?? { 0, 1, 0 }
+            table.insert(normals, nn[1])
+            table.insert(normals, nn[2])
+            table.insert(normals, nn[3])
+            hasNormals = true
+        else
+            table.insert(normals, 0)
+            table.insert(normals, 0)
+            table.insert(normals, 0)
+        end
+        local index = #positions // 3 - 1
+        seen[token] = index
+        return index
+    end
+    for line in string.gmatch(text, "[^\r\n]+") do
+        local kind, rest = string.match(line, "^%s*(%S+)%s*(.*)$")
+        if kind == "v" then
+            local x, y, z = string.match(rest, "(%S+)%s+(%S+)%s+(%S+)")
+            table.insert(filePositions, { tonumber(x) ?? 0, tonumber(y) ?? 0, tonumber(z) ?? 0 })
+        elseif kind == "vn" then
+            local x, y, z = string.match(rest, "(%S+)%s+(%S+)%s+(%S+)")
+            table.insert(fileNormals, { tonumber(x) ?? 0, tonumber(y) ?? 0, tonumber(z) ?? 0 })
+        elseif kind == "f" then
+            local corners = {}
+            for token in string.gmatch(rest, "%S+") do table.insert(corners, vertex(token)) end
+            for i = 2, #corners - 1 do
+                table.insert(indices, corners[1])
+                table.insert(indices, corners[i])
+                table.insert(indices, corners[i + 1])
+            end
+        end
+    end
+    if not hasNormals then normals = faceNormals(positions, indices) end
+    return build(positions, normals, indices)
+end
+
+-- Decodes a mesh file's bytes.
+function Meshes.decode(data: any, name: string?): any?
+    local size = buffer.len(data)
+    if size < 12 then return nil end
+    local head = buffer.readstring(data, 0, math.min(size, 16))
+    local version = string.match(head, "^version (%d+%.%d+)")
+    if version != nil then
+        local number = tonumber(version) ?? 0
+        local newline = string.find(head, "\n", 1, true)
+        if number < 2 then
+            local text = buffer.readstring(data, 0, size)
+            return readText(text, number == 1 and string.sub(version, -2) == "00" and 0.5 or 1)
+        elseif number < 6 and newline != nil then
+            return readBinary(data, newline, number)
+        end
+        return nil
+    end
+    if name != nil and string.find(string.lower(name), "%.obj$") then
+        return readObj(buffer.readstring(data, 0, size))
+    end
+    -- An .obj by its content: lines starting with "v ".
+    local text = buffer.readstring(data, 0, math.min(size, 4096))
+    if string.find(text, "\nv%s") or string.find(text, "^v%s") then
+        return readObj(buffer.readstring(data, 0, size))
+    end
+    return nil
+end
+
+-- The mesh a MeshId names, cached, or nil.
+function Meshes.load(source: string): any?
+    if source == "" then return nil end
+    local cached = cache[source]
+    if cached == false then return nil end
+    if cached != nil then return cached end
+    local data = Content.bytes(source)
+    local mesh = nil
+    if data != nil then
+        local ok, result = pcall(Meshes.decode, data, Content.resolve(source))
+        if ok then
+            mesh = result
+        else
+            print("khione: could not read the mesh \"" .. source .. "\": " .. tostring(result))
+        end
+    end
+    cache[source] = mesh ?? false
+    return mesh
+end
+
+function Meshes.clear()
+    cache = {}
+end
+
+return table.freeze(Meshes)

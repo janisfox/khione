@@ -51,6 +51,15 @@ struct Scene {
     tint: vec4<f32>,
     colorShiftTop: vec4<f32>,     // w: light count
     colorShiftBottom: vec4<f32>,  // w: caster count
+    // A ViewportFrame's box in framebuffer pixels (x0, y0, x1, y1), outside
+    // which nothing is drawn; z = 0 for the whole window.
+    clipRect: vec4<f32>,
+}
+
+// Whether a fragment is outside the ViewportFrame being drawn.
+fn clipped(at: vec4<f32>) -> bool {
+    let r = scene.clipRect;
+    return r.z > 0.0 && (at.x < r.x || at.y < r.y || at.x >= r.z || at.y >= r.w);
 }
 
 @group(0) @binding(0) var<uniform> scene: Scene;
@@ -509,6 +518,7 @@ fn pattern(kind: i32, lp: vec3<f32>, ln: vec3<f32>) -> f32 {
 
 @fragment
 fn fragment(in: VertexOut) -> @location(0) vec4<f32> {
+    if (clipped(in.clip)) { discard; }
     let alpha = in.color.a;
     let shine = in.params.w;
     let toEye = scene.cameraPosition.xyz - in.worldPosition;
@@ -577,6 +587,63 @@ fn fragment(in: DecalOut) -> @location(0) vec4<f32> {
     let color = mix(albedo, lit, clamp(quad.info.x, 0.0, 1.0));
     let fogged = applyFog(color * scene.grading.w, distance, -v);
     return vec4<f32>(grade(linearToSrgb(fogged)) * alpha, alpha);
+}
+]]
+
+-- GLOW draws soft additive sprites: BloomEffect's halo around Neon parts
+-- and lights, and SunRaysEffect's glare around the sun. Premultiplied
+-- blending with an alpha of 0 adds the colour to what is there.
+Shaders.GLOW = COMMON .. [[
+struct Sprite {
+    centre: vec4<f32>,     // xyz: world position (or NDC when w < 0), w: radius in studs
+    color: vec4<f32>,      // rgb: colour times strength, w: falloff sharpness
+}
+
+struct Sprites {
+    items: array<Sprite, 256>,
+}
+
+@group(0) @binding(1) var<uniform> sprites: Sprites;
+
+struct GlowOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) offset: vec2<f32>,
+    @location(1) color: vec4<f32>,
+}
+
+@vertex
+fn vertex(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
+          @builtin(instance_index) index: u32) -> GlowOut {
+    let s = sprites.items[index];
+    var out: GlowOut;
+    if (s.centre.w < 0.0) {
+        // On the screen: centre in NDC, -w the radius as a share of the
+        // screen's height.
+        let r = -s.centre.w;
+        let aspect = scene.cameraRight.w / scene.cameraUp.w;
+        // Just in front of the sky, so the world in front hides it.
+        out.clip = vec4<f32>(s.centre.xy + position.xy * 2.0 * vec2<f32>(r / aspect, r), 0.99995, 1.0);
+    } else {
+        // Pulled toward the camera by the radius, so the surfaces the
+        // glowing thing stands on do not cut the halo in half.
+        let toEye = scene.cameraPosition.xyz - s.centre.xyz;
+        let pull = min(s.centre.w, max(length(toEye) - 0.5, 0.0));
+        let world = s.centre.xyz + normalize(toEye) * pull
+            + (scene.cameraRight.xyz * position.x + scene.cameraUp.xyz * position.y) * (s.centre.w * 2.0);
+        out.clip = scene.viewProjection * vec4<f32>(world, 1.0);
+    }
+    out.offset = position.xy * 2.0;
+    out.color = s.color;
+    return out;
+}
+
+@fragment
+fn fragment(in: GlowOut) -> @location(0) vec4<f32> {
+    if (clipped(in.clip)) { discard; }
+    let d = length(in.offset);
+    if (d >= 1.0) { discard; }
+    let falloff = exp(-d * d * in.color.w) * (1.0 - smoothstep(0.7, 1.0, d));
+    return vec4<f32>(in.color.rgb * falloff, 0.0);
 }
 ]]
 

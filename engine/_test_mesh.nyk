@@ -1,0 +1,89 @@
+--!importall
+-- Checks for mesh files (engine/meshes.nyk). Run with:
+--     neyuki run engine/_test_mesh.nyk
+--
+-- fixtures/meshes holds one pyramid in every format read (made by
+-- tools/make_test_meshes.py): a 2x2 base at y = 0, the apex at y = 2.
+local Meshes = require("@pkg/janis/khione/engine/meshes")
+local Content = require("@pkg/janis/khione/engine/content")
+
+local failures = 0
+local checks = 0
+
+function check(name: string, ok: boolean, detail: string?)
+    checks += 1
+    if ok then
+        print("  ok   " .. name)
+    else
+        failures += 1
+        print("  FAIL " .. name .. (detail != nil and ("  -> " .. detail) or ""))
+    end
+end
+
+local function near(a: number, b: number): boolean
+    return math.abs(a - b) < 1e-4
+end
+
+local function box(mesh): string
+    return string.format("(%g, %g, %g)..(%g, %g, %g)", mesh.min[1], mesh.min[2], mesh.min[3],
+        mesh.max[1], mesh.max[2], mesh.max[3])
+end
+
+print("Every format")
+for _, name in { "pyramid-v1.00.mesh", "pyramid-v1.01.mesh", "pyramid-v2.00.mesh", "pyramid-v3.00.mesh",
+                 "pyramid-v4.00.mesh", "pyramid-v5.00.mesh", "pyramid.obj" } do
+    local mesh = Meshes.load("fixtures/meshes/" .. name)
+    check(name .. " decodes", mesh != nil)
+    if mesh != nil then
+        check(name .. ": six triangles", mesh.count == 18, tostring(mesh.count))
+        check(name .. ": its bounds", near(mesh.min[1], -1) and near(mesh.min[2], 0) and near(mesh.min[3], -1)
+            and near(mesh.max[1], 1) and near(mesh.max[2], 2) and near(mesh.max[3], 1), box(mesh))
+        -- Every normal unit length.
+        local unit = true
+        for i = 0, mesh.vertexCount - 1 do
+            local o = i * 24 + 12
+            local x, y, z = buffer.readf32(mesh.vertices, o), buffer.readf32(mesh.vertices, o + 4),
+                buffer.readf32(mesh.vertices, o + 8)
+            if math.abs(math.sqrt(x * x + y * y + z * z) - 1) > 1e-3 then unit = false end
+        end
+        check(name .. ": unit normals", unit)
+        -- Faces wound counter-clockwise from outside: the side faces'
+        -- normals point away from the middle.
+        local out = true
+        for t = 0, mesh.count - 1, 3 do
+            local function p(k)
+                local i = buffer.readu32(mesh.indices, (t + k) * 4)
+                return buffer.readf32(mesh.vertices, i * 24), buffer.readf32(mesh.vertices, i * 24 + 4),
+                    buffer.readf32(mesh.vertices, i * 24 + 8)
+            end
+            local ax, ay, az = p(0)
+            local bx, by, bz = p(1)
+            local cx, cy, cz = p(2)
+            local ux, uy, uz = bx - ax, by - ay, bz - az
+            local vx, vy, vz = cx - ax, cy - ay, cz - az
+            local nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+            local mx, my, mz = (ax + bx + cx) / 3, (ay + by + cy) / 3 - 0.5, (az + bz + cz) / 3
+            if nx * mx + ny * my + nz * mz <= 0 then out = false end
+        end
+        check(name .. ": wound outwards", out)
+    end
+end
+
+print("Loading")
+check("a missing file is nil", Meshes.load("fixtures/meshes/none.mesh") == nil)
+check("an empty MeshId is nil", Meshes.load("") == nil)
+check("an asset that is not here is nil", Meshes.load("rbxassetid://5") == nil)
+Content.register(777, "fixtures/meshes/pyramid-v2.00.mesh")
+Meshes.clear()
+check("a registered asset id loads", Meshes.load("rbxassetid://777") != nil)
+check("and is cached", Meshes.load("rbxassetid://777") == Meshes.load("rbxassetid://777"))
+local junk = buffer.fromstring("version 9.00\nnothing")
+check("an unknown version is nil", Meshes.decode(junk) == nil)
+check("garbage is nil", Meshes.decode(buffer.fromstring("hello there, not a mesh")) == nil)
+local short = buffer.fromstring("version 2.00\n" .. string.rep("A", 20))
+local ok, result = pcall(Meshes.decode, short)
+check("a truncated file is nil, not an error", ok and result == nil, tostring(result))
+
+print("")
+print(string.format("%d checks, %d failures", checks, failures))
+if failures > 0 then error("mesh tests failed") end

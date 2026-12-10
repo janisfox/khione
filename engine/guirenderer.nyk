@@ -31,6 +31,15 @@ function GuiRenderer.new(window: any)
     return setmetatable({
         window = window,
         layer = frost.new(window),
+        -- A ViewportFrame's world is drawn between GUI drawn before it and
+        -- GUI drawn after, and a frost layer draws its whole queue at
+        -- once: so the GUI is queued into one layer per stretch between
+        -- ViewportFrames. layers[1] is `layer`.
+        layers = {},
+        used = 1,
+        -- The ViewportFrames queued this frame, in drawing order: their
+        -- boxes in window pixels, for the renderer.
+        viewports = {},
         -- object -> { key, size }: the size TextScaled found, kept until
         -- the text or box changes, since finding it measures several times.
         scaled = setmetatable({}, { __mode = "k" }),
@@ -394,6 +403,10 @@ function methods.draw(self, playerGui: any, camera: any?, workspace: any?)
     local width, height = self.window:size()
     local entries = Gui.layout(playerGui, width, height, camera, workspace)
     self.stats.objects = #entries
+    self.layers[1] = self.layers[1] ?? self.layer
+    self.layer = self.layers[1]
+    self.used = 1
+    self.viewports = {}
 
     local hud = self.layer
     local clipped = nil
@@ -420,21 +433,59 @@ function methods.draw(self, playerGui: any, camera: any?, workspace: any?)
         else
             self:drawEntry(playerGui, entry)
         end
+        if entry.object._class.name == "ViewportFrame" and opacity > 0 then
+            -- Its world goes over what is queued so far; what follows goes
+            -- into the next layer, over the world.
+            local bx, by = Gui.toScreen(entry, entry.x, entry.y)
+            local x0, y0, x1, y1 = bx, by, bx + entry.w, by + entry.h
+            if clipped != nil then
+                x0, y0 = math.max(x0, clipped[1]), math.max(y0, clipped[2])
+                x1, y1 = math.min(x1, clipped[3]), math.min(y1, clipped[4])
+            end
+            if x1 > x0 and y1 > y0 then
+                table.insert(self.viewports, {
+                    object = entry.object, x = x0, y = y0, w = x1 - x0, h = y1 - y0,
+                    -- The whole box, for the projection; x..y above is what
+                    -- shows of it.
+                    boxX = bx, boxY = by, boxW = entry.w, boxH = entry.h
+                })
+                if clipped != nil then hud:popClip() end
+                self.used += 1
+                local following = self.layers[self.used]
+                if following == nil then
+                    following = frost.new(self.window)
+                    self.layers[self.used] = following
+                end
+                hud = following
+                self.layer = following
+                if clipped != nil then
+                    hud:pushClip(clipped[1], clipped[2],
+                        math.max(clipped[3] - clipped[1], 0), math.max(clipped[4] - clipped[2], 0))
+                end
+            end
+        end
     end
     if clipped != nil then hud:popClip() end
+    self.layer = self.layers[1]
 end
 
--- Draws what `draw` queued into an open frame.
-function methods.render(self, frame: any): any
-    return self.layer:render(frame)
+-- Draws what `draw` queued into an open frame. `between(i)` is called after
+-- the GUI under the i-th ViewportFrame, to draw that ViewportFrame's world.
+function methods.render(self, frame: any, between: any?): any
+    for i = 1, self.used do
+        self.layers[i]:render(frame)
+        if i < self.used and between != nil then between(i) end
+    end
+    return frame
 end
 
 function methods.discard(self)
-    self.layer:discard()
+    for i = 1, self.used do self.layers[i]:discard() end
 end
 
 function methods.close(self)
-    self.layer:close()
+    for _, layer in self.layers do layer:close() end
+    if #self.layers == 0 then self.layer:close() end
 end
 
 -- DRAWING ON A CANVAS ---------------------------------------------------------
@@ -504,7 +555,7 @@ function canvasLayer.image(self, image: any, x: number, y: number, options: any?
     })
 end
 
-function canvasLayer.panel(self, id: any, x: number, y: number, w: number, h: number, paint: any, options: any?)
+function canvasLayer.panel(self, _id: any, x: number, y: number, w: number, h: number, paint: any, options: any?)
     local ax, ay = anchorOf(options and options.anchor)
     local cw, ch = math.max(math.ceil(w), 1), math.max(math.ceil(h), 1)
     local scratch = ui.canvas(cw, ch)

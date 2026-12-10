@@ -563,6 +563,46 @@ local function orient(positions, normals, indices)
     end
 end
 
+-- Roblox's "Head" mesh: an upright cylinder with rounded rims, turned
+-- from a profile about Y, filling -0.5..0.5.
+local function headMesh(segments: number)
+    local positions, normals, indices = {}, {}, {}
+    local c = 0.2
+    local profile = { { 0, -0.5, 0, -1 } }
+    local steps = 6
+    for i = 0, steps do
+        local a = -math.pi / 2 + (i / steps) * math.pi / 2
+        table.insert(profile, { 0.5 - c + math.cos(a) * c, -0.5 + c + math.sin(a) * c, math.cos(a), math.sin(a) })
+    end
+    for i = 0, steps do
+        local a = (i / steps) * math.pi / 2
+        table.insert(profile, { 0.5 - c + math.cos(a) * c, 0.5 - c + math.sin(a) * c, math.cos(a), math.sin(a) })
+    end
+    table.insert(profile, { 0, 0.5, 0, 1 })
+    local stride = segments + 1
+    for _, point in profile do
+        for g = 0, segments do
+            local theta = g / segments * math.pi * 2
+            local cx, cz = math.cos(theta), -math.sin(theta)
+            table.insert(positions, { point[1] * cx, point[2], point[1] * cz })
+            table.insert(normals, { point[3] * cx, point[4], point[3] * cz })
+        end
+    end
+    for r = 0, #profile - 2 do
+        for g = 0, segments - 1 do
+            local a = r * stride + g
+            local b = a + stride
+            table.insert(indices, a)
+            table.insert(indices, a + 1)
+            table.insert(indices, b + 1)
+            table.insert(indices, a)
+            table.insert(indices, b + 1)
+            table.insert(indices, b)
+        end
+    end
+    return positions, normals, indices
+end
+
 local function pack(positions, normals, indices)
     orient(positions, normals, indices)
     local vertexBytes = buffer.create(#positions * 24)
@@ -597,6 +637,8 @@ function Shapes.mesh(kind: string): {any}
         positions, normals, indices = sphereMesh(16, 24)
     elseif kind == "Cylinder" then
         positions, normals, indices = cylinderMesh(32)
+    elseif kind == "Head" then
+        positions, normals, indices = headMesh(24)
     else
         positions, normals, indices = meshFromTemplate(TEMPLATES[kind])
     end
