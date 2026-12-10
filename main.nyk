@@ -64,6 +64,7 @@ local BrickColor = require("@pkg/janis/khione/engine/brickcolor")
 local PhysicalProperties = require("@pkg/janis/khione/engine/physicalproperties")
 local Materials = require("@pkg/janis/khione/engine/materials")
 local Character = require("@pkg/janis/khione/engine/character")
+local Scripts = require("@pkg/janis/khione/engine/luau/runtime")
 
 -- Registers Part, Camera, Lighting, Workspace, DataModel and the services.
 require("@pkg/janis/khione/engine/classes")
@@ -90,6 +91,8 @@ khione.Physics = Physics
 khione.Enum = require("@pkg/janis/khione/engine/enum").Enum
 khione.Ray = require("@pkg/janis/khione/engine/misc").Ray
 khione.Region3 = require("@pkg/janis/khione/engine/region3")
+-- The Luau script runtime: khione.Scripts.exec(game, source) and the rest.
+khione.Scripts = Scripts
 -- Roblox files: khione.Rbx.loadModel(path, parent), game:LoadPlace(path).
 khione.Rbx = require("@pkg/janis/khione/engine/rbx/import")
 local Sequences = require("@pkg/janis/khione/engine/sequence")
@@ -128,7 +131,10 @@ export type Options = {
     -- test runs on a machine with no display.
     visible: boolean?,
     -- False leaves the world to be advanced by hand with `game:Step(dt)`.
-    loop: boolean?
+    loop: boolean?,
+    -- Run the Luau Scripts and LocalScripts in the game, such as those of
+    -- a place loaded with game:LoadPlace. True by default.
+    scripts: boolean?
 }
 
 -- Forward-declared: the Game methods below call it, and a `local function
@@ -227,6 +233,9 @@ step = function(game: {any}, events: {any}, dt: number, read: boolean?)
     -- Tweens and Debris first: they are scheduled changes, and a script
     -- reading a tweened value this frame should see this frame's value.
     Tween.step(dt)
+
+    -- Luau scripts: new ones start, waiting threads whose time came wake.
+    if game._scripts then Scripts.frame(game, dt) end
 
     -- Scripts move the world first, so the renderer measures it after every
     -- change. A camera updated after the draw is a frame behind forever.
@@ -352,6 +361,7 @@ function khione.new(options: Options?): {any}?
     game._runService = game:FindFirstChildOfClass("RunService")
     game._inputService = game:FindFirstChildOfClass("UserInputService")
     game._playerGui = game:FindFirstChildOfClass("PlayerGui")
+    game._scripts = options.scripts ?? true
 
     if wantsGpu and (options.renderer ?? true) then
         game._renderer = Renderer.new(window)

@@ -441,7 +441,7 @@ end
 
 -- Loads a place into a DataModel: the Workspace's and Lighting's
 -- properties and children into the game's own, the other services through
--- GetService, and the StarterGui's ScreenGuis also into the PlayerGui, as
+-- GetService, and the StarterGui's contents also into the PlayerGui, as
 -- a player who just joined would have them. With `options.clear`, the
 -- Workspace (but for its Camera) and Lighting are emptied first.
 function Rbx.loadPlace(game: any, pathOrData: any, options: {any}?): {any}
@@ -513,15 +513,14 @@ function Rbx.loadPlace(game: any, pathOrData: any, options: {any}?): {any}
 
     resolveRefs(refs, made, report)
 
-    -- What a player sees on joining: a copy of each ScreenGui.
+    -- What a player has on joining: a copy of what is in the StarterGui,
+    -- its ScreenGuis and LocalScripts.
     if starterGui != nil then
         local playerGui = game:FindFirstChildOfClass("PlayerGui")
         if playerGui != nil then
             for _, child in starterGui:GetChildren() do
-                if child:IsA("LayerCollector") or child:IsA("ScreenGui") then
-                    local ok, copy = pcall(function() return child:Clone() end)
-                    if ok and copy != nil then copy.Parent = playerGui end
-                end
+                local ok, copy = pcall(function() return child:Clone() end)
+                if ok and copy != nil then copy.Parent = playerGui end
             end
         end
     end

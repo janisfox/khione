@@ -1,0 +1,811 @@
+-- Runs a place's Luau scripts: the globals Roblox gives them, a thread
+-- scheduler for wait and task, require for ModuleScripts, and finding the
+-- scripts that should run.
+--
+--   local Scripts = require("@pkg/janis/khione/engine/luau/runtime")
+--   Scripts.start(game)          -- runs every script that should run
+--   Scripts.step(game, dt)       -- each frame: wakes waiting threads
+--
+-- main.nyk does both for a game it runs. Which scripts run, with one
+-- player and no network between them:
+--
+--   Script (RunContext Legacy)   in the Workspace or ServerScriptService
+--   Script (RunContext Server)   anywhere but ServerStorage
+--   Script (RunContext Client)   and LocalScripts: in the PlayerGui, the
+--                                player's character or Backpack,
+--                                StarterPlayerScripts, ReplicatedFirst,
+--                                and (Client) the Workspace
+--
+-- Scripts and LocalScripts get separate _G, shared and module caches, as
+-- the server and client do in Roblox. A script added later (say, cloned
+-- into the Workspace) starts on the next frame; one destroyed or disabled
+-- has its threads dropped.
+--
+-- Not here: the network (RemoteEvents fire locally, see below), plugins,
+-- loadstring of bytecode, getfenv/setfenv beyond reading the environment.
+
+local Instance = require("@pkg/janis/khione/engine/instance")
+local Signal = require("@pkg/janis/khione/engine/signal")
+local Compiler = require("@pkg/janis/khione/engine/luau/compiler")
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+local Vector2 = require("@pkg/janis/khione/engine/vector2")
+local CFrame = require("@pkg/janis/khione/engine/cframe")
+local Color3 = require("@pkg/janis/khione/engine/color3")
+local UDims = require("@pkg/janis/khione/engine/udim")
+local BrickColor = require("@pkg/janis/khione/engine/brickcolor")
+local PhysicalProperties = require("@pkg/janis/khione/engine/physicalproperties")
+local Physics = require("@pkg/janis/khione/engine/physics")
+local Region3 = require("@pkg/janis/khione/engine/region3")
+local Sequences = require("@pkg/janis/khione/engine/sequence")
+local Tween = require("@pkg/janis/khione/engine/tween")
+local EnumModule = require("@pkg/janis/khione/engine/enum")
+-- The class library first: it requires misc.nyk once its classes exist.
+require("@pkg/janis/khione/engine/classes")
+local Misc = require("@pkg/janis/khione/engine/misc")
+
+local Runtime = {}
+
+-- THE SCHEDULER -----------------------------------------------------------
+
+local S = {
+    time = 0,
+    -- { thread, wake, args } in the order they asked.
+    waiting = {},
+    deferred = {},
+    -- The scheduler-level thread running now: the one `wait` puts to
+    -- sleep. A pcall's inner coroutine is not one; a coroutine Luau code
+    -- made and resumed is.
+    current = nil,
+    -- thread -> the run of a script it belongs to: { script }. A script
+    -- disabled and enabled again runs anew, and the old run's threads and
+    -- handlers stop; `true` for code that belongs to no script.
+    ownerOf = setmetatable({}, { __mode = "k" }),
+    -- Luau function -> the run whose code made it.
+    owned = setmetatable({}, { __mode = "k" }),
+    -- script -> its current run.
+    runOf = setmetatable({}, { __mode = "k" }),
+    cancelled = setmetatable({}, { __mode = "k" }),
+    -- The statement running, for error positions: { chunk, line }.
+    where = { chunk = "?", line = 0 },
+    -- The last message error() raised, placed as its level asked: not to
+    -- be given a position again.
+    raised = nil,
+    output = nil
+}
+
+local function out(kind: string, text: string)
+    if S.output != nil then
+        S.output(kind, text)
+    elseif kind == "error" then
+        print("khione script error: " .. text)
+    elseif kind == "warn" then
+        print("khione script warning: " .. text)
+    else
+        print(text)
+    end
+end
+
+local catch = pcall
+
+-- A compile error as Luau says it: "chunk:line: message".
+local function syntaxMessage(chunk: string, err: any): string
+    local line, message = Compiler.syntax(err)
+    if line == nil then return tostring(err) end
+    return chunk .. ":" .. tostring(line) .. ": " .. message
+end
+
+-- Error values that are not strings. This VM turns any error value into a
+-- string, so error() raises a token for one, and what catches it trades
+-- the token back for the value.
+local thrown = {}
+local thrownCount = 0
+
+local function throw(value: any)
+    thrownCount += 1
+    local token = "luau error value #" .. tostring(thrownCount)
+    thrown[token] = { value = value }
+    error(token, 0)
+end
+
+-- The value an error was raised with.
+local function caught(err: any): any
+    if type(err) == "string" then
+        local entry = thrown[err]
+        if entry != nil then
+            thrown[err] = nil
+            return entry.value
+        end
+    end
+    return err
+end
+
+-- Where the running statement is, as Luau error messages say it.
+local function position(): string
+    return tostring(S.where.chunk) .. ":" .. tostring(S.where.line)
+end
+
+local function positioned(err: any): any
+    if type(err) != "string" then return err end
+    -- Raised by error() or assert(), which placed it as asked.
+    if rawequal(err, S.raised) then return err end
+    -- Messages from error() with a level already start with a position.
+    if string.match(err, "^[%w_%.%-]+:%d+: ") then return err end
+    return position() .. ": " .. err
+end
+
+-- Whether a run's threads may still run: its script not destroyed or
+-- disabled since. Code run with exec or loadstring has no script, and
+-- always may. (A script moved out of the game keeps running, as in Roblox.)
+local function ownerRuns(run: any): boolean
+    if type(run) != "table" then return true end
+    local script = run.script
+    if script._destroyed then return false end
+    local p = script._props
+    if p.Disabled or p.Enabled == false then return false end
+    return S.runOf[script] == run
+end
+
+local function alive(thread: any): boolean
+    if S.cancelled[thread] then return false end
+    if not ownerRuns(S.ownerOf[thread]) then return false end
+    return coroutine.status(thread) == "suspended"
+end
+
+-- Resumes a thread as the scheduler does, reporting an error it dies of.
+-- Returns what coroutine.resume does.
+local function resume(thread: any, ...): ...any
+    local previous = S.current
+    S.current = thread
+    local results = table.pack(coroutine.resume(thread, ...))
+    S.current = previous
+    if not results[1] then
+        results[2] = positioned(caught(results[2]))
+        out("error", tostring(results[2]))
+    end
+    return table.unpack(results, 1, results.n)
+end
+
+-- Starts `fn` on a new thread now, owned by the current thread's script.
+local function spawnThread(fn: any, ...): any
+    local thread
+    if type(fn) == "thread" then
+        thread = fn
+    else
+        if type(fn) != "function" then error("task.spawn expects a function or a thread") end
+        thread = coroutine.create(fn)
+        local owner = (S.current != nil and S.ownerOf[S.current]) or S.owned[fn]
+        if owner != nil then S.ownerOf[thread] = owner end
+    end
+    resume(thread, ...)
+    return thread
+end
+
+-- Puts the current thread to sleep for `seconds` of game time.
+local function sleep(seconds: number?): number
+    local thread = S.current
+    if thread == nil or coroutine.running() == nil then
+        error("wait can only be called from a script's thread")
+    end
+    local start = S.time
+    local delay = math.max(tonumber(seconds) ?? 0, 0)
+    table.insert(S.waiting, { thread = thread, wake = S.time + delay })
+    coroutine.yield()
+    return S.time - start
+end
+
+Runtime.sleep = sleep
+
+-- pcall that a thread can wait inside: the function runs in a coroutine,
+-- and anything it yields is passed up through this one.
+local function luauPcall(fn: any, ...)
+    local co = coroutine.create(fn)
+    local results = table.pack(coroutine.resume(co, ...))
+    while true do
+        if coroutine.status(co) == "dead" then
+            if results[1] then return table.unpack(results, 1, results.n) end
+            return false, positioned(caught(results[2]))
+        end
+        local passed = table.pack(coroutine.yield(table.unpack(results, 2, results.n)))
+        results = table.pack(coroutine.resume(co, table.unpack(passed, 1, passed.n)))
+    end
+end
+
+local function luauXpcall(fn: any, handler: any, ...)
+    local results = table.pack(luauPcall(fn, ...))
+    if results[1] then return table.unpack(results, 1, results.n) end
+    return false, handler(results[2])
+end
+
+function Runtime.step(dt: number)
+    S.time += dt
+    -- Threads that asked for this time or earlier; ones that wait again
+    -- while being resumed wait for the next frame.
+    local ready, still = {}, {}
+    for _, entry in S.waiting do
+        if entry.wake <= S.time then table.insert(ready, entry) else table.insert(still, entry) end
+    end
+    S.waiting = still
+    for _, entry in ready do
+        if alive(entry.thread) then
+            if entry.args != nil then
+                resume(entry.thread, table.unpack(entry.args, 1, entry.args.n))
+            else
+                resume(entry.thread)
+            end
+        end
+    end
+    Runtime.flushDeferred()
+end
+
+function Runtime.flushDeferred()
+    for _ = 1, 100 do
+        if #S.deferred == 0 then return end
+        local batch = S.deferred
+        S.deferred = {}
+        for _, entry in batch do
+            if alive(entry.thread) then resume(entry.thread, table.unpack(entry.args, 1, entry.args.n)) end
+        end
+    end
+end
+
+-- How long the scheduler has run, in game seconds.
+function Runtime.time(): number
+    return S.time
+end
+
+-- Where script output goes: fn(kind, text) with kind "print", "warn" or
+-- "error". By default, standard output.
+function Runtime.setOutput(fn: any)
+    S.output = fn
+end
+
+Signal.setRunner({
+    owns = function(fn: any): boolean return S.owned[fn] != nil end,
+    spawn = function(fn: any, ...)
+        local owner = S.owned[fn]
+        if not ownerRuns(owner) then return end
+        local thread = coroutine.create(fn)
+        if owner != nil then S.ownerOf[thread] = owner end
+        resume(thread, ...)
+    end,
+    current = function() return S.current end,
+    sleep = function(seconds: number) sleep(seconds) end
+})
+
+-- THE LIBRARY -------------------------------------------------------------
+
+local function makeTask()
+    local task = {}
+    task.spawn = spawnThread
+    task.wait = function(seconds: number?) return sleep(seconds) end
+    task.defer = function(fn: any, ...)
+        local thread = type(fn) == "thread" and fn or coroutine.create(fn)
+        if type(fn) == "function" then
+            local owner = (S.current != nil and S.ownerOf[S.current]) or S.owned[fn]
+            if owner != nil then S.ownerOf[thread] = owner end
+        end
+        table.insert(S.deferred, { thread = thread, args = table.pack(...) })
+        return thread
+    end
+    task.delay = function(seconds: number?, fn: any, ...)
+        local thread = type(fn) == "thread" and fn or coroutine.create(fn)
+        if type(fn) == "function" then
+            local owner = (S.current != nil and S.ownerOf[S.current]) or S.owned[fn]
+            if owner != nil then S.ownerOf[thread] = owner end
+        end
+        table.insert(S.waiting, { thread = thread, wake = S.time + math.max(seconds ?? 0, 0), args = table.pack(...) })
+        return thread
+    end
+    task.cancel = function(thread: any)
+        S.cancelled[thread] = true
+        pcall(coroutine.close, thread)
+    end
+    task.synchronize = function() end
+    task.desynchronize = function() end
+    return table.freeze(task)
+end
+
+local function makeCoroutine()
+    local co = {}
+    co.create = function(fn: any)
+        local thread = coroutine.create(fn)
+        if S.current != nil and S.ownerOf[S.current] != nil then S.ownerOf[thread] = S.ownerOf[S.current] end
+        return thread
+    end
+    -- Resuming makes the coroutine the scheduler's current thread, so a
+    -- wait inside it puts it, not its resumer, to sleep.
+    co.resume = function(thread: any, ...)
+        local previous = S.current
+        S.current = thread
+        local results = table.pack(coroutine.resume(thread, ...))
+        S.current = previous
+        if not results[1] then return false, positioned(caught(results[2])) end
+        return table.unpack(results, 1, results.n)
+    end
+    co.wrap = function(fn: any)
+        local thread = co.create(fn)
+        return function(...)
+            local results = table.pack(co.resume(thread, ...))
+            if not results[1] then error(results[2], 0) end
+            return table.unpack(results, 2, results.n)
+        end
+    end
+    co.yield = coroutine.yield
+    co.status = coroutine.status
+    co.running = coroutine.running
+    co.isyieldable = function() return S.current != nil and coroutine.running() != nil end
+    co.close = function(thread: any)
+        S.cancelled[thread] = true
+        return coroutine.close(thread)
+    end
+    return table.freeze(co)
+end
+
+local function typeofValue(value: any): string
+    local t = type(value)
+    if t == "table" then
+        if Instance.is(value) then return "Instance" end
+        local mt = getmetatable(value)
+        if type(mt) == "table" then
+            local kind = rawget(mt, "__kind")
+            if kind == "Signal" then return "RBXScriptSignal" end
+            if kind == "SignalConnection" then return "RBXScriptConnection" end
+            if type(kind) == "string" then return kind end
+        end
+    end
+    return t
+end
+
+-- Random, as Roblox's: a seeded generator object.
+local randomMt = { __kind = "Random" }
+randomMt.__index = randomMt
+local function newRandom(seed: number?)
+    local state = math.floor(tonumber(seed) ?? (os.time() + os.clock() * 1e6)) % 2147483647
+    if state <= 0 then state += 2147483646 end
+    return setmetatable({ _state = state }, randomMt)
+end
+local function nextUniform(self: any): number
+    -- Park-Miller.
+    self._state = (self._state * 48271) % 2147483647
+    return (self._state - 1) / 2147483646
+end
+function randomMt.NextNumber(self, min: number?, max: number?): number
+    local lo, hi = min ?? 0, max ?? 1
+    return lo + (hi - lo) * nextUniform(self)
+end
+function randomMt.NextInteger(self, min: number, max: number): number
+    return min + math.floor(nextUniform(self) * (max - min + 1))
+end
+function randomMt.NextUnitVector(self)
+    local z = self:NextNumber(-1, 1)
+    local a = self:NextNumber(0, math.pi * 2)
+    local r = math.sqrt(1 - z * z)
+    return Vector3.new(r * math.cos(a), r * math.sin(a), z)
+end
+function randomMt.Shuffle(self, t: {any})
+    for i = #t, 2, -1 do
+        local j = self:NextInteger(1, i)
+        t[i], t[j] = t[j], t[i]
+    end
+end
+function randomMt.Clone(self)
+    return setmetatable({ _state = self._state }, randomMt)
+end
+
+-- Instance.new(class, parent): Roblox's second argument is the parent.
+local LuauInstance = table.freeze({
+    new = function(className: string, parent: any?)
+        local made
+        if type(parent) == "table" and not Instance.is(parent) then
+            made = Instance.new(className, parent)
+        else
+            made = Instance.new(className)
+            if parent != nil then made.Parent = parent end
+        end
+        return made
+    end,
+    fromExisting = function(existing: any)
+        return existing:Clone()
+    end
+})
+
+-- One context's globals: "server" or "client".
+local function makeGlobals(game: any, context: string, loadModule: any)
+    local g = {}
+    local shared = {}
+    g._G = g
+    g.shared = shared
+    g._VERSION = "Luau"
+
+    g.print = function(...)
+        local parts = table.pack(...)
+        local strings = {}
+        for i = 1, parts.n do strings[i] = tostring(parts[i]) end
+        out("print", table.concat(strings, " "))
+    end
+    g.warn = function(...)
+        local parts = table.pack(...)
+        local strings = {}
+        for i = 1, parts.n do strings[i] = tostring(parts[i]) end
+        out("warn", table.concat(strings, " "))
+    end
+    g.error = function(message: any, level: number?)
+        if type(message) != "string" then throw(message) end
+        if (level ?? 1) > 0 then
+            message = position() .. ": " .. message
+        end
+        S.raised = message
+        error(message, 0)
+    end
+    g.assert = function(value: any, message: any, ...)
+        if not value then
+            local text = message ?? "assertion failed!"
+            if type(text) != "string" then throw(text) end
+            text = position() .. ": " .. text
+            S.raised = text
+            error(text, 0)
+        end
+        return value, message, ...
+    end
+    g.pcall = luauPcall
+    g.xpcall = luauXpcall
+    g.type = type
+    g.typeof = typeofValue
+    g.tostring = tostring
+    g.tonumber = tonumber
+    g.select = select
+    g.ipairs = ipairs
+    g.pairs = pairs
+    g.next = next
+    g.rawget = rawget
+    g.rawset = rawset
+    g.rawequal = rawequal
+    g.rawlen = rawlen
+    g.setmetatable = setmetatable
+    g.getmetatable = getmetatable
+    g.unpack = function(t: any, i: number?, j: number?) return Compiler.unpack(t, i ?? 1, j ?? #t) end
+    g.newproxy = function(withMeta: boolean?)
+        local proxy = {}
+        if withMeta then setmetatable(proxy, {}) end
+        return proxy
+    end
+    g.gcinfo = function() return 0 end
+    g.collectgarbage = function() return 0 end
+
+    g.math = math
+    g.string = string
+    local luauTable = table.clone(table)
+    luauTable.unpack = g.unpack
+    g.table = table.freeze(luauTable)
+    g.utf8 = utf8
+    g.bit32 = bit32
+    g.buffer = buffer
+    g.os = table.freeze({ time = os.time, clock = os.clock, date = os.date, difftime = os.difftime })
+    g.debug = table.freeze({
+        traceback = function(message: any?) return (message != nil and (tostring(message) .. "\n") or "") .. position() end,
+        info = function() return position() end,
+        profilebegin = function() end,
+        profileend = function() end,
+        setmemorycategory = function() end,
+        resetmemorycategory = function() end
+    })
+    g.coroutine = makeCoroutine()
+    g.task = makeTask()
+
+    -- The Roblox globals.
+    g.game = game
+    g.Game = game
+    g.workspace = game.Workspace
+    g.Workspace = game.Workspace
+    g.Instance = LuauInstance
+    g.Vector3 = Vector3
+    g.Vector3int16 = Vector3
+    g.Vector2 = Vector2
+    g.Vector2int16 = Vector2
+    g.CFrame = CFrame
+    g.Color3 = Color3
+    g.UDim = UDims.UDim
+    g.UDim2 = UDims.UDim2
+    g.BrickColor = BrickColor
+    g.Enum = EnumModule.Enum
+    g.Ray = Misc.Ray
+    g.Region3 = Region3
+    g.TweenInfo = Tween.TweenInfo
+    g.NumberSequence = Sequences.NumberSequence
+    g.NumberSequenceKeypoint = Sequences.NumberSequenceKeypoint
+    g.ColorSequence = Sequences.ColorSequence
+    g.ColorSequenceKeypoint = Sequences.ColorSequenceKeypoint
+    g.NumberRange = Sequences.NumberRange
+    g.PhysicalProperties = PhysicalProperties
+    g.RaycastParams = Physics.RaycastParams
+    g.OverlapParams = Physics.OverlapParams
+    g.Random = table.freeze({ new = newRandom })
+
+    local epoch = os.time()
+    g.wait = function(seconds: number?)
+        local waited = sleep(seconds ?? 0.03)
+        return waited, S.time
+    end
+    g.delay = function(seconds: number?, fn: any) g.task.delay(seconds ?? 0.03, fn) end
+    g.spawn = function(fn: any) g.task.delay(0.03, fn) end
+    g.tick = function() return epoch + S.time end
+    g.time = function() return S.time end
+    g.elapsedTime = function() return S.time end
+    g.version = function() return "0.600.0.6000000" end
+    g.settings = function() return {} end
+    g.UserSettings = function() return {} end
+    g.getfenv = function() return g end
+    g.setfenv = function() error("setfenv is not supported") end
+
+    g.require = function(target: any)
+        if type(target) == "number" then error("require: asset ids cannot be loaded here") end
+        if not Instance.is(target) or not target:IsA("ModuleScript") then
+            error("require expects a ModuleScript, got " .. typeofValue(target))
+        end
+        return loadModule(target)
+    end
+
+    g.loadstring = function(source: string, name: string?)
+        local env = setmetatable({}, { __index = g, __newindex = g })
+        local owner = (S.current != nil and S.ownerOf[S.current]) or true
+        local owned = setmetatable({}, { __newindex = function(_t, key, _v) S.owned[key] = owner end })
+        local ok, fn = catch(Compiler.compile, source, name ?? "loadstring", env, S.where, owned)
+        if not ok then
+            return nil, syntaxMessage(name ?? "loadstring", fn)
+        end
+        return fn
+    end
+
+    g.context = context
+    return g
+end
+
+-- RUNNING SCRIPTS ---------------------------------------------------------
+
+local states = setmetatable({}, { __mode = "k" })
+
+-- The runtime's state for a game: its two contexts.
+local function stateOf(game: any)
+    local state = states[game]
+    if state != nil then return state end
+    state = { started = setmetatable({}, { __mode = "k" }), version = -1, contexts = {} }
+    states[game] = state
+    for _, context in { "server", "client" } do
+        local modules = setmetatable({}, { __mode = "k" })
+        local loading = setmetatable({}, { __mode = "k" })
+        local globals
+        local function loadModule(module: any)
+            local cached = modules[module]
+            if cached != nil then return cached.value end
+            if loading[module] then error("require: " .. module:GetFullName() .. " requires itself") end
+            loading[module] = true
+            local ok, fn = catch(Runtime.compileScript, module, globals, nil)
+            if not ok then
+                loading[module] = nil
+                error(fn, 0)
+            end
+            -- In the requiring thread, which a module may wait in.
+            local results = table.pack(luauPcall(fn))
+            loading[module] = nil
+            if not results[1] then error(results[2], 0) end
+            if results.n != 2 then
+                error(module:GetFullName() .. ": a module must return exactly one value")
+            end
+            modules[module] = { value = results[2] }
+            return results[2]
+        end
+        globals = makeGlobals(game, context, loadModule)
+        state.contexts[context] = { globals = globals, modules = modules }
+    end
+    return state
+end
+
+-- A script's source compiled in its own environment, which reads the
+-- context's globals and has `script`.
+function Runtime.compileScript(script: any, globals: any, run: any)
+    local env = setmetatable({ script = script }, { __index = globals })
+    local name = script:GetFullName()
+    local owned = setmetatable({}, { __mode = "k" })
+    local ok, fn = catch(Compiler.compile, script._props.Source, name, env, S.where, owned)
+    if not ok then
+        error(syntaxMessage(name, fn), 0)
+    end
+    -- Every function the script's code makes belongs to its run.
+    local owner = run ?? true
+    setmetatable(owned, {
+        __mode = "k",
+        __newindex = function(_t, key, _v) S.owned[key] = owner end
+    })
+    S.owned[fn] = owner
+    return fn
+end
+
+-- Which context a script runs in, or nil if it should not run where it is.
+local function contextFor(game: any, script: any): string?
+    local p = script._props
+    if p.Disabled or p.Enabled == false then return nil end
+    local class = script._class.name
+    if class != "Script" and class != "LocalScript" then return nil end
+    local function under(className: string): boolean
+        local node = script._parent
+        while node != nil do
+            if node._class.name == className then return true end
+            node = node._parent
+        end
+        return false
+    end
+    if not script:IsDescendantOf(game) then return nil end
+    local runContext = p.RunContext
+    if class == "Script" and runContext == "Server" then
+        if under("ServerStorage") then return nil end
+        return "server"
+    end
+    if class == "Script" and runContext == "Client" then
+        if under("ServerStorage") or under("ServerScriptService") then return nil end
+        return "client"
+    end
+    if class == "Script" then
+        if under("Workspace") or under("ServerScriptService") then return "server" end
+        return nil
+    end
+    -- LocalScripts: where a player's things are.
+    if under("PlayerGui") or under("Backpack") or under("PlayerScripts") or under("StarterPlayerScripts")
+        or under("ReplicatedFirst") then
+        return "client"
+    end
+    local players = game:FindFirstChildOfClass("Players")
+    local player = players != nil and players.LocalPlayer or nil
+    local character = player != nil and player.Character or nil
+    if character != nil and script:IsDescendantOf(character) then return "client" end
+    return nil
+end
+
+-- Disabling a script stops it; enabling it again runs it anew, on the
+-- next frame.
+local watched = setmetatable({}, { __mode = "k" })
+local function watch(state: any, script: any)
+    if watched[script] then return end
+    watched[script] = true
+    script.Changed:Connect(function(property: string)
+        if property != "Disabled" and property != "Enabled" then return end
+        local p = script._props
+        if p.Disabled or p.Enabled == false then
+            S.runOf[script] = nil
+        elseif S.runOf[script] == nil then
+            state.started[script] = nil
+            state.version = -1
+        end
+    end)
+end
+
+-- Runs one script now, on a thread of its own.
+function Runtime.run(game: any, script: any)
+    local context = contextFor(game, script)
+    if context == nil then return false end
+    local state = stateOf(game)
+    state.started[script] = true
+    watch(state, script)
+    local run = { script = script }
+    S.runOf[script] = run
+    local ok, fn = catch(Runtime.compileScript, script, state.contexts[context].globals, run)
+    if not ok then
+        out("error", tostring(fn))
+        return false
+    end
+    local thread = coroutine.create(fn)
+    S.ownerOf[thread] = run
+    resume(thread)
+    return true
+end
+
+-- Every script in the game that should run and has not, in tree order.
+-- Returns whether the game has any Luau code at all.
+local function startNew(game: any): boolean
+    local state = stateOf(game)
+    state.version = Instance.structureVersion()
+    local found = {}
+    local any = false
+    local function walk(node: any)
+        for _, child in node._children do
+            local name = child._class.name
+            if name == "Script" or name == "LocalScript" or name == "ModuleScript" then
+                any = true
+                if name != "ModuleScript" and not state.started[child] then table.insert(found, child) end
+            end
+            walk(child)
+        end
+    end
+    walk(game)
+    for _, script in found do
+        if not state.started[script] then Runtime.run(game, script) end
+    end
+    return any
+end
+
+-- What Roblox does as the player joins, once a game has scripts: their
+-- Backpack gets a copy of the StarterPack, each character they get a copy
+-- of StarterCharacterScripts, and PlayerAdded fires once the scripts have
+-- started (so a Script's PlayerAdded handler sees the player join).
+local function join(game: any, state: any)
+    local players = game:FindFirstChildOfClass("Players")
+    local player = players != nil and players.LocalPlayer or nil
+    if player == nil then return end
+    if player:FindFirstChildOfClass("Backpack") == nil then
+        local backpack = Instance.new("Backpack", { Name = "Backpack", Parent = player })
+        local pack = game:FindFirstChildOfClass("StarterPack")
+        if pack != nil then
+            for _, item in pack:GetChildren() do
+                local ok, copy = pcall(function() return item:Clone() end)
+                if ok and copy != nil then copy.Parent = backpack end
+            end
+        end
+    end
+    local function equip(model: any)
+        local starter = game:FindFirstChildOfClass("StarterPlayer")
+        local scripts = starter != nil and starter:FindFirstChildOfClass("StarterCharacterScripts") or nil
+        if scripts == nil or model == nil then return end
+        for _, item in scripts:GetChildren() do
+            if model:FindFirstChild(item.Name) == nil or not item:IsA("LuaSourceContainer") then
+                local ok, copy = pcall(function() return item:Clone() end)
+                if ok and copy != nil then copy.Parent = model end
+            end
+        end
+    end
+    player.CharacterAdded:Connect(equip)
+    if player.Character != nil then equip(player.Character) end
+    state.pendingJoin = { players = players, player = player }
+end
+
+-- Starts the game's scripts. Safe to call again: a script runs once.
+function Runtime.start(game: any)
+    local state = stateOf(game)
+    if state.joined then
+        startNew(game)
+    else
+        -- Scripts that start before the player joins see them join.
+        local any = startNew(game)
+        if any then
+            state.joined = true
+            join(game, state)
+            startNew(game)
+        end
+    end
+    local pending = state.pendingJoin
+    if pending != nil then
+        state.pendingJoin = nil
+        Instance.fire(pending.players, "PlayerAdded", pending.player)
+    end
+    Runtime.flushDeferred()
+end
+
+-- One frame: scripts added since the last, then the threads whose wait is
+-- over.
+function Runtime.frame(game: any, dt: number)
+    local state = stateOf(game)
+    if state.version != Instance.structureVersion() then Runtime.start(game) end
+    Runtime.step(dt)
+end
+
+-- Runs Luau source as a chunk in a game's server context, for tools and
+-- tests; returns what it returns.
+function Runtime.exec(game: any, source: string, name: string?, context: string?)
+    local state = stateOf(game)
+    local globals = state.contexts[context ?? "server"].globals
+    local env = setmetatable({}, { __index = globals })
+    local owned = setmetatable({}, { __mode = "k" })
+    local ok, fn = catch(Compiler.compile, source, name ?? "exec", env, S.where, owned)
+    if not ok then
+        error(syntaxMessage(name ?? "exec", fn), 0)
+    end
+    setmetatable(owned, { __mode = "k", __newindex = function(_t, key, _v) S.owned[key] = true end })
+    local thread = coroutine.create(fn)
+    local results = table.pack(resume(thread))
+    if not results[1] then error(results[2], 0) end
+    return table.unpack(results, 2, results.n)
+end
+
+function Runtime.globals(game: any, context: string?)
+    return stateOf(game).contexts[context ?? "server"].globals
+end
+
+return table.freeze(Runtime)

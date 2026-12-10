@@ -81,7 +81,11 @@ Each layer knows only about the ones below it.
 | `engine/environment.nyk` | Point, spot and surface lights; `Sky`, `Atmosphere`, `Clouds`; post effects. |
 | `engine/character.nyk` | `Players`, `Player`, `Humanoid`: characters, their controls and the follow camera. |
 | `engine/tween.nyk` | `TweenService`, `TweenInfo`, `Debris`. |
-| `engine/misc.nyk` | Value objects, scripts, storage services, decals, sounds, effects: kept as data. |
+| `engine/misc.nyk` | Value objects, scripts, storage services, Bindable and Remote events, decals, sounds, effects. |
+| `engine/meshes.nyk` | Roblox `.mesh` (v1 to v5) and `.obj` files, for `MeshPart` and `SpecialMesh`. |
+| `engine/region3.nyk` | `Region3`. |
+| `engine/voxels.nyk`, `engine/terrain.nyk` | `Terrain`: Roblox's SmoothGrid voxels, the Fill/Read/Write API, meshing and collision. |
+| `engine/luau/` | A Luau lexer, parser and compiler, and the runtime that runs a place's scripts. |
 | `engine/gui.nyk` | Every GUI class; layout, text editing and mouse routing. No GPU. |
 | `engine/renderer.nyk`, `engine/shaders.nyk` | Walks the Workspace and draws it; the WGSL. |
 | `engine/guirenderer.nyk` | Draws the laid-out PlayerGui with frost, into the renderer's frame. |
@@ -92,7 +96,8 @@ Each layer knows only about the ones below it.
 | `tools/view.nyk` | Opens a Roblox place or model in a window, to look at or play. |
 
 The tests are `engine/_test_*.nyk`, one suite per area (`math`,
-`transform`, `instance`, `render`, `gui`, `physics`, `rbx`, `character`);
+`transform`, `instance`, `render`, `gui`, `physics`, `rbx`, `character`,
+`mesh`, `terrain`, `luau`);
 `_test_all.nyk` runs each in its own process. All but `render` run without
 a window.
 
@@ -319,9 +324,47 @@ tags; a class it lacks becomes a Folder of the same name with a
 Lighting, camera and StarterGui become the game's own; `--play` in
 `tools/view.nyk` spawns a character at its SpawnLocation.
 
-Scripts keep their `Source` but do not run: Khione's scripts are Neyuki
-modules, and there is no Luau. Saving writes XML, which Studio and Khione
-both open.
+A place's Scripts, LocalScripts and ModuleScripts run: see the next
+section. Saving writes XML, which Studio and Khione both open.
+
+## Luau scripts
+
+`engine/luau/` is a Luau implementation in Neyuki: a lexer, a parser for
+the whole language (type annotations, generics, `type` declarations and
+casts are read and skipped), and a compiler that turns the syntax tree into
+Neyuki closures. The runtime gives scripts Roblox's globals — `game`,
+`workspace`, `script`, `Instance.new(class, parent)`, `Vector3`, `CFrame`,
+`Color3`, `UDim2`, `BrickColor`, `Enum`, `TweenInfo`, `Random`,
+`RaycastParams` and the rest — plus `task`, `wait`, `spawn`, `delay`,
+`tick`, `require`, `typeof`, `loadstring`, `_G` and `shared`.
+
+A game made with `khione.new` runs them by itself (`scripts = false` turns
+that off). Each frame, scripts added since the last start, then threads
+whose wait is over resume. Which scripts run follows Roblox, for a single
+player on one machine:
+
+| Script | Runs |
+| --- | --- |
+| `Script` (RunContext `Legacy`) | in the Workspace or ServerScriptService |
+| `Script` (RunContext `Server`) | anywhere but ServerStorage |
+| `Script` (RunContext `Client`), `LocalScript` | in the PlayerGui (the StarterGui is copied there), the character, the Backpack, StarterPlayerScripts, ReplicatedFirst |
+
+Scripts and LocalScripts get separate `_G`, `shared` and module caches, as
+the server and the client do. Once the scripts start, the player gets a
+Backpack (from the StarterPack), each character a copy of
+StarterCharacterScripts, and `Players.PlayerAdded` fires. An event handler
+written in Luau runs on its own thread, so it can wait; `pcall` can wait
+inside, and an error reports `Chunk.Name:line: message`. Disabling a script
+stops its threads and enabling it runs it anew; destroying it stops it.
+`RemoteEvent` and `RemoteFunction` call straight across, with the
+LocalPlayer as the sender.
+
+```lua
+khione.Scripts.exec(game, "print(workspace.Baseplate.Size)")   -- run Luau now
+khione.Scripts.setOutput(function(kind, text) ... end)          -- print, warn, error
+khione.Scripts.start(game)               -- start scripts now rather than next frame
+khione.Scripts.frame(game, dt)           -- a frame by hand, with `loop = false`
+```
 
 ## Conventions
 
@@ -356,21 +399,31 @@ model's column *j* over `scale_j` squared. The shader reconstructs it.
 
 ## Known limits
 
-- **Scripts in imported places do not run.** There is no Luau; write the
-  behaviour in Neyuki against the imported tree.
-- **Meshes and unions are drawn as their box.** `MeshPart` and
-  `UnionOperation` keep their `MeshId` and bounds, but the mesh assets live
-  on Roblox's servers. Terrain is not drawn.
-- **No sound, particles, decals or textures on screen.** `Sound`,
-  `ParticleEmitter`, `Decal` and `Texture` are kept as data.
+- **Luau runs about 40 times slower than Neyuki**: it is a tree of
+  closures, not bytecode. Fine for game logic; heavy number crunching in a
+  script will show. Numbers follow Neyuki's rules, so integer literals are
+  exact integers and `1 // 0` is an error rather than `inf`.
+- **Scripts have no network to cross.** Remotes are direct calls; there is
+  no `HttpService` traffic, `DataStoreService`, `MarketplaceService` or
+  asset loading by id (`require(12345)`, `InsertService`).
+- **Unions are drawn as their box.** The finished geometry of a union
+  lives on Roblox's servers.
+- **Mesh assets must be on disk.** `MeshId` and `TextureID` paths and
+  `rbxasset://` files are loaded; `rbxassetid://` ids cannot be fetched, so
+  those parts draw as their box.
+- **Terrain** has no water waves, grass decoration, or `CopyRegion`, and
+  raycasts do not stop at water.
+- **No sound or particles.** `Sound` and `ParticleEmitter` are kept as
+  data.
 - **No animation playback.** A walking character swings its limbs
   procedurally; an `Animator` or `Animation` is kept but plays nothing.
 - **Some constraints are kept but not simulated**: `PrismaticConstraint`,
   `CylindricalConstraint`, `NoCollisionConstraint` (use collision groups).
-- **Post effects other than colour correction are recorded, not drawn**,
-  and `SurfaceGui` and `ViewportFrame` are not rendered: all need render
-  targets `@nyk/gpu` does not have yet. For the same reason `CanvasGroup`
-  fades each item rather than the group as one image.
+- **`BlurEffect` and `DepthOfFieldEffect` are recorded, not drawn**: they
+  need to read back the rendered frame, and `@nyk/gpu` has no render
+  targets. `BloomEffect` and `SunRaysEffect` are drawn as glow around
+  Neon parts, lights and the sun. For the same reason `CanvasGroup` fades
+  each item rather than the group as one image.
 - **Transparent parts write depth**, because `@nyk/gpu` ties the depth
   test and the depth write together. Sorting back to front covers most of
   it; intersecting transparent surfaces will be wrong.

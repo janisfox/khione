@@ -629,6 +629,8 @@ function methods.GetFullName(self): string
     local parts = { self._props.Name }
     local ancestor = self._parent
     while ancestor != nil do
+        -- As in Roblox, the game itself is not named: "Workspace.Part".
+        if ancestor._parent == nil and methods.IsA(ancestor, "DataModel") then break end
         table.insert(parts, 1, ancestor._props.Name)
         ancestor = ancestor._parent
     end
@@ -770,8 +772,13 @@ function methods.WaitForChild(self, name: string, timeout: number?)
     local limit = timeout ?? 5
     local waited = 0
     while waited < limit do
-        local ok = pcall(task.wait, 0.03)
-        if not ok then break end
+        if Signal.onScriptThread() then
+            -- A script's thread: its scheduler's wait, which yields.
+            Signal.sleep(0.03)
+        else
+            local ok = pcall(task.wait, 0.03)
+            if not ok then break end
+        end
         waited += 0.03
         found = methods.FindFirstChild(self, name)
         if found != nil then return found end

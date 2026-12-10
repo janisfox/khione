@@ -1,0 +1,244 @@
+-- Luau source into tokens.
+--
+-- A token is { t = kind, v = value, line = n }. Kinds: "name", "number",
+-- "string", "interp" (an interpolated string, its v a list of string
+-- pieces and expression sources), "eof", and for keywords and symbols the
+-- text itself ("local", "+=", "::" ...).
+
+local Lexer = {}
+
+-- Syntax errors are strings, since this VM turns any other error value
+-- into its type name: "luau syntax:LINE: MESSAGE". Lexer.syntax reads
+-- one back.
+local function syntaxError(line: number, message: string)
+    error("luau syntax:" .. tostring(line) .. ": " .. message, 0)
+end
+Lexer.fail = syntaxError
+
+-- The line and message of a syntax error, or nil for any other error.
+function Lexer.syntax(err: any): (number?, string?)
+    if type(err) != "string" then return nil, nil end
+    local line, message = string.match(err, "^luau syntax:(%d+): (.*)$")
+    if line == nil then return nil, nil end
+    return tonumber(line), message
+end
+
+local KEYWORDS = {}
+for _, word in { "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in",
+                 "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while" } do
+    KEYWORDS[word] = true
+end
+
+-- Longest first, so "..." is not read as ".." and ".".
+local SYMBOLS = {
+    "...", "//=", "..=",
+    "==", "~=", "<=", ">=", "+=", "-=", "*=", "/=", "%=", "^=", "//", "..", "::", "->",
+    "+", "-", "*", "/", "%", "^", "#", "<", ">", "=", "(", ")", "{", "}", "[", "]", ";", ":", ",", ".",
+    "?", "|", "&", "@"
+}
+
+local function isDigit(c: string): boolean return c >= "0" and c <= "9" end
+local function isAlpha(c: string): boolean
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or c == "_"
+end
+local function isHex(c: string): boolean
+    return isDigit(c) or (c >= "a" and c <= "f") or (c >= "A" and c <= "F")
+end
+
+-- Reads a quoted string's escapes from `i` (after the quote) to the
+-- closing `quote`; returns the text and the index after it. For
+-- interpolated strings `stopAtBrace` ends a piece at an unescaped `{`.
+local function readQuoted(src: string, i: number, quote: string, line: {number}, stopAtBrace: boolean)
+    local parts = {}
+    local n = #src
+    local start = i
+    while true do
+        if i > n then syntaxError(line[1], "unfinished string") end
+        local c = string.sub(src, i, i)
+        if c == quote then
+            table.insert(parts, string.sub(src, start, i - 1))
+            return table.concat(parts), i + 1, false
+        elseif stopAtBrace and c == "{" then
+            table.insert(parts, string.sub(src, start, i - 1))
+            return table.concat(parts), i + 1, true
+        elseif c == "\n" then
+            syntaxError(line[1], "unfinished string")
+        elseif c == "\\" then
+            table.insert(parts, string.sub(src, start, i - 1))
+            local e = string.sub(src, i + 1, i + 1)
+            i += 2
+            if e == "n" then table.insert(parts, "\n")
+            elseif e == "t" then table.insert(parts, "\t")
+            elseif e == "r" then table.insert(parts, "\r")
+            elseif e == "a" then table.insert(parts, "\a")
+            elseif e == "b" then table.insert(parts, "\b")
+            elseif e == "f" then table.insert(parts, "\f")
+            elseif e == "v" then table.insert(parts, "\v")
+            elseif e == "\\" or e == "\"" or e == "'" or e == "`" or e == "{" or e == "}" then table.insert(parts, e)
+            elseif e == "\n" then
+                table.insert(parts, "\n")
+                line[1] += 1
+            elseif e == "z" then
+                while i <= n and string.find(string.sub(src, i, i), "^%s") do
+                    if string.sub(src, i, i) == "\n" then line[1] += 1 end
+                    i += 1
+                end
+            elseif e == "x" then
+                local hex = string.sub(src, i, i + 1)
+                table.insert(parts, string.char(tonumber(hex, 16) ?? 0))
+                i += 2
+            elseif e == "u" then
+                local close = string.find(src, "}", i, true)
+                local code = tonumber(string.sub(src, i + 1, (close ?? i) - 1), 16) ?? 0
+                table.insert(parts, utf8.char(code))
+                i = (close ?? i) + 1
+            elseif isDigit(e) then
+                local digits = e
+                while #digits < 3 and isDigit(string.sub(src, i, i)) do
+                    digits ..= string.sub(src, i, i)
+                    i += 1
+                end
+                local code = tonumber(digits) ?? 0
+                -- Strings here are text: a byte above 127 becomes the
+                -- character of that number.
+                table.insert(parts, code < 128 and string.char(code) or utf8.char(code))
+            else
+                table.insert(parts, e)
+            end
+            start = i
+        else
+            i += 1
+        end
+    end
+end
+
+-- [[ ... ]] or [==[ ... ]==] from `i` (at the first "["); the text and
+-- the index after, or nil if this is not a long bracket.
+local function readLong(src: string, i: number, line: {number})
+    local level = string.match(src, "^%[(=*)%[", i)
+    if level == nil then return nil, i end
+    local open = 2 + #level
+    local close = "]" .. level .. "]"
+    local finish = string.find(src, close, i + open, true)
+    if finish == nil then syntaxError(line[1], "unfinished long string") end
+    local text = string.sub(src, i + open, finish - 1)
+    -- A newline right after the opening bracket is not part of it.
+    if string.sub(text, 1, 2) == "\r\n" then text = string.sub(text, 3)
+    elseif string.sub(text, 1, 1) == "\n" then text = string.sub(text, 2) end
+    for _ in string.gmatch(string.sub(src, i, finish), "\n") do line[1] += 1 end
+    return text, finish + #close
+end
+
+local function readNumber(src: string, i: number, line: {number}): (number, number)
+    local text
+    if string.match(src, "^0[xX]", i) then
+        text = string.match(src, "^0[xX][%x_]+", i)
+        local value = tonumber((string.gsub(string.sub(text, 3), "_", "")), 16)
+        return value, i + #text
+    elseif string.match(src, "^0[bB]", i) then
+        text = string.match(src, "^0[bB][01_]+", i)
+        local value = 0
+        for c in string.gmatch(string.sub(text, 3), "[01]") do value = value * 2 + (c == "1" and 1 or 0) end
+        return value, i + #text
+    end
+    text = string.match(src, "^[%d_]*%.?[%d_]*", i)
+    local after = i + #text
+    local exponent = string.match(src, "^[eE][%+%-]?[%d_]+", after)
+    if exponent != nil then
+        text ..= exponent
+        after += #exponent
+    end
+    local value = tonumber((string.gsub(text, "_", "")))
+    if value == nil then syntaxError(line[1], "malformed number near '" .. text .. "'") end
+    return value, after
+end
+
+function Lexer.tokenize(src: string): {any}
+    local tokens = {}
+    local i = 1
+    local n = #src
+    local line = { 1 }
+    -- A shebang or Roblox's leading BOM.
+    if string.sub(src, 1, 3) == "\u{FEFF}" then i = 4 end
+
+    local function push(t: string, v: any)
+        table.insert(tokens, { t = t, v = v, line = line[1] })
+    end
+
+    while i <= n do
+        local c = string.sub(src, i, i)
+        if c == "\n" then
+            line[1] += 1
+            i += 1
+        elseif c == " " or c == "\t" or c == "\r" or c == "\f" or c == "\v" then
+            i += 1
+        elseif c == "-" and string.sub(src, i + 1, i + 1) == "-" then
+            -- A comment, long or to the end of the line.
+            local text, after = readLong(src, i + 2, line)
+            if text != nil then
+                i = after
+            else
+                local eol = string.find(src, "\n", i, true)
+                i = eol ?? (n + 1)
+            end
+        elseif isAlpha(c) then
+            local word = string.match(src, "^[%a_][%w_]*", i)
+            if KEYWORDS[word] then push(word, word) else push("name", word) end
+            i += #word
+        elseif isDigit(c) or (c == "." and isDigit(string.sub(src, i + 1, i + 1))) then
+            local value, after = readNumber(src, i, line)
+            push("number", value)
+            i = after
+        elseif c == "\"" or c == "'" then
+            local text, after = readQuoted(src, i + 1, c, line, false)
+            push("string", text)
+            i = after
+        elseif c == "`" then
+            -- Interpolated: pieces of text and the source of each {expr}.
+            local pieces = {}
+            local at = i + 1
+            while true do
+                local text, after, brace = readQuoted(src, at, "`", line, true)
+                table.insert(pieces, text)
+                if not brace then
+                    at = after
+                    break
+                end
+                -- The expression runs to the matching }.
+                local depth = 1
+                local j = after
+                while j <= n and depth > 0 do
+                    local d = string.sub(src, j, j)
+                    if d == "{" then depth += 1 elseif d == "}" then depth -= 1 end
+                    if d == "\n" then line[1] += 1 end
+                    if depth > 0 then j += 1 end
+                end
+                table.insert(pieces, { source = string.sub(src, after, j - 1), line = line[1] })
+                at = j + 1
+            end
+            push("interp", pieces)
+            i = at
+        elseif c == "[" and string.match(src, "^%[=*%[", i) then
+            local text, after = readLong(src, i, line)
+            push("string", text)
+            i = after
+        else
+            local matched = nil
+            for _, symbol in SYMBOLS do
+                if string.sub(src, i, i + #symbol - 1) == symbol then
+                    matched = symbol
+                    break
+                end
+            end
+            if matched == nil then
+                syntaxError(line[1], "unexpected symbol near '" .. c .. "'")
+            end
+            push(matched, matched)
+            i += #matched
+        end
+    end
+    push("eof", nil)
+    return tokens
+end
+
+return table.freeze(Lexer)

@@ -1,0 +1,925 @@
+-- Luau syntax trees into Neyuki closures.
+--
+-- Every expression becomes a function of the running frame returning its
+-- value, and every statement a function of the frame returning nil to go
+-- on, or BREAK, CONTINUE or RETURN. A Luau function is a Neyuki closure
+-- that makes a frame and runs its body, so Luau and Neyuki functions call
+-- each other freely: a callback handed to the engine is just a function.
+--
+-- Values are Neyuki values: Luau's tables, strings, numbers and
+-- metatables are the host's, and so are the engine's Instances, Vector3s
+-- and signals. (Numbers follow Neyuki: integers are exact.)
+--
+-- A frame is a table: locals in slots 1..n, the captured upvalues in `u`
+-- and the varargs in `va`. A local that an inner function captures lives
+-- in a box, { value }, made afresh each time its declaration runs, so a
+-- closure made in a loop keeps that iteration's variable, as in Lua.
+
+local Parser = require("@pkg/janis/khione/engine/luau/parser")
+local Lexer = require("@pkg/janis/khione/engine/luau/lexer")
+
+local Compiler = {}
+
+local BREAK, CONTINUE, RETURN = 1, 2, 3
+
+-- RESOLVING ---------------------------------------------------------------
+-- Which declaration each name means, which locals inner functions
+-- capture, and what each function must be handed when it is made.
+
+local function newInfo(parent: any?)
+    return { parent = parent, nslots = 0, upvals = {}, upvalIndex = {} }
+end
+
+local function declare(scope: any, info: any, name: string)
+    info.nslots += 1
+    local var = { name = name, info = info, slot = info.nslots, captured = false }
+    scope.vars[name] = var
+    return var
+end
+
+local function lookup(scope: any, name: string): any?
+    while scope != nil do
+        local var = scope.vars[name]
+        if var != nil then return var end
+        scope = scope.parent
+    end
+    return nil
+end
+
+local function addUpval(info: any, var: any)
+    if info == var.info or info.upvalIndex[var] != nil then return end
+    table.insert(info.upvals, var)
+    info.upvalIndex[var] = #info.upvals
+    addUpval(info.parent, var)
+end
+
+local resolveBlock
+local resolveExpr
+
+local function resolveFunction(node: any, scope: any, info: any)
+    local inner = newInfo(info)
+    node.info = inner
+    local fnScope = { vars = {}, parent = scope }
+    node.paramVars = {}
+    for _, name in node.params do table.insert(node.paramVars, declare(fnScope, inner, name)) end
+    resolveBlock(node.body, fnScope, inner)
+end
+
+local function resolveList(list: {any}, scope: any, info: any)
+    for _, e in list do resolveExpr(e, scope, info) end
+end
+
+resolveExpr = function(node: any, scope: any, info: any)
+    local k = node.k
+    if k == "name" then
+        local var = lookup(scope, node.name)
+        if var == nil then
+            node.global = true
+        else
+            node.var = var
+            if var.info != info then
+                var.captured = true
+                addUpval(info, var)
+            end
+        end
+    elseif k == "index" then
+        resolveExpr(node.obj, scope, info)
+        resolveExpr(node.key, scope, info)
+    elseif k == "call" then
+        resolveExpr(node.fn, scope, info)
+        resolveList(node.args, scope, info)
+    elseif k == "method" then
+        resolveExpr(node.obj, scope, info)
+        resolveList(node.args, scope, info)
+    elseif k == "func" then
+        resolveFunction(node, scope, info)
+    elseif k == "table" then
+        for _, item in node.items do
+            if item.kind == "expr" then resolveExpr(item.key, scope, info) end
+            resolveExpr(item.value, scope, info)
+        end
+    elseif k == "bin" or k == "and" or k == "or" then
+        resolveExpr(node.a, scope, info)
+        resolveExpr(node.b, scope, info)
+    elseif k == "un" then
+        resolveExpr(node.a, scope, info)
+    elseif k == "paren" then
+        resolveExpr(node.e, scope, info)
+    elseif k == "ifexpr" then
+        resolveList(node.conds, scope, info)
+        resolveList(node.values, scope, info)
+        resolveExpr(node.other, scope, info)
+    elseif k == "interp" then
+        for _, part in node.parts do
+            if type(part) != "string" then resolveExpr(part, scope, info) end
+        end
+    end
+end
+
+local function resolveStatement(node: any, scope: any, info: any)
+    local k = node.k
+    if k == "local" then
+        resolveList(node.values, scope, info)
+        node.vars = {}
+        for _, name in node.names do table.insert(node.vars, declare(scope, info, name)) end
+    elseif k == "localfunc" then
+        node.var = declare(scope, info, node.name)
+        resolveFunction(node.func, scope, info)
+    elseif k == "assign" then
+        resolveList(node.targets, scope, info)
+        resolveList(node.values, scope, info)
+    elseif k == "compound" then
+        resolveExpr(node.target, scope, info)
+        resolveExpr(node.value, scope, info)
+    elseif k == "callstat" then
+        resolveExpr(node.call, scope, info)
+    elseif k == "do" then
+        resolveBlock(node.body, { vars = {}, parent = scope }, info)
+    elseif k == "while" then
+        resolveExpr(node.cond, scope, info)
+        resolveBlock(node.body, { vars = {}, parent = scope }, info)
+    elseif k == "repeat" then
+        -- The condition sees the body's locals.
+        local inner = { vars = {}, parent = scope }
+        resolveBlock(node.body, inner, info)
+        resolveExpr(node.cond, inner, info)
+    elseif k == "if" then
+        resolveList(node.conds, scope, info)
+        for _, block in node.blocks do resolveBlock(block, { vars = {}, parent = scope }, info) end
+        if node.other != nil then resolveBlock(node.other, { vars = {}, parent = scope }, info) end
+    elseif k == "fornum" then
+        resolveExpr(node.start, scope, info)
+        resolveExpr(node.stop, scope, info)
+        if node.step != nil then resolveExpr(node.step, scope, info) end
+        local inner = { vars = {}, parent = scope }
+        node.varInfo = declare(inner, info, node.var)
+        resolveBlock(node.body, inner, info)
+    elseif k == "forin" then
+        resolveList(node.exprs, scope, info)
+        local inner = { vars = {}, parent = scope }
+        node.vars = {}
+        for _, name in node.names do table.insert(node.vars, declare(inner, info, name)) end
+        resolveBlock(node.body, inner, info)
+    elseif k == "return" then
+        resolveList(node.values, scope, info)
+    end
+end
+
+resolveBlock = function(block: {any}, scope: any, info: any)
+    for _, statement in block do resolveStatement(statement, scope, info) end
+end
+
+-- COMPILING ---------------------------------------------------------------
+
+local compileExpr
+local compileMulti
+local compileBlock
+local compileFunction
+
+-- t[i..j] as values. table.unpack stops at the first hole of a table
+-- filled in by assignment, and Luau's argument lists have holes.
+local function unpackRange(t: any, i: number, j: number): ...any
+    local n = j - i + 1
+    if n <= 0 then return end
+    if n == 1 then return t[i] end
+    if n == 2 then return t[i], t[i + 1] end
+    if n == 3 then return t[i], t[i + 1], t[i + 2] end
+    local dense = table.create(n, false)
+    for k = 1, n do dense[k] = t[i + k - 1] end
+    return table.unpack(dense, 1, n)
+end
+Compiler.unpack = unpackRange
+
+local function isMulti(node: any): boolean
+    return node.k == "call" or node.k == "method" or node.k == "vararg"
+end
+
+-- A variable's reader and writer.
+local function reader(var: any, info: any)
+    local slot = var.slot
+    if var.info == info then
+        if var.captured then
+            return function(f) return f[slot][1] end
+        end
+        return function(f) return f[slot] end
+    end
+    local index = info.upvalIndex[var]
+    return function(f) return f.u[index][1] end
+end
+
+local function writer(var: any, info: any)
+    local slot = var.slot
+    if var.info == info then
+        if var.captured then
+            return function(f, v) f[slot][1] = v end
+        end
+        return function(f, v) f[slot] = v end
+    end
+    local index = info.upvalIndex[var]
+    return function(f, v) f.u[index][1] = v end
+end
+
+-- What a declaration does: a fresh box for a captured local.
+local function binder(var: any)
+    local slot = var.slot
+    if var.captured then
+        return function(f, v) f[slot] = { v } end
+    end
+    return function(f, v) f[slot] = v end
+end
+
+-- The values of an expression list, as a packed table, honouring a
+-- multi-valued last expression. (One result only: returning several from
+-- a function that made closures can overwrite what the closures captured
+-- in this VM.)
+local function compileList(list: {any}, cx: any)
+    local n = #list
+    local singles = {}
+    local last = nil
+    for i, e in list do
+        if i == n and isMulti(e) then
+            last = compileMulti(e, cx)
+        else
+            singles[i] = compileExpr(e, cx)
+        end
+    end
+    if last == nil then
+        return function(f)
+            local out = { n = n }
+            for i = 1, n do out[i] = singles[i](f) end
+            return out
+        end
+    end
+    local fixed = n - 1
+    return function(f)
+        local out = {}
+        for i = 1, fixed do out[i] = singles[i](f) end
+        local rest = table.pack(last(f))
+        for i = 1, rest.n do out[fixed + i] = rest[i] end
+        out.n = fixed + rest.n
+        return out
+    end
+end
+
+local function compileCall(node: any, cx: any)
+    local args = node.args
+    local n = #args
+    local lastMulti = n > 0 and isMulti(args[n])
+    local isMethod = node.k == "method"
+    local fnOf, objOf, name = nil, nil, nil
+    if isMethod then
+        objOf = compileExpr(node.obj, cx)
+        name = node.name
+    else
+        fnOf = compileExpr(node.fn, cx)
+    end
+    -- Specialised by argument count: most calls have few arguments.
+    if not lastMulti and n <= 3 then
+        local a1 = n >= 1 and compileExpr(args[1], cx) or nil
+        local a2 = n >= 2 and compileExpr(args[2], cx) or nil
+        local a3 = n >= 3 and compileExpr(args[3], cx) or nil
+        if isMethod then
+            if n == 0 then
+                return function(f)
+                    local o = objOf(f)
+                    return o[name](o)
+                end
+            elseif n == 1 then
+                return function(f)
+                    local o = objOf(f)
+                    return o[name](o, a1(f))
+                end
+            elseif n == 2 then
+                return function(f)
+                    local o = objOf(f)
+                    return o[name](o, a1(f), a2(f))
+                end
+            end
+            return function(f)
+                local o = objOf(f)
+                return o[name](o, a1(f), a2(f), a3(f))
+            end
+        end
+        if n == 0 then return function(f) return fnOf(f)() end end
+        if n == 1 then return function(f) return fnOf(f)(a1(f)) end end
+        if n == 2 then return function(f) return fnOf(f)(a1(f), a2(f)) end end
+        return function(f) return fnOf(f)(a1(f), a2(f), a3(f)) end
+    end
+    local list = compileList(args, cx)
+    if isMethod then
+        return function(f)
+            local o = objOf(f)
+            local method = o[name]
+            local values = list(f)
+            return method(o, unpackRange(values, 1, values.n))
+        end
+    end
+    return function(f)
+        local fn = fnOf(f)
+        local values = list(f)
+        return fn(unpackRange(values, 1, values.n))
+    end
+end
+
+local ARITH = {
+    ["+"] = function(a, b) return a + b end,
+    ["-"] = function(a, b) return a - b end,
+    ["*"] = function(a, b) return a * b end,
+    ["/"] = function(a, b) return a / b end,
+    ["//"] = function(a, b) return a // b end,
+    ["%"] = function(a, b) return a % b end,
+    ["^"] = function(a, b) return a ^ b end,
+    [".."] = function(a, b) return a .. b end,
+    ["=="] = function(a, b) return a == b end,
+    ["~="] = function(a, b) return a != b end,
+    ["<"] = function(a, b) return a < b end,
+    ["<="] = function(a, b) return a <= b end,
+    [">"] = function(a, b) return a > b end,
+    [">="] = function(a, b) return a >= b end
+}
+Compiler.ARITH = ARITH
+
+local function compileBinary(node: any, cx: any)
+    local a, b = compileExpr(node.a, cx), compileExpr(node.b, cx)
+    local op = node.op
+    -- The common ones inline; the rest through the table.
+    if op == "+" then return function(f) return a(f) + b(f) end end
+    if op == "-" then return function(f) return a(f) - b(f) end end
+    if op == "*" then return function(f) return a(f) * b(f) end end
+    if op == "/" then return function(f) return a(f) / b(f) end end
+    if op == ".." then return function(f) return a(f) .. b(f) end end
+    if op == "==" then return function(f) return a(f) == b(f) end end
+    if op == "~=" then return function(f) return a(f) != b(f) end end
+    if op == "<" then return function(f) return a(f) < b(f) end end
+    if op == "<=" then return function(f) return a(f) <= b(f) end end
+    if op == ">" then return function(f) return a(f) > b(f) end end
+    if op == ">=" then return function(f) return a(f) >= b(f) end end
+    local fn = ARITH[op]
+    return function(f) return fn(a(f), b(f)) end
+end
+
+local function compileTable(node: any, cx: any)
+    local steps = {}
+    local items = node.items
+    local position = 0
+    for i, item in items do
+        local value = nil
+        if item.kind == "pos" then
+            position += 1
+            local at = position
+            if i == #items and isMulti(item.value) then
+                local multi = compileMulti(item.value, cx)
+                table.insert(steps, function(f, t)
+                    local rest = table.pack(multi(f))
+                    for j = 1, rest.n do t[at + j - 1] = rest[j] end
+                end)
+            else
+                value = compileExpr(item.value, cx)
+                table.insert(steps, function(f, t) t[at] = value(f) end)
+            end
+        elseif item.kind == "named" then
+            local key = item.key
+            value = compileExpr(item.value, cx)
+            table.insert(steps, function(f, t) t[key] = value(f) end)
+        else
+            local key = compileExpr(item.key, cx)
+            value = compileExpr(item.value, cx)
+            table.insert(steps, function(f, t)
+                local k = key(f)
+                if k == nil then error("table index is nil") end
+                t[k] = value(f)
+            end)
+        end
+    end
+    local count = #steps
+    return function(f)
+        local t = {}
+        for i = 1, count do steps[i](f, t) end
+        return t
+    end
+end
+
+-- The values of a multi-valued expression: a call or `...`.
+compileMulti = function(node: any, cx: any)
+    if node.k == "vararg" then
+        return function(f)
+            local va = f.va
+            return unpackRange(va, 1, va.n)
+        end
+    end
+    return compileCall(node, cx)
+end
+
+compileExpr = function(node: any, cx: any)
+    local k = node.k
+    if k == "num" or k == "str" then
+        local v = node.v
+        return function() return v end
+    elseif k == "nil" then
+        return function() return nil end
+    elseif k == "true" then
+        return function() return true end
+    elseif k == "false" then
+        return function() return false end
+    elseif k == "name" then
+        if node.global then
+            local env = cx.env
+            local name = node.name
+            return function() return env[name] end
+        end
+        return reader(node.var, cx.info)
+    elseif k == "index" then
+        local obj = compileExpr(node.obj, cx)
+        if node.key.k == "str" then
+            local key = node.key.v
+            return function(f) return obj(f)[key] end
+        end
+        local key = compileExpr(node.key, cx)
+        return function(f) return obj(f)[key(f)] end
+    elseif k == "call" or k == "method" then
+        local call = compileCall(node, cx)
+        return function(f)
+            local v = call(f)
+            return v
+        end
+    elseif k == "vararg" then
+        return function(f) return f.va[1] end
+    elseif k == "func" then
+        return compileFunction(node, cx)
+    elseif k == "table" then
+        return compileTable(node, cx)
+    elseif k == "bin" then
+        return compileBinary(node, cx)
+    elseif k == "and" then
+        local a, b = compileExpr(node.a, cx), compileExpr(node.b, cx)
+        return function(f) return a(f) and b(f) end
+    elseif k == "or" then
+        local a, b = compileExpr(node.a, cx), compileExpr(node.b, cx)
+        return function(f) return a(f) or b(f) end
+    elseif k == "un" then
+        local a = compileExpr(node.a, cx)
+        if node.op == "not" then return function(f) return not a(f) end end
+        if node.op == "-" then return function(f) return -a(f) end end
+        return function(f) return #a(f) end
+    elseif k == "paren" then
+        return compileExpr(node.e, cx)
+    elseif k == "ifexpr" then
+        local conds, values = {}, {}
+        for i, c in node.conds do
+            conds[i] = compileExpr(c, cx)
+            values[i] = compileExpr(node.values[i], cx)
+        end
+        local other = compileExpr(node.other, cx)
+        local n = #conds
+        return function(f)
+            for i = 1, n do
+                if conds[i](f) then return values[i](f) end
+            end
+            return other(f)
+        end
+    elseif k == "interp" then
+        local parts = {}
+        for i, part in node.parts do
+            if type(part) == "string" then
+                parts[i] = function() return part end
+            else
+                local e = compileExpr(part, cx)
+                parts[i] = function(f) return tostring(e(f)) end
+            end
+        end
+        local n = #parts
+        return function(f)
+            local out = table.create(n)
+            for i = 1, n do out[i] = parts[i](f) end
+            return table.concat(out)
+        end
+    end
+    error("cannot compile expression " .. tostring(k))
+end
+
+-- STATEMENTS
+
+local function compileAssign(node: any, cx: any)
+    local targets = node.targets
+    local info = cx.info
+    local setters = {}
+    for i, target in targets do
+        if target.k == "name" then
+            if target.global then
+                local env, name = cx.env, target.name
+                setters[i] = function(_f, v) env[name] = v end
+            else
+                local write = writer(target.var, info)
+                setters[i] = write
+            end
+        else
+            -- The object and key are worked out before any assignment.
+            local obj = compileExpr(target.obj, cx)
+            local key = compileExpr(target.key, cx)
+            setters[i] = { obj = obj, key = key }
+        end
+    end
+    if #targets == 1 and #node.values == 1 then
+        local value = compileExpr(node.values[1], cx)
+        local set = setters[1]
+        if type(set) == "function" then
+            return function(f)
+                set(f, value(f))
+            end
+        end
+        local obj, key = set.obj, set.key
+        if targets[1].key.k == "str" then
+            local constant = targets[1].key.v
+            return function(f)
+                local o = obj(f)
+                o[constant] = value(f)
+            end
+        end
+        return function(f)
+            local o, kv = obj(f), key(f)
+            o[kv] = value(f)
+        end
+    end
+    local list = compileList(node.values, cx)
+    local n = #targets
+    return function(f)
+        local places = {}
+        for i = 1, n do
+            local set = setters[i]
+            if type(set) == "table" then places[i] = { set.obj(f), set.key(f) } end
+        end
+        local values = list(f)
+        for i = 1, n do
+            local set = setters[i]
+            if type(set) == "function" then
+                set(f, values[i])
+            else
+                places[i][1][places[i][2]] = values[i]
+            end
+        end
+    end
+end
+
+local function compileCompound(node: any, cx: any)
+    local fn = ARITH[node.op]
+    local value = compileExpr(node.value, cx)
+    local target = node.target
+    if target.k == "name" then
+        local get = compileExpr(target, cx)
+        local set
+        if target.global then
+            local env, name = cx.env, target.name
+            set = function(_f, v) env[name] = v end
+        else
+            set = writer(target.var, cx.info)
+        end
+        return function(f) set(f, fn(get(f), value(f))) end
+    end
+    local obj = compileExpr(target.obj, cx)
+    local key = compileExpr(target.key, cx)
+    return function(f)
+        local o, kv = obj(f), key(f)
+        o[kv] = fn(o[kv], value(f))
+    end
+end
+
+local function compileLocal(node: any, cx: any)
+    local binders = {}
+    for i, var in node.vars do binders[i] = binder(var) end
+    local n = #binders
+    local values = node.values
+    if #values == n and n == 1 and not isMulti(values[1]) then
+        local value = compileExpr(values[1], cx)
+        local bind = binders[1]
+        return function(f) bind(f, value(f)) end
+    end
+    if #values == 0 then
+        return function(f)
+            for i = 1, n do binders[i](f, nil) end
+        end
+    end
+    local list = compileList(values, cx)
+    return function(f)
+        local vs = list(f)
+        for i = 1, n do binders[i](f, vs[i]) end
+    end
+end
+
+local function compileFor(node: any, cx: any)
+    local start, stop = compileExpr(node.start, cx), compileExpr(node.stop, cx)
+    local step = node.step != nil and compileExpr(node.step, cx) or nil
+    local bind = binder(node.varInfo)
+    local body = compileBlock(node.body, cx)
+    return function(f)
+        local a, b = start(f), stop(f)
+        local s = step != nil and step(f) or 1
+        if type(a) != "number" or type(b) != "number" or type(s) != "number" then
+            error("invalid 'for' values (number expected)")
+        end
+        if s == 0 then error("'for' step is zero") end
+        for i = a, b, s do
+            bind(f, i)
+            local signal = body(f)
+            if signal != nil then
+                if signal == BREAK then break end
+                if signal != CONTINUE then return signal end
+            end
+        end
+        return nil
+    end
+end
+
+local function compileForIn(node: any, cx: any)
+    local list = compileList(node.exprs, cx)
+    local binders = {}
+    for i, var in node.vars do binders[i] = binder(var) end
+    local n = #binders
+    local body = compileBlock(node.body, cx)
+    local bind1, bind2 = binders[1], binders[2]
+    return function(f)
+        local values = list(f)
+        local iter, state, control = values[1], values[2], values[3]
+        if type(iter) == "table" then
+            -- Generalised iteration: `for k, v in t do`.
+            local mt = getmetatable(iter)
+            if mt != nil and type(mt) == "table" and mt.__iter != nil then
+                iter, state, control = mt.__iter(iter)
+            else
+                iter, state, control = next, iter, nil
+            end
+        end
+        if type(iter) != "function" then
+            -- Callable tables and Instances' __call.
+            local callee = iter
+            if callee == nil then error("attempt to iterate over a nil value") end
+            iter = function(s, c) return callee(s, c) end
+        end
+        while true do
+            local v1, v2
+            if n <= 2 then
+                v1, v2 = iter(state, control)
+                if v1 == nil then break end
+                control = v1
+                bind1(f, v1)
+                if bind2 != nil then bind2(f, v2) end
+            else
+                local vs = table.pack(iter(state, control))
+                v1 = vs[1]
+                if v1 == nil then break end
+                control = v1
+                for i = 1, n do binders[i](f, vs[i]) end
+            end
+            local signal = body(f)
+            if signal != nil then
+                if signal == BREAK then break end
+                if signal != CONTINUE then return signal end
+            end
+        end
+        return nil
+    end
+end
+
+local function compileReturn(node: any, cx: any)
+    local values = node.values
+    if #values == 0 then
+        return function(f)
+            f.rn = 0
+            return RETURN
+        end
+    end
+    if #values == 1 and not isMulti(values[1]) then
+        local value = compileExpr(values[1], cx)
+        return function(f)
+            f.r1 = value(f)
+            f.rn = 1
+            return RETURN
+        end
+    end
+    if #values == 1 then
+        -- return f(...): all of its values.
+        local multi = compileMulti(values[1], cx)
+        return function(f)
+            local packed = table.pack(multi(f))
+            f.r = packed
+            f.rn = -1
+            return RETURN
+        end
+    end
+    local list = compileList(values, cx)
+    return function(f)
+        f.r = list(f)
+        f.rn = -1
+        return RETURN
+    end
+end
+
+local function compileStatement(node: any, cx: any)
+    local k = node.k
+    if k == "local" then
+        return compileLocal(node, cx)
+    elseif k == "localfunc" then
+        local var = node.var
+        local slot = var.slot
+        local make = compileFunction(node.func, cx)
+        if var.captured then
+            return function(f)
+                local box = { nil }
+                f[slot] = box
+                box[1] = make(f)
+            end
+        end
+        return function(f) f[slot] = make(f) end
+    elseif k == "assign" then
+        return compileAssign(node, cx)
+    elseif k == "compound" then
+        return compileCompound(node, cx)
+    elseif k == "callstat" then
+        local call = compileCall(node.call, cx)
+        return function(f)
+            call(f)
+        end
+    elseif k == "do" then
+        return compileBlock(node.body, cx)
+    elseif k == "while" then
+        local cond, body = compileExpr(node.cond, cx), compileBlock(node.body, cx)
+        return function(f)
+            while cond(f) do
+                local signal = body(f)
+                if signal != nil then
+                    if signal == BREAK then break end
+                    if signal != CONTINUE then return signal end
+                end
+            end
+            return nil
+        end
+    elseif k == "repeat" then
+        local body, cond = compileBlock(node.body, cx), compileExpr(node.cond, cx)
+        return function(f)
+            repeat
+                local signal = body(f)
+                if signal != nil then
+                    if signal == BREAK then break end
+                    if signal != CONTINUE then return signal end
+                end
+            until cond(f)
+            return nil
+        end
+    elseif k == "if" then
+        local conds, blocks = {}, {}
+        for i, c in node.conds do
+            conds[i] = compileExpr(c, cx)
+            blocks[i] = compileBlock(node.blocks[i], cx)
+        end
+        local other = node.other != nil and compileBlock(node.other, cx) or nil
+        local n = #conds
+        if n == 1 then
+            local c1, b1 = conds[1], blocks[1]
+            if other == nil then
+                return function(f)
+                    if c1(f) then return b1(f) end
+                    return nil
+                end
+            end
+            return function(f)
+                if c1(f) then return b1(f) end
+                return other(f)
+            end
+        end
+        return function(f)
+            for i = 1, n do
+                if conds[i](f) then return blocks[i](f) end
+            end
+            if other != nil then return other(f) end
+            return nil
+        end
+    elseif k == "fornum" then
+        return compileFor(node, cx)
+    elseif k == "forin" then
+        return compileForIn(node, cx)
+    elseif k == "return" then
+        return compileReturn(node, cx)
+    elseif k == "break" then
+        return function() return BREAK end
+    elseif k == "continue" then
+        return function() return CONTINUE end
+    end
+    error("cannot compile statement " .. tostring(k))
+end
+
+compileBlock = function(block: {any}, cx: any)
+    local statements, lines = {}, {}
+    for i, node in block do
+        statements[i] = compileStatement(node, cx)
+        lines[i] = node.line
+    end
+    local n = #statements
+    local where = cx.where
+    if n == 0 then return function() return nil end end
+    return function(f)
+        for i = 1, n do
+            where.line = lines[i]
+            local signal = statements[i](f)
+            if signal != nil then return signal end
+        end
+        return nil
+    end
+end
+
+-- A function expression: returns a maker that, given the frame it is
+-- made in, returns the closure.
+compileFunction = function(node: any, cx: any)
+    local info = node.info
+    local inner = { env = cx.env, info = info, where = cx.where, chunk = cx.chunk, owned = cx.owned }
+    local body = compileBlock(node.body, inner)
+    local params = node.paramVars
+    local nparams = #params
+    local binders = {}
+    for i, var in params do binders[i] = binder(var) end
+    local vararg = node.vararg
+    local where = cx.where
+    local chunk = cx.chunk
+    local owned = cx.owned
+
+    -- Where each upvalue comes from in the frame the closure is made in.
+    local parentInfo = cx.info
+    local sources = {}
+    for i, var in info.upvals do
+        if var.info == parentInfo then
+            sources[i] = { slot = var.slot }
+        else
+            sources[i] = { index = parentInfo.upvalIndex[var] }
+        end
+    end
+    local nup = #sources
+
+    local function finish(f)
+        local signal = body(f)
+        if signal == RETURN then
+            local rn = f.rn
+            if rn == 1 then return f.r1 end
+            if rn == 0 then return end
+            local r = f.r
+            return unpackRange(r, 1, r.n)
+        end
+        return nil
+    end
+
+    return function(parent)
+        local ups = table.create(nup)
+        for i = 1, nup do
+            local source = sources[i]
+            if source.slot != nil then
+                ups[i] = parent[source.slot]
+            else
+                ups[i] = parent.u[source.index]
+            end
+        end
+        local closure
+        if not vararg and nparams <= 3 then
+            local b1, b2, b3 = binders[1], binders[2], binders[3]
+            closure = function(a1, a2, a3)
+                where.chunk = chunk
+                local f = { u = ups }
+                if b1 != nil then b1(f, a1) end
+                if b2 != nil then b2(f, a2) end
+                if b3 != nil then b3(f, a3) end
+                return finish(f)
+            end
+        else
+            closure = function(...)
+                where.chunk = chunk
+                local f = { u = ups }
+                local args = table.pack(...)
+                for i = 1, nparams do binders[i](f, args[i]) end
+                if vararg then
+                    local rest = { n = math.max(args.n - nparams, 0) }
+                    for i = 1, rest.n do rest[i] = args[nparams + i] end
+                    f.va = rest
+                end
+                return finish(f)
+            end
+        end
+        owned[closure] = true
+        return closure
+    end
+end
+
+-- Compiles a chunk of Luau source. Returns the chunk as a function taking
+-- the chunk's varargs, or raises "luau syntax:LINE: MESSAGE" for a
+-- syntax error. `env` is the global table its free names read and write;
+-- `where` is a table the running code keeps { chunk, line } of the
+-- statement it is on in; `owned` (weak) collects every function made.
+function Compiler.compile(source: string, chunk: string, env: any, where: any, owned: any)
+    local block = Parser.parse(source)
+    local main = { k = "func", params = {}, vararg = true, body = block, name = chunk, line = 1 }
+    local root = newInfo(nil)
+    resolveFunction(main, { vars = {}, parent = nil }, root)
+    local cx = { env = env, info = root, where = where, chunk = chunk, owned = owned }
+    local make = compileFunction(main, cx)
+    return make({ u = {} })
+end
+
+Compiler.parse = Parser.parse
+Compiler.syntax = Lexer.syntax
+
+return table.freeze(Compiler)

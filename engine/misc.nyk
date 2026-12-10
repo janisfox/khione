@@ -412,4 +412,78 @@ function Ray.is(value: any): boolean
     return type(value) == "table" and getmetatable(value) == rayMt
 end
 
+-- EVENTS BETWEEN SCRIPTS --------------------------------------------------
+
+-- BindableEvent and BindableFunction, and the Remote kinds. Khione has one
+-- player and no network, so a remote is a direct call between the two
+-- sides: FireServer fires OnServerEvent with the LocalPlayer first, as the
+-- server would see it; FireClient and FireAllClients fire OnClientEvent.
+
+local function callbackCheck(value: any, where: string): any
+    if value != nil and type(value) != "function" then
+        error(where .. " expects a function or nil, got " .. type(value))
+    end
+    return value
+end
+
+local function localPlayerOf(self: any): any?
+    local game = self:FindFirstAncestorWhichIsA("DataModel")
+    if game == nil then return nil end
+    local players = game:FindFirstChildOfClass("Players")
+    return players != nil and players.LocalPlayer or nil
+end
+
+local function invoke(callback: any, name: string, ...): ...any
+    if callback == nil then error(name .. " has no callback set") end
+    return callback(...)
+end
+
+Instance.defineClass({
+    name = "BindableEvent",
+    super = "Instance",
+    signals = { "Event" },
+    methods = {
+        Fire = function(self, ...) Instance.fire(self, "Event", ...) end
+    }
+})
+
+Instance.defineClass({
+    name = "BindableFunction",
+    super = "Instance",
+    properties = { OnInvoke = { default = nil, check = callbackCheck } },
+    methods = {
+        Invoke = function(self, ...) return invoke(self._props.OnInvoke, "BindableFunction.OnInvoke", ...) end
+    }
+})
+
+for _, name in { "RemoteEvent", "UnreliableRemoteEvent" } do
+    Instance.defineClass({
+        name = name,
+        super = "Instance",
+        signals = { "OnServerEvent", "OnClientEvent" },
+        methods = {
+            FireServer = function(self, ...) Instance.fire(self, "OnServerEvent", localPlayerOf(self), ...) end,
+            FireClient = function(self, _player: any, ...) Instance.fire(self, "OnClientEvent", ...) end,
+            FireAllClients = function(self, ...) Instance.fire(self, "OnClientEvent", ...) end
+        }
+    })
+end
+
+Instance.defineClass({
+    name = "RemoteFunction",
+    super = "Instance",
+    properties = {
+        OnServerInvoke = { default = nil, check = callbackCheck },
+        OnClientInvoke = { default = nil, check = callbackCheck }
+    },
+    methods = {
+        InvokeServer = function(self, ...)
+            return invoke(self._props.OnServerInvoke, "RemoteFunction.OnServerInvoke", localPlayerOf(self), ...)
+        end,
+        InvokeClient = function(self, _player: any, ...)
+            return invoke(self._props.OnClientInvoke, "RemoteFunction.OnClientInvoke", ...)
+        end
+    }
+})
+
 return table.freeze({ Ray = table.freeze(Ray) })

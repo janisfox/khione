@@ -21,6 +21,32 @@
 
 local Signal = {}
 
+-- Set with Signal.setRunner by the Luau script runtime (engine/luau/runtime.nyk) once a script
+-- runs: { owns(fn), spawn(fn, ...), current(), sleep(seconds) }. A
+-- handler written in Luau runs in its own thread, as in Roblox, so it may
+-- wait; and waiting from a script's thread is the script scheduler's, not
+-- the task library's.
+local runner = nil
+
+function Signal.setRunner(value: any)
+    runner = value
+end
+
+-- Whether the running code is a Luau script's thread.
+function Signal.onScriptThread(): boolean
+    return runner != nil and runner.current() != nil
+end
+
+-- Waits `seconds` (a frame if nil): on the script scheduler when called
+-- from a script's thread, otherwise with task.wait.
+function Signal.sleep(seconds: number?)
+    if runner != nil and runner.current() != nil then
+        runner.sleep(seconds ?? 0)
+        return
+    end
+    task.wait(seconds)
+end
+
 local signalMethods = {}
 local signalMt = {}
 signalMt.__kind = "Signal"
@@ -97,7 +123,7 @@ function signalMethods.Wait(self)
     end)
 
     while not fired do
-        task.wait()
+        Signal.sleep()
     end
 
     return table.unpack(captured)
@@ -121,9 +147,14 @@ function signalMethods.Fire(self, ...)
                 connection:Disconnect()
             end
 
-            local ok, err = pcall(connection._handler, ...)
-            if not ok then
-                print("khione: error in " .. tostring(self) .. " handler: " .. tostring(err))
+            local handler = connection._handler
+            if runner != nil and runner.owns(handler) then
+                runner.spawn(handler, ...)
+            else
+                local ok, err = pcall(handler, ...)
+                if not ok then
+                    print("khione: error in " .. tostring(self) .. " handler: " .. tostring(err))
+                end
             end
         end
 

@@ -1,0 +1,84 @@
+<roblox version="4">
+	<Item class="Workspace" referent="W">
+		<Properties><string name="Name">Workspace</string></Properties>
+		<Item class="Part" referent="P">
+			<Properties>
+				<string name="Name">Lamp</string>
+				<bool name="Anchored">true</bool>
+				<Vector3 name="size"><X>4</X><Y>1</Y><Z>4</Z></Vector3>
+			</Properties>
+			<Item class="Script" referent="S1">
+				<Properties>
+					<string name="Name">Blink</string>
+					<ProtectedString name="Source"><![CDATA[local part = script.Parent
+local Config = require(game:GetService("ReplicatedStorage"):WaitForChild("Config"))
+part.Transparency = Config.transparency
+for i = 1, Config.blinks do
+	task.wait(0.1)
+	part:SetAttribute("Blinks", i)
+end
+part.BrickColor = BrickColor.new("Really red")]]></ProtectedString>
+				</Properties>
+			</Item>
+		</Item>
+	</Item>
+	<Item class="ReplicatedStorage" referent="R">
+		<Properties><string name="Name">ReplicatedStorage</string></Properties>
+		<Item class="ModuleScript" referent="M">
+			<Properties>
+				<string name="Name">Config</string>
+				<ProtectedString name="Source"><![CDATA[local Config = {}
+Config.transparency = 0.5
+Config.blinks = 3
+return Config]]></ProtectedString>
+			</Properties>
+		</Item>
+	</Item>
+	<Item class="ServerScriptService" referent="SSS">
+		<Properties><string name="Name">ServerScriptService</string></Properties>
+		<Item class="Script" referent="S2">
+			<Properties>
+				<string name="Name">Welcome</string>
+				<ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+Players.PlayerAdded:Connect(function(player)
+	local stats = Instance.new("Folder")
+	stats.Name = "leaderstats"
+	stats.Parent = player
+	local coins = Instance.new("IntValue", stats)
+	coins.Name = "Coins"
+	coins.Value = 10
+end)
+_G.serverReady = true]]></ProtectedString>
+			</Properties>
+		</Item>
+		<Item class="Script" referent="S3">
+			<Properties>
+				<string name="Name">Off</string>
+				<bool name="Disabled">true</bool>
+				<ProtectedString name="Source"><![CDATA[_G.offRan = true]]></ProtectedString>
+			</Properties>
+		</Item>
+	</Item>
+	<Item class="StarterGui" referent="SG">
+		<Properties><string name="Name">StarterGui</string></Properties>
+		<Item class="ScreenGui" referent="G">
+			<Properties><string name="Name">Hud</string></Properties>
+			<Item class="TextLabel" referent="L">
+				<Properties>
+					<string name="Name">Coins</string>
+					<string name="Text">?</string>
+				</Properties>
+				<Item class="LocalScript" referent="LS">
+					<Properties>
+						<string name="Name">Show</string>
+						<ProtectedString name="Source"><![CDATA[local label = script.Parent
+local player = game:GetService("Players").LocalPlayer
+local stats = player:WaitForChild("leaderstats")
+label.Text = `Coins: {stats.Coins.Value}`
+_G.clientSawServer = _G.serverReady == true]]></ProtectedString>
+					</Properties>
+				</Item>
+			</Item>
+		</Item>
+	</Item>
+</roblox>

@@ -1,0 +1,639 @@
+-- Luau tokens into a syntax tree.
+--
+-- The whole of Luau's grammar is read, types included, so any script that
+-- Roblox accepts parses; types are then dropped, since nothing here checks
+-- them. Nodes are tables with `k`, the kind, and `line`:
+--
+--   expressions  nil true false vararg  num{v}  str{v}  name{name}
+--                index{obj, key}  call{fn, args}  method{obj, name, args}
+--                func{params, vararg, body, name}  table{items}
+--                bin{op, a, b}  and{a, b}  or{a, b}  un{op, a}  paren{e}
+--                ifexpr{conds, values, other}  interp{parts}
+--   statements   local{names, values}  localfunc{name, func}
+--                assign{targets, values}  compound{op, target, value}
+--                callstat{call}  do{body}  while{cond, body}
+--                repeat{body, cond}  if{conds, blocks, other}
+--                fornum{var, start, stop, step, body}
+--                forin{names, exprs, body}  return{values}  break  continue
+--
+-- A table item is { kind = "pos" | "named" | "expr", key, value }.
+
+local Lexer = require("@pkg/janis/khione/engine/luau/lexer")
+
+local Parser = {}
+
+-- Binary operator priorities, as Lua's: left and right.
+local BINARY = {
+    ["or"] = { 1, 1 }, ["and"] = { 2, 2 },
+    ["<"] = { 3, 3 }, [">"] = { 3, 3 }, ["<="] = { 3, 3 }, [">="] = { 3, 3 }, ["~="] = { 3, 3 }, ["=="] = { 3, 3 },
+    [".."] = { 9, 8 },
+    ["+"] = { 10, 10 }, ["-"] = { 10, 10 },
+    ["*"] = { 11, 11 }, ["/"] = { 11, 11 }, ["//"] = { 11, 11 }, ["%"] = { 11, 11 },
+    ["^"] = { 14, 13 }
+}
+local UNARY_PRIORITY = 12
+
+local COMPOUND = {
+    ["+="] = "+", ["-="] = "-", ["*="] = "*", ["/="] = "/", ["//="] = "//", ["%="] = "%", ["^="] = "^", ["..="] = ".."
+}
+
+local function fail(token: any, message: string)
+    Lexer.fail(token.line, message)
+end
+
+local function describe(token: any): string
+    if token.t == "eof" then return "<eof>" end
+    if token.t == "name" or token.t == "number" then return tostring(token.v) end
+    if token.t == "string" then return "'" .. token.v .. "'" end
+    return token.t
+end
+
+function Parser.parse(src: string): {any}
+    local tokens = Lexer.tokenize(src)
+    local pos = 1
+
+    local function peek(): any return tokens[pos] end
+    local function ahead(n: number): any return tokens[pos + n] ?? tokens[#tokens] end
+    local function check(t: string): boolean return tokens[pos].t == t end
+    local function nextToken(): any
+        local token = tokens[pos]
+        if token.t != "eof" then pos += 1 end
+        return token
+    end
+    local function accept(t: string): boolean
+        if tokens[pos].t == t then
+            pos += 1
+            return true
+        end
+        return false
+    end
+    local function expect(t: string, what: string?): any
+        local token = tokens[pos]
+        if token.t != t then
+            fail(token, string.format("expected '%s'%s near %s", t, what != nil and (" " .. what) or "", describe(token)))
+        end
+        pos += 1
+        return token
+    end
+    local function expectName(): string
+        local token = tokens[pos]
+        if token.t != "name" then fail(token, "expected a name near " .. describe(token)) end
+        pos += 1
+        return token.v
+    end
+
+    -- TYPES: read and thrown away.
+    local parseType
+
+    local function skipAngles()
+        expect("<")
+        local depth = 1
+        while depth > 0 do
+            local token = nextToken()
+            if token.t == "eof" then fail(token, "unfinished type arguments") end
+            if token.t == "<" then depth += 1
+            elseif token.t == ">" then depth -= 1
+            elseif token.t == ">=" then
+                -- "<T>=" in a type alias: the ">" closes, the "=" stays.
+                depth -= 1
+                pos -= 1
+                tokens[pos] = { t = "=", v = "=", line = token.line }
+            end
+        end
+    end
+
+    local function skipParens()
+        expect("(")
+        local depth = 1
+        while depth > 0 do
+            local token = nextToken()
+            if token.t == "eof" then fail(token, "unfinished parentheses") end
+            if token.t == "(" then depth += 1 elseif token.t == ")" then depth -= 1 end
+        end
+    end
+
+    local function parseSimpleType()
+        local token = peek()
+        local t = token.t
+        if t == "nil" or t == "true" or t == "false" or t == "string" or t == "number" then
+            nextToken()
+        elseif t == "..." then
+            nextToken()
+            parseType()
+        elseif t == "<" then
+            skipAngles()
+            parseSimpleType()
+        elseif t == "(" then
+            nextToken()
+            if not check(")") then
+                repeat
+                    if check("name") and ahead(1).t == ":" then
+                        nextToken()
+                        nextToken()
+                    end
+                    parseType()
+                until not accept(",")
+            end
+            expect(")")
+            if accept("->") then parseType() end
+        elseif t == "{" then
+            nextToken()
+            while not check("}") do
+                if accept("[") then
+                    parseType()
+                    expect("]")
+                    expect(":")
+                    parseType()
+                elseif check("name") and ahead(1).t == ":" then
+                    nextToken()
+                    nextToken()
+                    parseType()
+                elseif check("name") and (peek().v == "read" or peek().v == "write")
+                    and ahead(1).t == "name" and ahead(2).t == ":" then
+                    nextToken()
+                    nextToken()
+                    nextToken()
+                    parseType()
+                else
+                    parseType()
+                end
+                if not accept(",") and not accept(";") then break end
+            end
+            expect("}")
+        elseif t == "name" then
+            if token.v == "typeof" and ahead(1).t == "(" then
+                nextToken()
+                skipParens()
+            else
+                nextToken()
+                if accept(".") then expectName() end
+                if check("<") then skipAngles() end
+            end
+        elseif t == "function" then
+            -- Not Luau, but harmless to accept.
+            nextToken()
+            parseSimpleType()
+        else
+            fail(token, "expected a type near " .. describe(token))
+        end
+        while accept("?") do end
+    end
+
+    parseType = function()
+        if check("|") or check("&") then nextToken() end
+        parseSimpleType()
+        while check("|") or check("&") do
+            nextToken()
+            parseSimpleType()
+        end
+    end
+
+    local function skipAttributes()
+        while check("@") do
+            nextToken()
+            expectName()
+            if check("[") then
+                -- @[attr(args)]
+                local depth = 0
+                repeat
+                    local token = nextToken()
+                    if token.t == "[" then depth += 1 elseif token.t == "]" then depth -= 1 end
+                until depth == 0
+            end
+        end
+    end
+
+    -- EXPRESSIONS
+    local parseExpr
+    local parseBlock
+
+    local function parseFunctionBody(line: number, name: string?, isMethod: boolean)
+        if check("<") then skipAngles() end
+        expect("(", "to start the parameters")
+        local params = {}
+        if isMethod then table.insert(params, "self") end
+        local vararg = false
+        if not check(")") then
+            repeat
+                if accept("...") then
+                    vararg = true
+                    if accept(":") then parseType() end
+                    break
+                end
+                table.insert(params, expectName())
+                if accept(":") then parseType() end
+            until not accept(",")
+        end
+        expect(")", "to end the parameters")
+        if accept(":") then parseType() end
+        local body = parseBlock()
+        expect("end", "to close the function at line " .. line)
+        return { k = "func", params = params, vararg = vararg, body = body, name = name, line = line }
+    end
+
+    local function parseTable()
+        local line = expect("{").line
+        local items = {}
+        while not check("}") do
+            if check("[") then
+                nextToken()
+                local key = parseExpr()
+                expect("]")
+                expect("=")
+                table.insert(items, { kind = "expr", key = key, value = parseExpr() })
+            elseif check("name") and ahead(1).t == "=" then
+                local key = expectName()
+                nextToken()
+                table.insert(items, { kind = "named", key = key, value = parseExpr() })
+            else
+                table.insert(items, { kind = "pos", value = parseExpr() })
+            end
+            if not accept(",") and not accept(";") then break end
+        end
+        expect("}", "to close the table at line " .. line)
+        return { k = "table", items = items, line = line }
+    end
+
+    local function parseArgs(): {any}
+        local token = peek()
+        if token.t == "string" then
+            nextToken()
+            return { { k = "str", v = token.v, line = token.line } }
+        elseif token.t == "{" then
+            return { parseTable() }
+        elseif token.t == "interp" then
+            fail(token, "an interpolated string cannot be a call's only argument without parentheses")
+        end
+        expect("(", "to call a function")
+        local args = {}
+        if not check(")") then
+            repeat table.insert(args, parseExpr()) until not accept(",")
+        end
+        expect(")")
+        return args
+    end
+
+    local function parseInterp(token: any)
+        local parts = {}
+        for _, piece in token.v do
+            if type(piece) == "string" then
+                if piece != "" then table.insert(parts, piece) end
+            else
+                local ok, sub = pcall(Parser.parseExpression, piece.source)
+                if not ok then
+                    local _line, message = Lexer.syntax(sub)
+                    fail(token, "in an interpolated string: " .. (message ?? tostring(sub)))
+                end
+                table.insert(parts, sub)
+            end
+        end
+        return { k = "interp", parts = parts, line = token.line }
+    end
+
+    local function parsePrimary()
+        local token = peek()
+        if token.t == "name" then
+            nextToken()
+            return { k = "name", name = token.v, line = token.line }
+        elseif token.t == "(" then
+            nextToken()
+            local e = parseExpr()
+            expect(")")
+            return { k = "paren", e = e, line = token.line }
+        end
+        fail(token, "unexpected symbol near " .. describe(token))
+        return nil
+    end
+
+    local function parseSuffixed()
+        local e = parsePrimary()
+        while true do
+            local token = peek()
+            local t = token.t
+            if t == "." then
+                nextToken()
+                local key = expectName()
+                e = { k = "index", obj = e, key = { k = "str", v = key, line = token.line }, line = token.line }
+            elseif t == "[" then
+                nextToken()
+                local key = parseExpr()
+                expect("]")
+                e = { k = "index", obj = e, key = key, line = token.line }
+            elseif t == ":" then
+                nextToken()
+                local name = expectName()
+                e = { k = "method", obj = e, name = name, args = parseArgs(), line = token.line }
+            elseif t == "(" or t == "string" or t == "{" then
+                e = { k = "call", fn = e, args = parseArgs(), line = token.line }
+            else
+                return e
+            end
+        end
+    end
+
+    local function parseSimple()
+        local token = peek()
+        local t = token.t
+        if t == "number" then
+            nextToken()
+            return { k = "num", v = token.v, line = token.line }
+        elseif t == "string" then
+            nextToken()
+            return { k = "str", v = token.v, line = token.line }
+        elseif t == "interp" then
+            nextToken()
+            return parseInterp(token)
+        elseif t == "nil" or t == "true" or t == "false" then
+            nextToken()
+            return { k = t, line = token.line }
+        elseif t == "..." then
+            nextToken()
+            return { k = "vararg", line = token.line }
+        elseif t == "{" then
+            return parseTable()
+        elseif t == "function" then
+            nextToken()
+            return parseFunctionBody(token.line, nil, false)
+        elseif t == "@" then
+            skipAttributes()
+            return parseSimple()
+        elseif t == "if" then
+            nextToken()
+            local conds, values = {}, {}
+            table.insert(conds, parseExpr())
+            expect("then")
+            table.insert(values, parseExpr())
+            while accept("elseif") do
+                table.insert(conds, parseExpr())
+                expect("then")
+                table.insert(values, parseExpr())
+            end
+            expect("else", "in an if-expression")
+            local other = parseExpr()
+            return { k = "ifexpr", conds = conds, values = values, other = other, line = token.line }
+        end
+        return parseSuffixed()
+    end
+
+    local function parseSub(limit: number)
+        local e
+        local token = peek()
+        if token.t == "not" or token.t == "-" or token.t == "#" then
+            nextToken()
+            local operand = parseSub(UNARY_PRIORITY)
+            if token.t == "-" and operand.k == "num" then
+                e = { k = "num", v = -operand.v, line = token.line }
+            else
+                e = { k = "un", op = token.t, a = operand, line = token.line }
+            end
+        else
+            e = parseSimple()
+        end
+        -- A type assertion binds tighter than any operator.
+        while check("::") do
+            nextToken()
+            parseType()
+        end
+        while true do
+            local op = peek()
+            local priority = BINARY[op.t]
+            if priority == nil or priority[1] <= limit then break end
+            nextToken()
+            local rhs = parseSub(priority[2])
+            if op.t == "and" then
+                e = { k = "and", a = e, b = rhs, line = op.line }
+            elseif op.t == "or" then
+                e = { k = "or", a = e, b = rhs, line = op.line }
+            else
+                e = { k = "bin", op = op.t, a = e, b = rhs, line = op.line }
+            end
+        end
+        return e
+    end
+
+    parseExpr = function() return parseSub(0) end
+
+    -- STATEMENTS
+    local BLOCK_END = { ["end"] = true, ["else"] = true, ["elseif"] = true, ["until"] = true, eof = true }
+
+    local function parseFor(line: number)
+        local first = expectName()
+        if accept(":") then parseType() end
+        if accept("=") then
+            local start = parseExpr()
+            expect(",")
+            local stop = parseExpr()
+            local step = nil
+            if accept(",") then step = parseExpr() end
+            expect("do")
+            local body = parseBlock()
+            expect("end", "to close the for at line " .. line)
+            return { k = "fornum", var = first, start = start, stop = stop, step = step, body = body, line = line }
+        end
+        local names = { first }
+        while accept(",") do
+            table.insert(names, expectName())
+            if accept(":") then parseType() end
+        end
+        expect("in")
+        local exprs = {}
+        repeat table.insert(exprs, parseExpr()) until not accept(",")
+        expect("do")
+        local body = parseBlock()
+        expect("end", "to close the for at line " .. line)
+        return { k = "forin", names = names, exprs = exprs, body = body, line = line }
+    end
+
+    local function parseIf(line: number)
+        local conds, blocks = {}, {}
+        table.insert(conds, parseExpr())
+        expect("then")
+        table.insert(blocks, parseBlock())
+        local other = nil
+        while true do
+            if accept("elseif") then
+                table.insert(conds, parseExpr())
+                expect("then")
+                table.insert(blocks, parseBlock())
+            elseif accept("else") then
+                other = parseBlock()
+                expect("end", "to close the if at line " .. line)
+                break
+            else
+                expect("end", "to close the if at line " .. line)
+                break
+            end
+        end
+        return { k = "if", conds = conds, blocks = blocks, other = other, line = line }
+    end
+
+    local function parseLocal(line: number)
+        skipAttributes()
+        if accept("function") then
+            local name = expectName()
+            return { k = "localfunc", name = name, func = parseFunctionBody(line, name, false), line = line }
+        end
+        local names = {}
+        repeat
+            table.insert(names, expectName())
+            -- <const> and <close> attributes.
+            if check("<") then skipAngles() end
+            if accept(":") then parseType() end
+        until not accept(",")
+        local values = {}
+        if accept("=") then
+            repeat table.insert(values, parseExpr()) until not accept(",")
+        end
+        return { k = "local", names = names, values = values, line = line }
+    end
+
+    local function parseFunctionStat(line: number)
+        local first = expectName()
+        local target = { k = "name", name = first, line = line }
+        local fullName = first
+        local isMethod = false
+        while check(".") or check(":") do
+            local sep = nextToken().t
+            local key = expectName()
+            fullName ..= sep .. key
+            target = { k = "index", obj = target, key = { k = "str", v = key, line = line }, line = line }
+            if sep == ":" then
+                isMethod = true
+                break
+            end
+        end
+        local func = parseFunctionBody(line, fullName, isMethod)
+        return { k = "assign", targets = { target }, values = { func }, line = line }
+    end
+
+    local function parseStatement()
+        local token = peek()
+        local t = token.t
+        local line = token.line
+        if t == ";" then
+            nextToken()
+            return nil
+        elseif t == "local" then
+            nextToken()
+            return parseLocal(line)
+        elseif t == "function" then
+            nextToken()
+            return parseFunctionStat(line)
+        elseif t == "@" then
+            skipAttributes()
+            return parseStatement()
+        elseif t == "if" then
+            nextToken()
+            return parseIf(line)
+        elseif t == "while" then
+            nextToken()
+            local cond = parseExpr()
+            expect("do")
+            local body = parseBlock()
+            expect("end", "to close the while at line " .. line)
+            return { k = "while", cond = cond, body = body, line = line }
+        elseif t == "for" then
+            nextToken()
+            return parseFor(line)
+        elseif t == "repeat" then
+            nextToken()
+            local body = parseBlock()
+            expect("until", "to close the repeat at line " .. line)
+            return { k = "repeat", body = body, cond = parseExpr(), line = line }
+        elseif t == "do" then
+            nextToken()
+            local body = parseBlock()
+            expect("end", "to close the do at line " .. line)
+            return { k = "do", body = body, line = line }
+        elseif t == "return" then
+            nextToken()
+            local values = {}
+            if not BLOCK_END[peek().t] and not check(";") then
+                repeat table.insert(values, parseExpr()) until not accept(",")
+            end
+            accept(";")
+            return { k = "return", values = values, line = line }
+        elseif t == "break" then
+            nextToken()
+            return { k = "break", line = line }
+        elseif t == "name" then
+            local following = ahead(1).t
+            if token.v == "continue" and (BLOCK_END[following] or following == ";" or following == "local"
+                or following == "return" or following == "if" or following == "for" or following == "while"
+                or following == "name" or following == "do" or following == "repeat" or following == "function"
+                or following == "break") then
+                nextToken()
+                return { k = "continue", line = line }
+            end
+            if (token.v == "type" and following == "name")
+                or (token.v == "type" and following == "function")
+                or (token.v == "export" and ahead(1).t == "name" and ahead(1).v == "type") then
+                -- A type alias: skipped to the end of its type.
+                if token.v == "export" then nextToken() end
+                nextToken()
+                if accept("function") then
+                    -- type function name(...) ... end
+                    expectName()
+                    parseFunctionBody(line, nil, false)
+                    return nil
+                end
+                expectName()
+                if check("<") then skipAngles() end
+                expect("=")
+                parseType()
+                return nil
+            end
+        end
+
+        -- An assignment or a call.
+        local first = parseSuffixed()
+        if check("=") or check(",") then
+            local targets = { first }
+            while accept(",") do table.insert(targets, parseSuffixed()) end
+            expect("=")
+            local values = {}
+            repeat table.insert(values, parseExpr()) until not accept(",")
+            for _, target in targets do
+                if target.k != "name" and target.k != "index" then fail(token, "cannot assign to this expression") end
+            end
+            return { k = "assign", targets = targets, values = values, line = line }
+        end
+        local op = COMPOUND[peek().t]
+        if op != nil then
+            nextToken()
+            if first.k != "name" and first.k != "index" then fail(token, "cannot assign to this expression") end
+            return { k = "compound", op = op, target = first, value = parseExpr(), line = line }
+        end
+        if first.k != "call" and first.k != "method" then
+            fail(token, "syntax error near " .. describe(peek()))
+        end
+        return { k = "callstat", call = first, line = line }
+    end
+
+    parseBlock = function(): {any}
+        local statements = {}
+        while not BLOCK_END[peek().t] do
+            local statement = parseStatement()
+            if statement != nil then
+                table.insert(statements, statement)
+                if statement.k == "return" then break end
+            end
+        end
+        return statements
+    end
+
+    local block = parseBlock()
+    if not check("eof") then fail(peek(), "'<eof>' expected near " .. describe(peek())) end
+    return block
+end
+
+-- One expression on its own, for the {...} of interpolated strings.
+function Parser.parseExpression(src: string): any
+    local block = Parser.parse("return " .. src)
+    if #block != 1 or block[1].k != "return" or #block[1].values != 1 then
+        Lexer.fail(1, "expected one expression")
+    end
+    return block[1].values[1]
+end
+
+return table.freeze(Parser)
