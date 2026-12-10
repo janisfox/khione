@@ -908,7 +908,8 @@ local LAZY_SERVICES = {
     "ReplicatedStorage", "ReplicatedFirst", "ServerStorage", "ServerScriptService",
     "StarterGui", "StarterPack", "StarterPlayer", "Players", "Teams", "SoundService",
     "Chat", "TweenService", "Debris", "PhysicsService", "CollectionService",
-    "TextService", "HttpService", "ContextActionService", "GuiService"
+    "TextService", "HttpService", "ContextActionService", "GuiService",
+    "KeyframeSequenceProvider"
 }
 
 Instance.defineClass({
@@ -983,6 +984,7 @@ require("@pkg/janis/khione/engine/joints")
 require("@pkg/janis/khione/engine/environment")
 require("@pkg/janis/khione/engine/misc")
 require("@pkg/janis/khione/engine/particles")
+require("@pkg/janis/khione/engine/animation")
 require("@pkg/janis/khione/engine/character")
 require("@pkg/janis/khione/engine/terrain")
 

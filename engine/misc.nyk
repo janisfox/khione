@@ -243,10 +243,7 @@ Instance.defineClass({ name = "Shirt", super = "Instance",
 Instance.defineClass({ name = "Pants", super = "Instance",
     properties = { PantsTemplate = { default = "", check = checks.string } } })
 Instance.defineClass({ name = "BodyColors", super = "Instance" })
-Instance.defineClass({ name = "Animator", super = "Instance" })
-Instance.defineClass({ name = "Animation", super = "Instance",
-    properties = { AnimationId = { default = "", check = checks.string } } })
-Instance.defineClass({ name = "AnimationController", super = "Instance" })
+-- Animator, Animation and AnimationController are in engine/animation.nyk.
 Instance.defineClass({ name = "Tool", super = "Model",
     properties = {
         RequiresHandle = { default = true, check = checks.boolean },

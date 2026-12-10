@@ -152,6 +152,15 @@ Instance.defineClass({
         end
     end,
     methods = {
+        -- Plays through the Humanoid's Animator (engine/animation.nyk).
+        LoadAnimation = function(self, animation: any)
+            local Animation = require("@pkg/janis/khione/engine/animation")
+            return Animation.animatorOf(self):LoadAnimation(animation)
+        end,
+        GetPlayingAnimationTracks = function(self)
+            local Animation = require("@pkg/janis/khione/engine/animation")
+            return Animation.animatorOf(self):GetPlayingAnimationTracks()
+        end,
         TakeDamage = function(self, amount: number)
             checks.number(amount, "Humanoid:TakeDamage")
             if self._parent != nil and self._parent:FindFirstChildOfClass("ForceField") != nil then return end
@@ -339,6 +348,8 @@ local function findJoints(model: any): {any}
 end
 
 local function animate(humanoid: any, model: any, speed: number, state: string, dt: number)
+    -- An AnimationTrack is posing it.
+    if rawget(humanoid, "_animated") then return end
     local joints = humanoid._joints
     if joints == nil or humanoid._jointsFor != model._children then
         joints = findJoints(model)

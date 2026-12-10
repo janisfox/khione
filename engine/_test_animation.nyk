@@ -1,0 +1,165 @@
+--!importall
+-- Checks for animation playback (engine/animation.nyk). Run with:
+--     neyuki run engine/_test_animation.nyk
+local khione = require("@pkg/janis/khione")
+local Physics = require("@pkg/janis/khione/engine/physics")
+local Scripts = require("@pkg/janis/khione/engine/luau/runtime")
+
+local Instance = khione.Instance
+local Vector3 = khione.Vector3
+local CFrame = khione.CFrame
+
+local failures = 0
+local checks = 0
+
+function check(name: string, ok: boolean, detail: string?)
+    checks += 1
+    if ok then
+        print("  ok   " .. name)
+    else
+        failures += 1
+        print("  FAIL " .. name .. (detail != nil and ("  -> " .. detail) or ""))
+    end
+end
+
+local function near(a: number, b: number, tolerance: number?): boolean
+    return math.abs(a - b) < (tolerance ?? 0.03)
+end
+
+-- The angle a Motor6D's Transform turns about Z.
+local function angleOf(joint: any): number
+    local _, _, z = joint.Transform:ToEulerAnglesXYZ()
+    return z
+end
+
+-- A sequence that turns `part` about Z from 0 to `angle` over a second,
+-- with a keyframe "Mid" at half time carrying a marker "Hit".
+local function sequence(part: string, angle: number, loop: boolean, priority: string?): any
+    local ks = Instance.new("KeyframeSequence", { Loop = loop, Priority = priority ?? "Action" })
+    for _, entry in { { 0, 0, "Keyframe" }, { 0.5, angle / 2, "Mid" }, { 1, angle, "Keyframe" } } do
+        local frame = Instance.new("Keyframe", { Name = entry[3], Time = entry[1], Parent = ks })
+        local root = Instance.new("Pose", { Name = "HumanoidRootPart", Parent = frame })
+        local torso = Instance.new("Pose", { Name = "Torso", Parent = root })
+        Instance.new("Pose", { Name = part, CFrame = CFrame.Angles(0, 0, entry[2]), Parent = torso })
+        if entry[3] == "Mid" then Instance.new("KeyframeMarker", { Name = "Hit", Value = "pow", Parent = frame }) end
+    end
+    return ks
+end
+
+local game = Instance.new("DataModel")
+local ws = game.Workspace
+Instance.new("SpawnLocation", { Size = Vector3.new(20, 1, 20), CFrame = CFrame.new(0, -0.5, 0), Parent = ws })
+local player = game:GetService("Players").LocalPlayer
+local model = player:LoadCharacter()
+local humanoid = model:FindFirstChildOfClass("Humanoid")
+local shoulder = model:FindFirstChild("Left Shoulder", true)
+local provider = game:GetService("KeyframeSequenceProvider")
+
+local function frames(n: number)
+    for _ = 1, n do Physics.step(ws, 1 / 60) end
+end
+frames(10)
+
+print("Playing")
+do
+    local id = provider:RegisterKeyframeSequence(sequence("Left Arm", 1, false))
+    local animation = Instance.new("Animation", { AnimationId = id })
+    local track = humanoid:LoadAnimation(animation)
+    check("LoadAnimation gives an AnimationTrack", track.ClassName == "AnimationTrack" and track.Length == 1)
+    check("with the sequence's Loop and Priority", track.Looped == false and track.Priority == "Action")
+    check("a Humanoid gets an Animator", humanoid:FindFirstChildOfClass("Animator") != nil)
+    local reached, marker, stopped, ended = nil, nil, false, false
+    track.KeyframeReached:Connect(function(name) reached = name end)
+    track:GetMarkerReachedSignal("Hit"):Connect(function(value) marker = value end)
+    track.Stopped:Connect(function() stopped = true end)
+    track.Ended:Connect(function() ended = true end)
+    track:Play(0)
+    check("Play starts it", track.IsPlaying and #humanoid:GetPlayingAnimationTracks() == 1)
+    frames(30)
+    check("it poses the joint for the named part", near(angleOf(shoulder), 0.5), tostring(angleOf(shoulder)))
+    check("TimePosition advances", near(track.TimePosition, 0.5, 0.02), tostring(track.TimePosition))
+    frames(15)
+    check("between keyframes it interpolates", near(angleOf(shoulder), 0.75), tostring(angleOf(shoulder)))
+    check("KeyframeReached fires for named keyframes", reached == "Mid")
+    check("and marker signals with their value", marker == "pow")
+    frames(20)
+    check("a track that does not loop stops at its end", not track.IsPlaying and stopped)
+    frames(15)
+    check("and ends once faded out", ended)
+    check("its joints go back to rest", near(angleOf(shoulder), 0), tostring(angleOf(shoulder)))
+
+    track.Looped = true
+    track:Play(0)
+    local looped = false
+    track.DidLoop:Connect(function() looped = true end)
+    frames(70)
+    check("a looped track goes round", looped and track.IsPlaying and track.TimePosition < 0.3, tostring(track.TimePosition))
+    track:AdjustSpeed(0)
+    local held = track.TimePosition
+    frames(10)
+    check("AdjustSpeed(0) holds it", track.TimePosition == held)
+    track:Stop(0)
+    frames(2)
+end
+
+print("Blending")
+do
+    local low = humanoid:LoadAnimation(Instance.new("Animation", {
+        AnimationId = provider:RegisterKeyframeSequence(sequence("Left Arm", 1, true, "Idle")) }))
+    local high = humanoid:LoadAnimation(Instance.new("Animation", {
+        AnimationId = provider:RegisterKeyframeSequence(sequence("Left Arm", -1, true, "Action")) }))
+    low:Play(0)
+    high:Play(0)
+    frames(30)
+    check("a higher Priority overrides a lower", angleOf(shoulder) < -0.4, tostring(angleOf(shoulder)))
+    high:AdjustWeight(0.5, 0)
+    frames(1)
+    check("by its weight", math.abs(angleOf(shoulder)) < 0.15, tostring(angleOf(shoulder)))
+    high:Stop(0)
+    frames(1)
+    check("the lower shows when the higher stops", angleOf(shoulder) > 0.4, tostring(angleOf(shoulder)))
+    low:Stop(0.5)
+    frames(10)
+    local mid = angleOf(shoulder)
+    check("Stop fades out", mid > 0.05 and mid < 0.9, tostring(mid))
+    frames(30)
+    check("to rest", near(angleOf(shoulder), 0), tostring(angleOf(shoulder)))
+end
+
+print("Not here")
+do
+    local track = humanoid:LoadAnimation(Instance.new("Animation", { AnimationId = "rbxassetid://507766388" }))
+    local ok = pcall(function() track:Play() end)
+    frames(5)
+    check("a track for an animation that is not here plays, empty", ok and track.Length == 0)
+    track:Stop()
+    check("LoadAnimation of something else is an error", not pcall(function() humanoid:LoadAnimation(ws) end))
+end
+
+print("From a file and from Luau")
+do
+    -- fixtures/animation/turn.rbxmx is sequence("Right Arm", 1, true) saved
+    -- with khione.Rbx.saveModel.
+    local controller = Instance.new("AnimationController", { Parent = model })
+    local track = controller:LoadAnimation(Instance.new("Animation", { AnimationId = "fixtures/animation/turn.rbxmx" }))
+    check("an AnimationId can be a .rbxmx file", track.Length == 1, tostring(track.Length))
+    controller:Destroy()
+
+    Scripts.globals(game).ks = sequence("Left Arm", 1, true)
+    Scripts.exec(game, [[
+        local humanoid = game.Players.LocalPlayer.Character.Humanoid
+        local animation = Instance.new("Animation")
+        animation.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(_G.ks)
+        local track = humanoid.Animator:LoadAnimation(animation)
+        track:Play()
+        _G.track = track
+    ]])
+    frames(30)
+    local track = Scripts.globals(game).track
+    check("a script can play one", track != nil and track.IsPlaying and near(angleOf(shoulder), 0.5), tostring(angleOf(shoulder)))
+end
+
+print(string.format("%d checks, %d failures", checks, failures))
+if failures > 0 then
+    os.exit(1)
+end

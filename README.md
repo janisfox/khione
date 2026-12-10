@@ -41,7 +41,7 @@ neyuki run example.nyk                          # the demo scene and HUD
 neyuki run example.nyk --shot shot.png.base64   # one frame, no window
 neyuki run tools/view.nyk level.rbxl            # look around a Roblox place
 neyuki run tools/view.nyk level.rbxl --play     # ... or walk around it
-neyuki run engine/_test_all.nyk                 # 704 checks
+neyuki run engine/_test_all.nyk                 # 1047 checks
 ```
 
 To work on the package itself, link it and frost into its own
@@ -84,6 +84,7 @@ Each layer knows only about the ones below it.
 | `engine/misc.nyk` | Value objects, scripts, storage services, Bindable and Remote events, decals, sounds, effects. |
 | `engine/meshes.nyk` | Roblox `.mesh` (v1 to v5) and `.obj` files, for `MeshPart` and `SpecialMesh`. |
 | `engine/particles.nyk` | `ParticleEmitter`, `Fire`, `Smoke`, `Sparkles` and `Explosion`. |
+| `engine/animation.nyk` | `KeyframeSequence`, `Animator` and `AnimationTrack`: animations played on `Motor6D` rigs. |
 | `engine/csg.nyk` | Unions: Roblox's `MeshData` and `PhysicalConfigData`, and convex hulls. |
 | `engine/region3.nyk` | `Region3`. |
 | `engine/voxels.nyk`, `engine/terrain.nyk` | `Terrain`: Roblox's SmoothGrid voxels, the Fill/Read/Write API, meshing and collision. |
@@ -99,7 +100,7 @@ Each layer knows only about the ones below it.
 
 The tests are `engine/_test_*.nyk`, one suite per area (`math`,
 `transform`, `instance`, `render`, `gui`, `physics`, `rbx`, `character`,
-`mesh`, `terrain`, `luau`, `particles`);
+`mesh`, `terrain`, `luau`, `particles`, `animation`);
 `_test_all.nyk` runs each in its own process. All but `render` run without
 a window.
 
@@ -204,8 +205,33 @@ Roblox's `Health`, `MaxHealth`, `WalkSpeed`, `JumpPower` / `JumpHeight`,
 blocks it), `ChangeState`, `GetState` and `SetStateEnabled`; and the
 `Running`, `Jumping`, `FreeFalling`, `StateChanged`, `HealthChanged` and
 `Died` events. At zero health its joints break and, after
-`Players.RespawnTime`, a new character loads. Limbs swing as it walks; there
-is no animation playback.
+`Players.RespawnTime`, a new character loads. Limbs swing as it walks,
+unless an animation is playing.
+
+### Animations
+
+```lua
+local animation = Instance.new("Animation")
+animation.AnimationId = "rbxassetid://507777826"   -- found through the asset folder
+local track = humanoid.Animator:LoadAnimation(animation)
+track:Play()
+```
+
+A `KeyframeSequence` (with its `Keyframe`s, `Pose`s and `KeyframeMarker`s)
+plays on any rig whose parts are joined by `Motor6D`s: each pose sets the
+`Transform` of the joint whose `Part1` has the pose's name, eased by the
+pose's `EasingStyle` and `EasingDirection`. An `AnimationId` is looked up
+in what `KeyframeSequenceProvider:RegisterKeyframeSequence` returned
+(`rbxtemp://N`), then as content: a file path, or an `rbxassetid://` found
+through `Content.setAssetFolder`, holding a `.rbxm` or `.rbxmx` with a
+`KeyframeSequence` in it. One that cannot be found plays as an empty track
+of `Length` 0. `Humanoid`, `Animator` and `AnimationController` have
+`LoadAnimation`; an `AnimationTrack` has `Play(fadeTime, weight, speed)`,
+`Stop(fadeTime)`, `AdjustSpeed`, `AdjustWeight`, `Looped`, `Priority`,
+`Speed`, `TimePosition`, `IsPlaying`, `Length`, `GetTimeOfKeyframe`, and
+the `KeyframeReached`, `GetMarkerReachedSignal`, `DidLoop`, `Stopped` and
+`Ended` events. Tracks of a higher `Priority` override lower ones by their
+weight.
 
 ## Particles and explosions
 
@@ -434,8 +460,9 @@ model's column *j* over `scale_j` squared. The shader reconstructs it.
 - **Particles are soft discs.** `ParticleEmitter` textures are not drawn,
   nor are `Beam`, `Trail`, `Highlight` or `SelectionBox`; particles are not
   lit (`LightInfluence` is ignored).
-- **No animation playback.** A walking character swings its limbs
-  procedurally; an `Animator` or `Animation` is kept but plays nothing.
+- **Animations come from files.** Roblox's own animation assets are not
+  downloaded; an `rbxassetid://` plays only if the asset folder holds it.
+  Curve animations (`CurveAnimation`) and `FaceControls` are not played.
 - **Some constraints are kept but not simulated**: `PrismaticConstraint`,
   `CylindricalConstraint`, `NoCollisionConstraint` (use collision groups).
 - **`BlurEffect` and `DepthOfFieldEffect` are recorded, not drawn**: they

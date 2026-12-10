@@ -1,0 +1,492 @@
+--!importall
+-- Animation playback: Animation, Animator, AnimationController,
+-- AnimationTrack, and the KeyframeSequence / Keyframe / Pose tree an
+-- animation is made of.
+--
+--     local track = humanoid:LoadAnimation(animation)   -- or Animator:LoadAnimation
+--     track:Play()
+--
+-- An Animation's AnimationId names its KeyframeSequence: one registered
+-- with KeyframeSequenceProvider:RegisterKeyframeSequence (which returns
+-- the id to use), an rbxassetid registered with Content (engine/content.nyk)
+-- for a .rbxm or .rbxmx file holding one, or such a file's path. Roblox's
+-- own animation assets are on its servers: a track for one of those plays
+-- with nothing to show, Length 0, as one that has not loaded yet would.
+--
+-- Each frame the playing tracks set the Motor6D.Transform of the rig's
+-- joints, found by the name of the part each moves (a Pose is named for
+-- its part). Tracks of higher Priority override lower ones by their
+-- weight; fading in and out blends. While any track plays on a Humanoid,
+-- Khione's built-in limb swing stays off it.
+
+local Instance = require("@pkg/janis/khione/engine/instance")
+local CFrame = require("@pkg/janis/khione/engine/cframe")
+local Signal = require("@pkg/janis/khione/engine/signal")
+local Physics = require("@pkg/janis/khione/engine/physics")
+local Tween = require("@pkg/janis/khione/engine/tween")
+local Content = require("@pkg/janis/khione/engine/content")
+
+local checks = Instance.checks
+local fire = Instance.fire
+
+local Animation = {}
+
+local PRIORITY = { Core = 0, Idle = 1, Movement = 2, Action = 3, Action2 = 4, Action3 = 5, Action4 = 6 }
+
+local function priorityCheck(value: any, where: string): string
+    if type(value) == "table" and value.Name != nil then value = value.Name end
+    if PRIORITY[value] == nil then error(where .. " expects an AnimationPriority") end
+    return value
+end
+
+-- THE TREE ----------------------------------------------------------------
+
+Instance.defineClass({
+    name = "KeyframeSequence",
+    super = "Instance",
+    properties = {
+        Loop = { default = true, check = checks.boolean },
+        Priority = { default = "Action", check = priorityCheck }
+    }
+})
+
+Instance.defineClass({
+    name = "Keyframe",
+    super = "Instance",
+    properties = { Time = { default = 0, check = checks.number } },
+    methods = {
+        GetPoses = function(self)
+            local out = {}
+            for _, child in self:GetChildren() do if child:IsA("Pose") then table.insert(out, child) end end
+            return out
+        end,
+        GetMarkers = function(self)
+            local out = {}
+            for _, child in self:GetChildren() do if child:IsA("KeyframeMarker") then table.insert(out, child) end end
+            return out
+        end
+    }
+})
+
+Instance.defineClass({
+    name = "Pose",
+    super = "Instance",
+    properties = {
+        CFrame = { default = CFrame.identity, check = checks.CFrame },
+        Weight = { default = 1, check = checks.number },
+        EasingStyle = { default = "Linear", check = checks.string },
+        EasingDirection = { default = "In", check = checks.string }
+    },
+    methods = {
+        GetSubPoses = function(self)
+            local out = {}
+            for _, child in self:GetChildren() do if child:IsA("Pose") then table.insert(out, child) end end
+            return out
+        end
+    }
+})
+
+Instance.defineClass({
+    name = "KeyframeMarker",
+    super = "Instance",
+    properties = { Value = { default = "", check = checks.string } }
+})
+
+Instance.defineClass({
+    name = "Animation",
+    super = "Instance",
+    properties = { AnimationId = { default = "", check = checks.string } }
+})
+
+-- KEYFRAME SEQUENCES ------------------------------------------------------
+
+local registered = {}
+local registeredCount = 0
+
+Instance.defineClass({
+    name = "KeyframeSequenceProvider",
+    super = "Instance",
+    methods = {
+        -- An id an Animation can play the sequence by.
+        RegisterKeyframeSequence = function(self, sequence: any): string
+            if not Instance.is(sequence) or not sequence:IsA("KeyframeSequence") then
+                error("RegisterKeyframeSequence expects a KeyframeSequence")
+            end
+            registeredCount += 1
+            local id = "rbxtemp://" .. tostring(registeredCount)
+            registered[id] = sequence
+            return id
+        end,
+        GetKeyframeSequenceAsync = function(self, id: string): any
+            local found = Animation.sequenceFor(id)
+            if found == nil then error("no KeyframeSequence for " .. tostring(id)) end
+            return found:Clone()
+        end
+    }
+})
+
+local fromFiles = {}
+
+-- The KeyframeSequence an AnimationId names, or nil.
+function Animation.sequenceFor(id: string): any?
+    if id == "" then return nil end
+    local found = registered[id]
+    if found != nil then return found end
+    local cached = fromFiles[id]
+    if cached != nil then return cached or nil end
+    fromFiles[id] = false
+    local data = Content.bytes(id)
+    if data == nil then return nil end
+    local Rbx = require("@pkg/janis/khione/engine/rbx/import")
+    local ok, roots = pcall(Rbx.loadModel, data)
+    if not ok or roots == nil then return nil end
+    for _, root in roots do
+        if root:IsA("KeyframeSequence") then
+            fromFiles[id] = root
+            return root
+        end
+        local inside = root:FindFirstChildWhichIsA("KeyframeSequence", true)
+        if inside != nil then
+            fromFiles[id] = inside
+            return inside
+        end
+    end
+    return nil
+end
+
+-- A sequence as curves: part name -> { { time, cframe, weight, style,
+-- direction } } in time order; the keyframes' names and markers by time.
+local compiled = setmetatable({}, { __mode = "k" })
+
+local function compile(sequence: any): any
+    local cached = compiled[sequence]
+    if cached != nil then return cached end
+    local curves, events, length = {}, {}, 0
+    local frames = {}
+    for _, child in sequence:GetChildren() do
+        if child:IsA("Keyframe") then table.insert(frames, child) end
+    end
+    table.sort(frames, function(a, b) return a._props.Time < b._props.Time end)
+    for _, frame in frames do
+        local time = frame._props.Time
+        length = math.max(length, time)
+        local function walk(node: any)
+            for _, pose in node:GetChildren() do
+                if pose:IsA("Pose") then
+                    local p = pose._props
+                    local curve = curves[pose.Name]
+                    if curve == nil then
+                        curve = {}
+                        curves[pose.Name] = curve
+                    end
+                    table.insert(curve, { time = time, cframe = p.CFrame, weight = p.Weight,
+                        style = p.EasingStyle, direction = p.EasingDirection })
+                    walk(pose)
+                end
+            end
+        end
+        walk(frame)
+        local markers = {}
+        for _, marker in frame:GetChildren() do
+            if marker:IsA("KeyframeMarker") then table.insert(markers, { name = marker.Name, value = marker._props.Value }) end
+        end
+        table.insert(events, { time = time, name = frame.Name, markers = markers })
+    end
+    local result = { curves = curves, events = events, length = length }
+    compiled[sequence] = result
+    return result
+end
+
+local STYLE = { Linear = "Linear", Cubic = "Cubic", CubicV2 = "Cubic", Elastic = "Elastic", Bounce = "Bounce" }
+
+-- A curve's pose at `t`, and its weight.
+local function sample(curve: {any}, t: number): (any, number)
+    local n = #curve
+    if t <= curve[1].time or n == 1 then return curve[1].cframe, curve[1].weight end
+    if t >= curve[n].time then return curve[n].cframe, curve[n].weight end
+    local lo, hi = 1, n
+    while hi - lo > 1 do
+        local mid = (lo + hi) // 2
+        if curve[mid].time <= t then lo = mid else hi = mid end
+    end
+    local a, b = curve[lo], curve[hi]
+    if a.style == "Constant" then return a.cframe, a.weight end
+    local alpha = (t - a.time) / math.max(b.time - a.time, 1e-6)
+    local style = STYLE[a.style] ?? "Linear"
+    local direction = a.direction
+    if direction != "In" and direction != "Out" and direction != "InOut" then direction = "In" end
+    local ok, eased = pcall(Tween.ease, alpha, style, direction)
+    if ok then alpha = eased end
+    return a.cframe:Lerp(b.cframe, alpha), a.weight + (b.weight - a.weight) * alpha
+end
+
+-- TRACKS ------------------------------------------------------------------
+
+-- animator -> { track } playing or fading.
+local playing = setmetatable({}, { __mode = "k" })
+
+Instance.defineClass({
+    name = "AnimationTrack",
+    super = "Instance",
+    properties = {
+        Animation = { default = nil, check = checks.instance("Animation") },
+        Looped = { default = false, check = checks.boolean },
+        Priority = { default = "Core", check = priorityCheck },
+        Speed = { default = 1, check = checks.number },
+        TimePosition = { default = 0, check = checks.number },
+        WeightCurrent = { default = 0, check = checks.number },
+        WeightTarget = { default = 1, check = checks.number }
+    },
+    derived = {
+        IsPlaying = { get = function(self) return rawget(self, "_playing") == true end },
+        Length = {
+            get = function(self)
+                local data = rawget(self, "_data")
+                return data != nil and data.length or 0
+            end
+        }
+    },
+    signals = { "Stopped", "Ended", "DidLoop", "KeyframeReached" },
+    methods = {
+        Play = function(self, fadeTime: number?, weight: number?, speed: number?)
+            rawset(self, "_playing", true)
+            rawset(self, "_fade", math.max(fadeTime ?? 0.1, 0))
+            rawset(self, "_stopping", false)
+            local p = self._props
+            p.WeightTarget = weight ?? 1
+            if speed != nil then p.Speed = speed end
+            if (fadeTime ?? 0.1) <= 0 then p.WeightCurrent = p.WeightTarget end
+            local animator = rawget(self, "_animator")
+            local list = playing[animator]
+            if list == nil then
+                list = {}
+                playing[animator] = list
+            end
+            if table.find(list, self) == nil then table.insert(list, self) end
+        end,
+        Stop = function(self, fadeTime: number?)
+            if not rawget(self, "_playing") then return end
+            rawset(self, "_playing", false)
+            rawset(self, "_stopping", true)
+            rawset(self, "_fade", math.max(fadeTime ?? 0.1, 0))
+            self._props.WeightTarget = 0
+            if (fadeTime ?? 0.1) <= 0 then self._props.WeightCurrent = 0 end
+            fire(self, "Stopped")
+        end,
+        AdjustSpeed = function(self, speed: number?)
+            self.Speed = speed ?? 1
+        end,
+        AdjustWeight = function(self, weight: number?, fadeTime: number?)
+            self._props.WeightTarget = weight ?? 1
+            rawset(self, "_fade", math.max(fadeTime ?? 0.1, 0))
+        end,
+        GetMarkerReachedSignal = function(self, name: string)
+            local signals = rawget(self, "_markers")
+            if signals == nil then
+                signals = {}
+                rawset(self, "_markers", signals)
+            end
+            local signal = signals[name]
+            if signal == nil then
+                signal = Signal.new("MarkerReached")
+                signals[name] = signal
+            end
+            return signal
+        end,
+        GetTimeOfKeyframe = function(self, name: string): number
+            local data = rawget(self, "_data")
+            if data != nil then
+                for _, event in data.events do
+                    if event.name == name then return event.time end
+                end
+            end
+            error("no keyframe named " .. tostring(name))
+        end
+    }
+})
+
+local function load(animator: any, animation: any): any
+    if not Instance.is(animation) or not animation:IsA("Animation") then
+        error("LoadAnimation expects an Animation")
+    end
+    local sequence = Animation.sequenceFor(animation._props.AnimationId)
+    local track = Instance.new("AnimationTrack", { Name = animation.Name, Animation = animation })
+    rawset(track, "_animator", animator)
+    if sequence != nil then
+        rawset(track, "_data", compile(sequence))
+        track.Looped = sequence._props.Loop
+        track.Priority = sequence._props.Priority
+    end
+    return track
+end
+
+local function tracksOf(animator: any): {any}
+    local out = {}
+    for _, track in playing[animator] ?? {} do
+        if rawget(track, "_playing") then table.insert(out, track) end
+    end
+    return out
+end
+
+Instance.defineClass({
+    name = "Animator",
+    super = "Instance",
+    methods = {
+        LoadAnimation = function(self, animation: any) return load(self, animation) end,
+        GetPlayingAnimationTracks = function(self) return tracksOf(self) end,
+        StepAnimations = function(self, dt: number) Animation.stepAnimator(self, dt) end
+    }
+})
+
+Instance.defineClass({
+    name = "AnimationController",
+    super = "Instance",
+    methods = {
+        LoadAnimation = function(self, animation: any)
+            return load(Animation.animatorOf(self), animation)
+        end,
+        GetPlayingAnimationTracks = function(self) return tracksOf(Animation.animatorOf(self)) end
+    }
+})
+
+-- A Humanoid's or AnimationController's Animator, made if it has none.
+function Animation.animatorOf(owner: any): any
+    local animator = owner:FindFirstChildOfClass("Animator")
+    if animator == nil then animator = Instance.new("Animator", { Parent = owner }) end
+    return animator
+end
+
+-- STEPPING ----------------------------------------------------------------
+
+-- A rig's Motor6Ds by the name of the part each moves, cached per tree.
+local jointCache = setmetatable({}, { __mode = "k" })
+
+local function jointsOf(model: any): {any}
+    local version = Instance.structureVersion()
+    local cached = jointCache[model]
+    if cached != nil and cached.version == version then return cached.joints end
+    local joints = {}
+    for _, d in model:GetDescendants() do
+        if d:IsA("Motor6D") then
+            local part1 = d._props.Part1
+            if part1 != nil then joints[part1.Name] = d end
+        end
+    end
+    jointCache[model] = { version = version, joints = joints }
+    return joints
+end
+
+-- Fires keyframe and marker events crossed going from t0 to t1.
+local function crossEvents(track: any, data: any, t0: number, t1: number)
+    for _, event in data.events do
+        if event.time > t0 and event.time <= t1 then
+            if event.name != "Keyframe" then fire(track, "KeyframeReached", event.name) end
+            local signals = rawget(track, "_markers")
+            if signals != nil then
+                for _, marker in event.markers do
+                    local signal = signals[marker.name]
+                    if signal != nil then signal:Fire(marker.value) end
+                end
+            end
+        end
+    end
+end
+
+-- One step of an Animator: its tracks advance and pose its rig.
+function Animation.stepAnimator(animator: any, dt: number)
+    local list = playing[animator]
+    if list == nil or #list == 0 then return end
+    local owner = animator._parent
+    local model = owner != nil and owner._parent or nil
+    if model == nil then return end
+
+    local alive = {}
+    for _, track in list do
+        local p = track._props
+        -- Weight moves toward its target over the fade time.
+        local fade = rawget(track, "_fade") ?? 0
+        if fade <= 0 then
+            p.WeightCurrent = p.WeightTarget
+        else
+            local step = dt / fade
+            if p.WeightCurrent < p.WeightTarget then
+                p.WeightCurrent = math.min(p.WeightCurrent + step, p.WeightTarget)
+            else
+                p.WeightCurrent = math.max(p.WeightCurrent - step, p.WeightTarget)
+            end
+        end
+        local data = rawget(track, "_data")
+        if rawget(track, "_playing") and data != nil then
+            local t0 = p.TimePosition
+            local t1 = t0 + dt * p.Speed
+            local length = data.length
+            if length > 0 and t1 >= length then
+                crossEvents(track, data, t0, length)
+                if p.Looped then
+                    t1 = t1 % length
+                    crossEvents(track, data, -1, t1)
+                    fire(track, "DidLoop")
+                else
+                    t1 = length
+                    track:Stop(0.1)
+                end
+            else
+                crossEvents(track, data, t0, t1)
+            end
+            p.TimePosition = t1
+        end
+        if rawget(track, "_playing") or p.WeightCurrent > 0 then
+            table.insert(alive, track)
+        elseif rawget(track, "_stopping") then
+            rawset(track, "_stopping", false)
+            fire(track, "Ended")
+        end
+    end
+    playing[animator] = alive
+
+    -- Lower priorities first, each blended over what is there.
+    table.sort(alive, function(a, b) return PRIORITY[a._props.Priority] < PRIORITY[b._props.Priority] end)
+    local joints = jointsOf(model)
+    local posed = {}
+    for _, track in alive do
+        local data = rawget(track, "_data")
+        local weight = track._props.WeightCurrent
+        if data != nil and weight > 0 then
+            local t = track._props.TimePosition
+            for name, curve in data.curves do
+                if joints[name] != nil then
+                    local pose, poseWeight = sample(curve, t)
+                    local w = math.clamp(weight * poseWeight, 0, 1)
+                    local current = posed[name] ?? CFrame.identity
+                    posed[name] = w >= 1 and pose or current:Lerp(pose, w)
+                end
+            end
+        end
+    end
+    -- Joints a track moved before and none moves now go back to rest.
+    local previous = rawget(animator, "_posed") ?? {}
+    for name, joint in joints do
+        local pose = posed[name]
+        if pose != nil then
+            joint.Transform = pose
+        elseif previous[name] then
+            joint.Transform = CFrame.identity
+        end
+    end
+    local touched = {}
+    for name, _ in posed do touched[name] = true end
+    rawset(animator, "_posed", touched)
+    -- The built-in walk swing stays off a Humanoid that is animated.
+    if owner._class.name == "Humanoid" then rawset(owner, "_animated", #alive > 0) end
+end
+
+-- Every Animator with tracks, a step.
+function Animation.step(_workspace: any, dt: number)
+    for animator, list in playing do
+        if #list > 0 and not animator._destroyed then Animation.stepAnimator(animator, dt) end
+    end
+end
+
+Physics.addStepHook(Animation.step)
+
+return table.freeze(Animation)
