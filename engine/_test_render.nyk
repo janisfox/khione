@@ -426,6 +426,72 @@ draw()
 check("exposure compensation darkens", dim < select(1, centre()) - 40, tostring(dim))
 check("the camera learns the viewport size", camera.ViewportSize.X > 0)
 
+print("Decals, Textures and SurfaceGuis")
+for _, child in workspace:GetChildren() do
+    if child:IsA("BasePart") then child:Destroy() end
+end
+lighting.FogEnd = 100000
+lighting.SunDirection = Vector3.new(0, 0, -1)
+camera.CFrame = CFrame.lookAt(Vector3.new(0, 0, 12), Vector3.zero)
+local board = Instance.new("Part", {
+    Size = Vector3.new(40, 40, 1), CFrame = CFrame.new(0, 0, 0), Color = Color3.fromRGB(128, 128, 128), Parent = workspace
+})
+-- Seen from +Z: the Back face.
+local surface = Instance.new("SurfaceGui", { Face = "Back", LightInfluence = 0, Parent = board })
+local fill = Instance.new("Frame", {
+    Size = khione.UDim2.fromScale(1, 1), BackgroundColor3 = Color3.fromRGB(20, 200, 90), Parent = surface
+})
+draw()
+r, g, b = centre()
+check("a SurfaceGui is drawn on its face", math.abs(r - 20) <= 3 and math.abs(g - 200) <= 3 and math.abs(b - 90) <= 3,
+    describe(r, g, b, 255))
+check("it counts as a decal", renderer.stats.decals == 1, tostring(renderer.stats.decals))
+fill.BackgroundColor3 = Color3.fromRGB(200, 40, 40)
+draw()
+r, g, b = centre()
+check("it is redrawn when the GUI changes", r > 190 and g < 50, describe(r, g, b, 255))
+surface.Face = "Front"
+draw()
+r, g, b = centre()
+check("on another face it is out of sight", math.abs(r - g) < 10, describe(r, g, b, 255))
+surface:Destroy()
+
+local image = ui.canvas(4, 4)
+image:fillRect(0, 0, 2, 4, "#ff0000")
+image:fillRect(2, 0, 2, 4, "#0000ff")
+local decal = Instance.new("Decal", { Texture = image, Face = "Back", Parent = board })
+draw()
+local function sample(fx: number): (number, number, number)
+    local x, y = math.floor(pixelWidth * fx), math.floor(pixelHeight / 2)
+    local pr, pg, pb = pixelAt(x, y)
+    return pr, pg, pb
+end
+-- The board fills the view; its Back face's right is world +X.
+local lr, _, lb = sample(0.3)
+local rr, _, rb = sample(0.7)
+check("a Decal shows its image unmirrored", lr > lb and rb > rr,
+    describe(lr, 0, lb, 255) .. " / " .. describe(rr, 0, rb, 255))
+decal.Transparency = 1
+draw()
+check("a fully transparent Decal is skipped", renderer.stats.decals == 0)
+decal:Destroy()
+
+local texture = Instance.new("Texture", {
+    Texture = image, Face = "Back", StudsPerTileU = 4, StudsPerTileV = 4, Parent = board
+})
+draw()
+-- Tiles every 4 studs: across the middle the colour changes many times.
+local changes, last = 0, nil
+for i = 0, 40 do
+    local pr, _, pb = pixelAt(math.floor(pixelWidth * (0.1 + 0.8 * i / 40)), math.floor(pixelHeight / 2))
+    local now = pr > pb
+    if last != nil and now != last then changes += 1 end
+    last = now
+end
+check("a Texture repeats", changes >= 4, tostring(changes))
+texture:Destroy()
+board:Destroy()
+
 renderer:close()
 window:close()
 

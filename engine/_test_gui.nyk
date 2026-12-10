@@ -638,6 +638,76 @@ function is(x: number, y: number, r: number, g: number, b: number, tolerance: nu
     return math.abs(pr - r) <= t and math.abs(pg - g) <= t and math.abs(pb - b) <= t
 end
 
+print("SurfaceGui")
+do
+    local g = Instance.new("DataModel")
+    local ws = g.Workspace
+    local camera = ws.CurrentCamera
+    camera.CFrame = khione.CFrame.lookAt(khione.Vector3.new(0, 0, 12), khione.Vector3.zero)
+    rawset(camera, "_viewportW", 800)
+    rawset(camera, "_viewportH", 600)
+    local board = Instance.new("Part", {
+        Size = khione.Vector3.new(8, 6, 1), CFrame = khione.CFrame.new(0, 0, 0), Parent = ws
+    })
+    local surface = Instance.new("SurfaceGui", { Face = "Back", CanvasSize = Vector2.new(400, 300), Parent = board })
+    local left = Instance.new("TextButton", { Size = UDim2.fromScale(0.5, 1), Text = "L", Parent = surface })
+    local right = Instance.new("TextButton", {
+        Position = UDim2.fromScale(0.5, 0), Size = UDim2.fromScale(0.5, 1), Text = "R", Parent = surface
+    })
+    local entries = Gui.layoutSurface(surface, 400, 300)
+    check("a SurfaceGui lays out on its canvas", #entries == 2 and right.AbsolutePosition.X == 200,
+        tostring(#entries) .. " " .. tostring(right.AbsolutePosition.X))
+    local w2, h2 = Gui.surfaceSize(surface, 8, 6)
+    check("FixedSize uses CanvasSize", w2 == 400 and h2 == 300)
+    surface.SizingMode = "PixelsPerStud"
+    surface.PixelsPerStud = 20
+    w2, h2 = Gui.surfaceSize(surface, 8, 6)
+    check("PixelsPerStud scales with the face", w2 == 160 and h2 == 120)
+    surface.SizingMode = "FixedSize"
+
+    local clicked = {}
+    left.Activated:Connect(function() clicked.left = (clicked.left ?? 0) + 1 end)
+    right.Activated:Connect(function() clicked.right = (clicked.right ?? 0) + 1 end)
+    -- The board spans the middle of the view: a quarter across from the
+    -- centre is on its right half (the Back face's right is world +X).
+    local x = 400 + 60
+    local down = { kind = "mousedown", button = "left", x = x, y = 300, clicks = 1 }
+    local up = { kind = "mouseup", button = "left", x = x, y = 300, clicks = 1 }
+    local consumed = {}
+    Gui.surfaceInput(ws, camera, { { kind = "mousemove", x = x, y = 300 }, down, up }, consumed)
+    check("a click on the face presses the button under it", clicked.right == 1 and clicked.left == nil,
+        tostring(clicked.right) .. " " .. tostring(clicked.left))
+    check("and the click is consumed", consumed[down] == true)
+    local missDown = { kind = "mousedown", button = "left", x = 5, y = 5, clicks = 1 }
+    consumed = {}
+    Gui.surfaceInput(ws, camera, { missDown, { kind = "mouseup", button = "left", x = 5, y = 5 } }, consumed)
+    check("a click off the board is not", consumed[missDown] == nil and clicked.right == 1)
+    local taken = { [down] = true }
+    Gui.surfaceInput(ws, camera, { down, up }, taken)
+    check("a click the screen GUI took does not reach it", clicked.right == 1)
+    surface.Face = "Front"
+    Gui.surfaceInput(ws, camera, { down, up }, {})
+    check("only the face it is on is clickable", clicked.right == 1)
+end
+
+print("Content")
+do
+    local Content = require("@pkg/janis/khione/engine/content")
+    check("a path is itself", Content.resolve("images/a.png") == "images/a.png")
+    check("an empty string is nothing", Content.resolve("") == nil)
+    check("an unregistered asset is nothing", Content.resolve("rbxassetid://424242") == nil)
+    Content.register(424242, "fixtures/rbx/LICENSE-rbx-test-files.txt")
+    check("a registered asset resolves", Content.resolve("rbxassetid://424242") == "fixtures/rbx/LICENSE-rbx-test-files.txt")
+    check("so does the old URL form", Content.resolve("http://www.roblox.com/asset/?id=424242") == "fixtures/rbx/LICENSE-rbx-test-files.txt")
+    check("web images are not fetched", Content.resolve("https://example.com/a.png") == nil)
+    Content.setRobloxContent("fixtures")
+    check("rbxasset:// is under the content folder", Content.resolve("rbxasset://rbx/car.rbxmx") == "fixtures/rbx/car.rbxmx")
+    check("and nothing when the file is not there", Content.resolve("rbxasset://textures/none.png") == nil)
+    Content.setRobloxContent(nil)
+    check("bytes reads the file", Content.bytes("fixtures/rbx/car.rbxmx") != nil)
+    check("a missing image is nil, not an error", Content.image("rbxassetid://1") == nil)
+end
+
 print("Rendering")
 local layer = Instance.new("ScreenGui", { Parent = hud })
 local box = Instance.new("Frame", {

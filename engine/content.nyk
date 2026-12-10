@@ -1,0 +1,173 @@
+--!importall
+-- Where the files that properties name are: images for decals, textures
+-- and the GUI, meshes for MeshParts.
+--
+--     Content.register(1234567, "assets/brick.png")   -- rbxassetid://1234567
+--     Content.setRobloxContent("C:/Roblox/content")   -- rbxasset://textures/...
+--     Content.setAssetFolder("assets")                -- assets/<id>.png and the rest
+--
+-- Roblox names its assets three ways, and Khione resolves all three to a
+-- file on this machine, since there is no Roblox server to fetch from:
+--
+--   "rbxasset://textures/face.png"   a file in the Roblox client's content
+--                                    folder: found under the folder given
+--                                    to setRobloxContent, or the
+--                                    KHIONE_ROBLOX_CONTENT environment
+--                                    variable
+--   "rbxassetid://1234567" and       an uploaded asset: whatever was
+--   "http://www.roblox.com/asset/?id=1234567"
+--                                    registered for the id, else a file
+--                                    named after the id in the asset
+--                                    folder (any extension)
+--   anything else                    a path, used as it is
+--
+-- What cannot be found is reported once and then treated as blank, so an
+-- imported place with a hundred missing textures prints a hundred lines,
+-- not six thousand a second.
+
+local ui = require("@pkg/nyk/ui")
+local fs = require("@neyuki/fs")
+
+local Content = {}
+
+local registered = {}
+local robloxContent = nil
+local assetFolder = nil
+local images = {}
+local buffers = {}
+local warned = {}
+
+local EXTENSIONS = { "", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".mesh", ".rbxm", ".rbxmx" }
+
+local function env(name: string): string?
+    local ok, value = pcall(function() return os.getenv(name) end)
+    if ok then return value end
+    return nil
+end
+
+local function exists(path: string): boolean
+    local ok, result = pcall(function() return fs.exists(path) end)
+    return ok and result == true
+end
+
+-- The asset id a content string names, or nil.
+function Content.assetId(source: string): string?
+    local id = string.match(source, "^rbxassetid://(%d+)")
+        or string.match(source, "[?&][iI][dD]=(%d+)")
+        or string.match(source, "^rbxthumb://.-id=(%d+)")
+    return id
+end
+
+function Content.register(id: any, path: string)
+    registered[tostring(id)] = path
+    -- A new mapping may make a failed name load now.
+    images = {}
+    buffers = {}
+    warned = {}
+end
+
+function Content.setRobloxContent(folder: string?)
+    robloxContent = folder
+    images, buffers, warned = {}, {}, {}
+end
+
+function Content.setAssetFolder(folder: string?)
+    assetFolder = folder
+    images, buffers, warned = {}, {}, {}
+end
+
+-- The file a content string names, or nil when it names nothing that is
+-- here.
+function Content.resolve(source: string): string?
+    if source == "" then return nil end
+    local rest = string.match(source, "^rbxasset://(.+)$")
+    if rest != nil then
+        local folder = robloxContent ?? env("KHIONE_ROBLOX_CONTENT")
+        if folder == nil then return nil end
+        local path = folder .. "/" .. rest
+        if exists(path) then return path end
+        return nil
+    end
+    local id = Content.assetId(source)
+    if id != nil then
+        if registered[id] != nil then return registered[id] end
+        local folder = assetFolder ?? env("KHIONE_ASSETS")
+        if folder == nil then return nil end
+        for _, extension in EXTENSIONS do
+            local path = folder .. "/" .. id .. extension
+            if exists(path) then return path end
+        end
+        return nil
+    end
+    if string.find(source, "^https?://") then return nil end
+    return source
+end
+
+local function warn(source: string, why: string)
+    if warned[source] then return end
+    warned[source] = true
+    print("khione: " .. why)
+end
+
+-- Whether a missing file is worth a message: a Roblox asset that was never
+-- made available is expected in an imported place, a path is a mistake.
+local function isRoblox(source: string): boolean
+    return string.find(source, "^rbxasset") != nil or Content.assetId(source) != nil
+        or string.find(source, "^https?://") != nil
+end
+
+-- An Image for a content string (or the Image or Canvas itself), cached,
+-- or nil.
+function Content.image(source: any): any?
+    if type(source) != "string" then return source end
+    if source == "" then return nil end
+    local cached = images[source]
+    if cached == false then return nil end
+    if cached != nil then return cached end
+    local path = Content.resolve(source)
+    if path == nil then
+        images[source] = false
+        return nil
+    end
+    local ok, image = pcall(ui.loadImage, path)
+    if not ok then
+        if not isRoblox(source) or path != source then
+            warn(source, "could not load image \"" .. path .. "\": " .. tostring(image))
+        end
+        images[source] = false
+        return nil
+    end
+    images[source] = image
+    return image
+end
+
+-- The bytes of a content string's file, cached, or nil.
+function Content.bytes(source: string): any?
+    if source == "" then return nil end
+    local cached = buffers[source]
+    if cached == false then return nil end
+    if cached != nil then return cached end
+    local path = Content.resolve(source)
+    if path == nil then
+        buffers[source] = false
+        return nil
+    end
+    local ok, data = pcall(fs.readBuffer, path)
+    if not ok then
+        warn(source, "could not read \"" .. path .. "\": " .. tostring(data))
+        buffers[source] = false
+        return nil
+    end
+    buffers[source] = data
+    return data
+end
+
+-- Lets go of cached images, for when files changed on disk.
+function Content.clear()
+    for _, image in images do
+        if image != false then pcall(function() image:close() end) end
+    end
+    images, buffers, warned = {}, {}, {}
+end
+
+return table.freeze(Content)

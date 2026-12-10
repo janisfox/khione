@@ -290,11 +290,24 @@ Instance.defineClass({
     super = "Instance",
     properties = { Face = { default = "Front", check = FACE } }
 })
+-- A path, a Roblox content id (engine/content.nyk), or an @nyk/ui Image
+-- or Canvas already in memory.
+local function checkImage(value: any, where: string)
+    if type(value) == "string" then return value end
+    local ok, width = pcall(function() return value.width end)
+    if not ok or type(width) != "number" then
+        error(where .. " expects a path, \"\", or an Image or Canvas, got " .. type(value))
+    end
+    return value
+end
+
+-- An image on one face of its part: drawn over the face, stretched to it.
+-- A Texture repeats every StudsPerTileU x StudsPerTileV studs instead.
 Instance.defineClass({
     name = "Decal",
     super = "FaceInstance",
     properties = {
-        Texture = { default = "", check = checks.string },
+        Texture = { default = "", check = checkImage },
         Color3 = { default = Color3.white, check = checks.Color3 },
         Transparency = { default = 0, check = checks.range(0, 1) },
         ZIndex = { default = 1, check = checks.number }

@@ -56,8 +56,17 @@ local Matrix4 = require("@pkg/janis/khione/engine/matrix4")
 local Shapes = require("@pkg/janis/khione/engine/shapes")
 local Materials = require("@pkg/janis/khione/engine/materials")
 local Shaders = require("@pkg/janis/khione/engine/shaders")
+local Content = require("@pkg/janis/khione/engine/content")
+local Instance = require("@pkg/janis/khione/engine/instance")
+
+-- Loaded on first use: the GUI modules are only needed once a SurfaceGui
+-- turns up, and they need @janis/frost.
+local Gui = nil
+local GuiRenderer = nil
 
 local Renderer = {}
+
+local Color3White = { R = 1, G = 1, B = 1 }
 
 local MAX_INSTANCES = 512
 local INSTANCE_STRIDE = 112
@@ -84,6 +93,29 @@ local FACE_DIRECTIONS = {
     Front = { 0, 0, -1 }, Back = { 0, 0, 1 }, Top = { 0, 1, 0 },
     Bottom = { 0, -1, 0 }, Right = { 1, 0, 0 }, Left = { -1, 0, 0 }
 }
+
+local QUAD_STRIDE = 112
+-- A SurfaceGui's canvas is at most this many pixels on a side.
+local MAX_SURFACE_PIXELS = 1024
+
+-- A unit quad in the XY plane facing +Z: position, then uv with v down.
+local function buildQuad()
+    local vertices = buffer.create(4 * 20)
+    local corners = { { -0.5, -0.5, 0, 1 }, { 0.5, -0.5, 1, 1 }, { 0.5, 0.5, 1, 0 }, { -0.5, 0.5, 0, 0 } }
+    for i = 1, 4 do
+        local c = corners[i]
+        local o = (i - 1) * 20
+        buffer.writef32(vertices, o, c[1])
+        buffer.writef32(vertices, o + 4, c[2])
+        buffer.writef32(vertices, o + 8, 0)
+        buffer.writef32(vertices, o + 12, c[3])
+        buffer.writef32(vertices, o + 16, c[4])
+    end
+    local indices = buffer.create(12)
+    local order = { 0, 1, 2, 0, 2, 3 }
+    for i = 1, 6 do buffer.writeu16(indices, (i - 1) * 2, order[i]) end
+    return vertices, indices
+end
 
 -- A triangle that covers the screen, for the sky.
 local function buildSkyTriangle()
@@ -122,6 +154,15 @@ function Renderer.new(window: {any})
     local skyPipeline = device:pipeline({
         shader = skyShader, vertex = { "vec3" }, depth = true, cull = "none"
     })
+    local decalShader = device:shader(Shaders.DECAL)
+    local decalPipeline = device:pipeline({
+        shader = decalShader, vertex = { "vec3", "vec2" }, depth = true, cull = "back", blend = "alpha"
+    })
+    -- SurfaceGui.AlwaysOnTop: drawn without the depth test.
+    local onTopPipeline = device:pipeline({
+        shader = decalShader, vertex = { "vec3", "vec2" }, depth = false, cull = "back", blend = "alpha"
+    })
+    local quadVertices, quadIndices = buildQuad()
 
     local meshes = {}
     for _, kind in SHAPE_ORDER do
@@ -143,6 +184,22 @@ function Renderer.new(window: {any})
         skyShader = skyShader,
         meshes = meshes,
         skyMesh = device:buffer(buildSkyTriangle(), "vertex"),
+        decalShader = decalShader,
+        decalPipeline = decalPipeline,
+        onTopPipeline = onTopPipeline,
+        quadVertices = device:buffer(quadVertices, "vertex"),
+        quadIndices = device:buffer(quadIndices, "index"),
+        clampSampler = device:sampler({ wrap = "clamp" }),
+        repeatSampler = device:sampler({ wrap = "repeat" }),
+        -- One uniform buffer per decal drawn, grown on demand, as batches.
+        quadBuffers = {},
+        quadBytes = buffer.create(QUAD_STRIDE),
+        -- Image -> Texture, and SurfaceGui -> its canvas and texture.
+        textures = setmetatable({}, { __mode = "k" }),
+        surfaces = setmetatable({}, { __mode = "k" }),
+        -- Where SurfaceGuis outside the Workspace are looked for: the
+        -- PlayerGui, set by main.nyk.
+        guiRoot = nil,
 
         sceneBuffer = device:buffer(SCENE_BYTES, "uniform"),
         lightBuffer = device:buffer(MAX_LIGHTS * LIGHT_STRIDE, "uniform"),
@@ -175,6 +232,7 @@ function Renderer.new(window: {any})
             culled = 0,
             casters = 0,
             lights = 0,
+            decals = 0,
             batches = 0,
             drawCalls = 0,
             presented = false
@@ -264,6 +322,7 @@ function methods.collect(self, root: {any}, planes: {number}, eye: any)
     local casters = {}
     local lights = {}
     local meshOf = {}
+    local decals = {}
     local culled = 0
     local ex, ey, ez = eye.X, eye.Y, eye.Z
 
@@ -308,6 +367,17 @@ function methods.collect(self, root: {any}, planes: {number}, eye: any)
                 end
             elseif child._class.name == "SpecialMesh" and node._class.ancestry.BasePart then
                 meshOf[node] = child
+            elseif ancestry.FaceInstance and node._class.ancestry.BasePart then
+                if props.Transparency < 1 then
+                    table.insert(decals, { item = child, part = node, kind = child._class.name })
+                end
+            elseif child._class.name == "SurfaceGui" then
+                local part = props.Adornee ?? node
+                if props.Enabled and part._class.ancestry.BasePart then
+                    table.insert(decals, { item = child, part = part, kind = "SurfaceGui" })
+                end
+                -- Its contents are GUI, not world.
+                continue
             end
 
             walk(child)
@@ -336,6 +406,26 @@ function methods.collect(self, root: {any}, planes: {number}, eye: any)
         end
     end
 
+    -- SurfaceGuis kept in the PlayerGui, shown on their Adornee.
+    local guiRoot = self.guiRoot
+    if guiRoot != nil then
+        local function find(node)
+            for _, child in node._children do
+                if child._class.name == "SurfaceGui" then
+                    local p = child._props
+                    local part = p.Adornee
+                    if p.Enabled and part != nil and part._class.ancestry.BasePart and part:IsDescendantOf(root) then
+                        table.insert(decals, { item = child, part = part, kind = "SurfaceGui" })
+                    end
+                elseif not child._class.ancestry.GuiObject then
+                    find(child)
+                end
+            end
+        end
+        find(guiRoot)
+    end
+
+    self.decals = decals
     self.meshOf = meshOf
     self.culled = culled
     return casters, lights
@@ -629,6 +719,157 @@ function methods.writeScene(self, viewProjection: {number}, camera: {any}, light
     return sky != nil
 end
 
+-- The GPU copy of an image, made once.
+function methods.texture(self, image: any): any
+    local texture = self.textures[image]
+    if texture == nil then
+        texture = self.device:texture(image)
+        self.textures[image] = texture
+    end
+    return texture
+end
+
+-- A SurfaceGui's texture, redrawn when any GUI object changed since it was
+-- last drawn (Instance.guiVersion) or the face changed size.
+function methods.surfaceTexture(self, gui: any, faceW: number, faceH: number): any?
+    if Gui == nil then
+        Gui = require("@pkg/janis/khione/engine/gui")
+        GuiRenderer = require("@pkg/janis/khione/engine/guirenderer")
+    end
+    local w, h = Gui.surfaceSize(gui, faceW, faceH)
+    -- Too big a canvas is drawn smaller and stretched: the face shows it
+    -- at a few hundred pixels at most anyway.
+    local shrink = math.min(1, MAX_SURFACE_PIXELS / math.max(w, h))
+    local pw, ph = math.max(math.floor(w * shrink + 0.5), 1), math.max(math.floor(h * shrink + 0.5), 1)
+    local surface = self.surfaces[gui]
+    local version = Instance.guiVersion()
+    if surface != nil and (surface.pw != pw or surface.ph != ph) then
+        surface.texture:close()
+        surface.canvas:close()
+        surface = nil
+    end
+    if surface == nil then
+        local ui = require("@pkg/nyk/ui")
+        local canvas = ui.canvas(pw, ph)
+        surface = { canvas = canvas, pw = pw, ph = ph, version = -1, texture = nil }
+        self.surfaces[gui] = surface
+    end
+    if surface.version != version then
+        surface.version = version
+        local entries = Gui.layoutSurface(gui, w, h)
+        local canvas = surface.canvas
+        if shrink < 1 then
+            -- Laid out at full size, painted onto a smaller canvas.
+            local ui = require("@pkg/nyk/ui")
+            local full = ui.canvas(math.ceil(w), math.ceil(h))
+            GuiRenderer.paintCanvas(full, gui, entries)
+            canvas:clear()
+            canvas:drawImage(full, 0, 0, { width = pw, height = ph })
+            full:close()
+        else
+            GuiRenderer.paintCanvas(canvas, gui, entries)
+        end
+        if surface.texture == nil then
+            surface.texture = self.device:texture(canvas)
+        else
+            surface.texture:update(canvas)
+        end
+    end
+    return surface.texture
+end
+
+function methods.quadBuffer(self, index: number)
+    local existing = self.quadBuffers[index]
+    if existing != nil then return existing end
+    local created = self.device:buffer(QUAD_STRIDE, "uniform")
+    self.quadBuffers[index] = created
+    return created
+end
+
+-- Writes each visible decal's quad and returns the draws: texture, sampler,
+-- uniform buffer and pipeline, in ZIndex order.
+function methods.stageDecals(self, planes: {number}, casterIndexOf: {any}): {any}
+    local draws = {}
+    local decals = self.decals ?? {}
+    table.sort(decals, function(a, b)
+        local za = a.kind != "SurfaceGui" and a.item._props.ZIndex or 0
+        local zb = b.kind != "SurfaceGui" and b.item._props.ZIndex or 0
+        return za < zb
+    end)
+    local bytes = self.quadBytes
+    for _, decal in decals do
+        local part = decal.part
+        local pp = part._props
+        local cf = pp.CFrame
+        local size = pp.Size
+        local radius = 0.5 * size.Magnitude
+        if sphereVisible(planes, cf.X, cf.Y, cf.Z, radius) then
+            local props = decal.item._props
+            local centre, right, up, normal, w, h = Shapes.faceFrame(part, props.Face)
+            local texture, sampler = nil, self.clampSampler
+            local tint, opacity, lightInfluence = nil, 1, 1
+            local su, sv, ou, ov = 1, 1, 0, 0
+            local pipeline = self.decalPipeline
+            local lift = 0.01
+            if decal.kind == "SurfaceGui" then
+                texture = self:surfaceTexture(decal.item, w, h)
+                tint = Color3White
+                lightInfluence = props.LightInfluence
+                lift = 0.012
+                if props.AlwaysOnTop then pipeline = self.onTopPipeline end
+            else
+                local image = Content.image(props.Texture)
+                if image != nil then texture = self:texture(image) end
+                tint = props.Color3
+                opacity = 1 - props.Transparency
+                lift = 0.01 + 0.0005 * math.clamp(props.ZIndex, 0, 20)
+                if decal.kind == "Texture" then
+                    sampler = self.repeatSampler
+                    local tu = math.max(props.StudsPerTileU, 1e-3)
+                    local tv = math.max(props.StudsPerTileV, 1e-3)
+                    su, sv = w / tu, h / tv
+                    ou, ov = props.OffsetStudsU / tu, props.OffsetStudsV / tv
+                end
+            end
+            if texture != nil then
+                local p = centre + normal * lift
+                buffer.writef32(bytes, 0, right.X * w)
+                buffer.writef32(bytes, 4, right.Y * w)
+                buffer.writef32(bytes, 8, right.Z * w)
+                buffer.writef32(bytes, 12, 0)
+                buffer.writef32(bytes, 16, up.X * h)
+                buffer.writef32(bytes, 20, up.Y * h)
+                buffer.writef32(bytes, 24, up.Z * h)
+                buffer.writef32(bytes, 28, 0)
+                buffer.writef32(bytes, 32, normal.X)
+                buffer.writef32(bytes, 36, normal.Y)
+                buffer.writef32(bytes, 40, normal.Z)
+                buffer.writef32(bytes, 44, 0)
+                buffer.writef32(bytes, 48, p.X)
+                buffer.writef32(bytes, 52, p.Y)
+                buffer.writef32(bytes, 56, p.Z)
+                buffer.writef32(bytes, 60, 1)
+                buffer.writef32(bytes, 64, tint.R)
+                buffer.writef32(bytes, 68, tint.G)
+                buffer.writef32(bytes, 72, tint.B)
+                buffer.writef32(bytes, 76, opacity)
+                buffer.writef32(bytes, 80, su)
+                buffer.writef32(bytes, 84, sv)
+                buffer.writef32(bytes, 88, ou)
+                buffer.writef32(bytes, 92, ov)
+                buffer.writef32(bytes, 96, lightInfluence)
+                buffer.writef32(bytes, 100, casterIndexOf[part] ?? -1)
+                buffer.writef32(bytes, 104, 0)
+                buffer.writef32(bytes, 108, 0)
+                local target = self:quadBuffer(#draws + 1)
+                target:write(bytes)
+                table.insert(draws, { texture = texture, sampler = sampler, buffer = target, pipeline = pipeline })
+            end
+        end
+    end
+    return draws
+end
+
 -- Records and presents one frame. `read` also reads the pixels back, which
 -- is how a test checks what was drawn with no display involved; it waits
 -- for the GPU, so it is not for a draw loop.
@@ -668,7 +909,8 @@ function methods.render(self, workspace: {any}, lighting: {any}, camera: {any}, 
     local viewProjection = Matrix4.multiply(projection, Matrix4.view(props.CFrame))
     local eye = props.CFrame.Position
 
-    local casters, lights = self:collect(workspace, frustumPlanes(viewProjection), eye)
+    local planes = frustumPlanes(viewProjection)
+    local casters, lights = self:collect(workspace, planes, eye)
     local opaqueCount = 0
     for _, kind in SHAPE_ORDER do opaqueCount += self.opaque[kind].count end
     local blendedCount = self.blendedCount
@@ -745,6 +987,9 @@ function methods.render(self, workspace: {any}, lighting: {any}, camera: {any}, 
         runStart = runEnd + 1
     end
 
+    local decalDraws = self:stageDecals(planes, casterIndexOf)
+    stats.decals = #decalDraws
+
     local sky = lighting._props.SkyColor
     local frame = self.device:frame({ clear = sky:ToHex() })
 
@@ -755,9 +1000,33 @@ function methods.render(self, workspace: {any}, lighting: {any}, camera: {any}, 
         frame:draw(3)
     end
 
+    local function drawDecals()
+        for _, draw in decalDraws do
+            frame:pipeline(draw.pipeline)
+            frame:bind(0, self.sceneBuffer)
+            frame:bind(1, draw.buffer)
+            frame:bind(2, self.lightBuffer)
+            frame:bind(3, self.casterBuffer)
+            frame:bind(4, draw.texture)
+            frame:bind(5, draw.sampler)
+            frame:vertices(self.quadVertices)
+            frame:indices(self.quadIndices, "u16")
+            frame:draw(6)
+            stats.drawCalls += 1
+        end
+    end
+
+    -- Decals go on after the opaque parts and before the transparent
+    -- ones, which may be in front of them.
+    local decalsDrawn = false
     local activePipeline = nil
     for i = 1, #batches do
         local batch = batches[i]
+        if batch.pipeline == self.blendPipeline and not decalsDrawn then
+            decalsDrawn = true
+            drawDecals()
+            activePipeline = nil
+        end
         -- Switching pipelines clears the bindings, so they are bound again
         -- after a switch, and only after a switch.
         if batch.pipeline != activePipeline then
@@ -773,6 +1042,8 @@ function methods.render(self, workspace: {any}, lighting: {any}, camera: {any}, 
         frame:draw(batch.mesh.count, batch.count)
         stats.drawCalls += 1
     end
+
+    if not decalsDrawn then drawDecals() end
 
     if overlay != nil then
         overlay:render(frame)
@@ -801,6 +1072,20 @@ function methods.close(self)
         mesh.indices:close()
     end
     self.skyMesh:close()
+    for _, b in self.quadBuffers do b:close() end
+    self.quadBuffers = {}
+    self.quadVertices:close()
+    self.quadIndices:close()
+    for _, texture in self.textures do texture:close() end
+    for _, surface in self.surfaces do
+        if surface.texture != nil then surface.texture:close() end
+        surface.canvas:close()
+    end
+    self.clampSampler:close()
+    self.repeatSampler:close()
+    self.decalPipeline:close()
+    self.onTopPipeline:close()
+    self.decalShader:close()
     self.opaquePipeline:close()
     self.blendPipeline:close()
     self.skyPipeline:close()

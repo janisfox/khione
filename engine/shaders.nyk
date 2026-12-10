@@ -179,22 +179,7 @@ fn applyFog(color: vec3<f32>, distance: f32, dir: vec3<f32>) -> vec3<f32> {
 }
 ]]
 
-Shaders.WORLD = COMMON .. [[
-struct Instance {
-    model: mat4x4<f32>,
-    color: vec4<f32>,
-    // xyz: 1 / scale^2 per axis, which turns model columns into normal
-    // matrix columns. w: specular strength, negative meaning unlit.
-    params: vec4<f32>,
-    // x: this part's caster index (-1 if none), y: surface pattern,
-    // z: Reflectance, w: unused.
-    extra: vec4<f32>,
-}
-
-struct Batch {
-    items: array<Instance, 512>,
-}
-
+local LIT = [[
 struct Light {
     position: vec4<f32>,   // w: range
     color: vec4<f32>,      // w: brightness
@@ -218,46 +203,8 @@ struct Casters {
     items: array<Caster, 256>,
 }
 
-@group(0) @binding(1) var<uniform> batch: Batch;
 @group(0) @binding(2) var<uniform> lights: Lights;
 @group(0) @binding(3) var<uniform> casters: Casters;
-
-struct VertexOut {
-    @builtin(position) clip: vec4<f32>,
-    @location(0) worldPosition: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) color: vec4<f32>,
-    @location(3) params: vec4<f32>,
-    @location(4) extra: vec4<f32>,
-    @location(5) localPosition: vec3<f32>,
-    @location(6) localNormal: vec3<f32>,
-}
-
-@vertex
-fn vertex(
-    @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @builtin(instance_index) index: u32
-) -> VertexOut {
-    let item = batch.items[index];
-    let world = item.model * vec4<f32>(position, 1.0);
-
-    var out: VertexOut;
-    out.clip = scene.viewProjection * world;
-    out.worldPosition = world.xyz;
-    out.normal =
-        item.model[0].xyz * (normal.x * item.params.x) +
-        item.model[1].xyz * (normal.y * item.params.y) +
-        item.model[2].xyz * (normal.z * item.params.z);
-    out.color = item.color;
-    out.params = item.params;
-    out.extra = item.extra;
-    // In studs along the part's own axes, for surface patterns that stay
-    // put on the part as it moves.
-    out.localPosition = position * inverseSqrt(max(item.params.xyz, vec3<f32>(1e-8)));
-    out.localNormal = normal;
-    return out;
-}
 
 // The interval of t for which o + t d lies inside the shape (in its
 // -1..1 local space); empty when x > y.
@@ -349,6 +296,147 @@ fn transmission(p: vec3<f32>, dir: vec3<f32>, maxT: f32, skipA: i32, skipB: i32)
     return light;
 }
 
+// The lit colour of a surface point: ambient and hemisphere light, the
+// sun and moon with their shadows, the point, spot and surface lights, and
+// Reflectance mirroring the sky. Linear, before fog.
+fn shade(albedo: vec3<f32>, normal: vec3<f32>, worldPosition: vec3<f32>, v: vec3<f32>,
+         shine: f32, self_: i32, alpha: f32, reflectance: f32) -> vec3<f32> {
+    // Interpolation shortens normals; and a face seen from behind (a part
+    // the camera is inside) is lit as the side the camera sees.
+    var n = normalize(normal);
+    if (dot(n, v) < 0.0 && alpha < 1.0) { n = -n; }
+
+    let origin = worldPosition + n * 0.01;
+    let shadowsOn = scene.ambient.w > 0.5;
+
+    // Sky and ground bounce.
+    let hemisphere = 0.5 + 0.5 * n.y;
+    var light = srgbToLinear(scene.ambient.rgb) + srgbToLinear(scene.outdoorAmbient.rgb) * hemisphere;
+    var specular = vec3<f32>(0.0);
+
+    // The sun, faded out as it sets; the moon takes over at night.
+    let sunUp = clamp(scene.toSun.w, 0.0, 1.0);
+    if (sunUp > 0.0) {
+        let l = scene.toSun.xyz;
+        let facing = dot(n, l);
+        let sun = srgbToLinear(scene.sunColor.rgb) * scene.sunColor.w * sunUp;
+        if (facing > 0.0) {
+            var visible = 1.0;
+            if (shadowsOn) { visible = transmission(origin, l, 100000.0, self_, -1); }
+            light += sun * facing * visible;
+            let h = normalize(l + v);
+            specular += sun * pow(max(dot(n, h), 0.0), 16.0 + shine * 112.0) * shine * visible;
+            light += srgbToLinear(scene.colorShiftTop.rgb) * facing * visible;
+        } else {
+            light += srgbToLinear(scene.colorShiftBottom.rgb) * -facing;
+        }
+    }
+    let moon = scene.toMoon.w;
+    if (moon > 0.0) {
+        let facing = dot(n, scene.toMoon.xyz);
+        if (facing > 0.0) {
+            var visible = 1.0;
+            if (shadowsOn) { visible = transmission(origin, scene.toMoon.xyz, 100000.0, self_, -1); }
+            light += vec3<f32>(0.55, 0.62, 0.85) * moon * facing * visible;
+        }
+    }
+
+    // PointLights, SpotLights and SurfaceLights.
+    let lightCount = i32(scene.colorShiftTop.w);
+    for (var i = 0; i < lightCount; i += 1) {
+        let L = lights.items[i];
+        let toLight = L.position.xyz - worldPosition;
+        let d = length(toLight);
+        let range = L.position.w;
+        if (d >= range || d < 1e-4) { continue; }
+        let l = toLight / d;
+        var strength = 1.0 - d / range;
+        strength *= strength;
+        if (L.direction.w > -1.5) {
+            let cosAngle = dot(-l, L.direction.xyz);
+            strength *= smoothstep(L.direction.w, min(L.direction.w + 0.08, 1.0), cosAngle);
+        }
+        let facing = dot(n, l);
+        if (facing <= 0.0 || strength <= 0.0) { continue; }
+        var visible = 1.0;
+        if (shadowsOn && L.extra.x > 0.5) {
+            visible = transmission(origin, l, d - 0.05, self_, i32(L.extra.y));
+        }
+        let c = srgbToLinear(L.color.rgb) * L.color.w * strength * visible;
+        light += c * facing;
+        let h = normalize(l + v);
+        specular += c * pow(max(dot(n, h), 0.0), 16.0 + shine * 112.0) * shine;
+    }
+
+    var color = albedo * light + specular;
+
+    // Reflectance mirrors the sky.
+    if (reflectance > 0.0) {
+        let r = reflect(-v, n);
+        var env = srgbToLinear(scene.ambient.rgb) + srgbToLinear(scene.outdoorAmbient.rgb);
+        if (scene.skyTop.w > 0.5) { env = skyColor(r, false); }
+        color = mix(color, env * (0.4 + 0.6 * albedo), reflectance);
+    }
+
+    return color;
+}
+]]
+
+Shaders.WORLD = COMMON .. LIT .. [[
+struct Instance {
+    model: mat4x4<f32>,
+    color: vec4<f32>,
+    // xyz: 1 / scale^2 per axis, which turns model columns into normal
+    // matrix columns. w: specular strength, negative meaning unlit.
+    params: vec4<f32>,
+    // x: this part's caster index (-1 if none), y: surface pattern,
+    // z: Reflectance, w: unused.
+    extra: vec4<f32>,
+}
+
+struct Batch {
+    items: array<Instance, 512>,
+}
+
+@group(0) @binding(1) var<uniform> batch: Batch;
+
+struct VertexOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) worldPosition: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) params: vec4<f32>,
+    @location(4) extra: vec4<f32>,
+    @location(5) localPosition: vec3<f32>,
+    @location(6) localNormal: vec3<f32>,
+}
+
+@vertex
+fn vertex(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @builtin(instance_index) index: u32
+) -> VertexOut {
+    let item = batch.items[index];
+    let world = item.model * vec4<f32>(position, 1.0);
+
+    var out: VertexOut;
+    out.clip = scene.viewProjection * world;
+    out.worldPosition = world.xyz;
+    out.normal =
+        item.model[0].xyz * (normal.x * item.params.x) +
+        item.model[1].xyz * (normal.y * item.params.y) +
+        item.model[2].xyz * (normal.z * item.params.z);
+    out.color = item.color;
+    out.params = item.params;
+    out.extra = item.extra;
+    // In studs along the part's own axes, for surface patterns that stay
+    // put on the part as it moves.
+    out.localPosition = position * inverseSqrt(max(item.params.xyz, vec3<f32>(1e-8)));
+    out.localNormal = normal;
+    return out;
+}
+
 // A multiplier on the albedo for each material's surface detail.
 fn pattern(kind: i32, lp: vec3<f32>, ln: vec3<f32>) -> f32 {
     if (kind == 0) { return 1.0; }
@@ -437,87 +525,58 @@ fn fragment(in: VertexOut) -> @location(0) vec4<f32> {
 
     albedo *= pattern(i32(in.extra.y), in.localPosition, in.localNormal);
 
-    // Interpolation shortens normals; and a face seen from behind (a part
-    // the camera is inside) is lit as the side the camera sees.
-    var n = normalize(in.normal);
-    if (dot(n, v) < 0.0 && alpha < 1.0) { n = -n; }
+    let color = shade(albedo, in.normal, in.worldPosition, v, shine, i32(in.extra.x), alpha, in.extra.z);
+    let fogged = applyFog(color * scene.grading.w, distance, -v);
+    return vec4<f32>(grade(linearToSrgb(fogged)) * alpha, alpha);
+}
+]]
 
-    let self_ = i32(in.extra.x);
-    let origin = in.worldPosition + n * 0.01;
-    let shadowsOn = scene.ambient.w > 0.5;
+-- DECAL draws one textured quad: a Decal, a Texture or a SurfaceGui's
+-- canvas, laid on a part's face and lit like the part.
+Shaders.DECAL = COMMON .. LIT .. [[
+struct Quad {
+    model: mat4x4<f32>,
+    tint: vec4<f32>,       // rgb multiplies the texture, a is the opacity
+    uv: vec4<f32>,         // xy: scale, zw: offset
+    info: vec4<f32>,       // x: how much light counts (0 = shown as is), y: own caster
+}
 
-    // Sky and ground bounce.
-    let hemisphere = 0.5 + 0.5 * n.y;
-    var light = srgbToLinear(scene.ambient.rgb) + srgbToLinear(scene.outdoorAmbient.rgb) * hemisphere;
-    var specular = vec3<f32>(0.0);
+@group(0) @binding(1) var<uniform> quad: Quad;
+@group(0) @binding(4) var image: texture_2d<f32>;
+@group(0) @binding(5) var imageSampler: sampler;
 
-    // The sun, faded out as it sets; the moon takes over at night.
-    let sunUp = clamp(scene.toSun.w, 0.0, 1.0);
-    if (sunUp > 0.0) {
-        let l = scene.toSun.xyz;
-        let facing = dot(n, l);
-        let sun = srgbToLinear(scene.sunColor.rgb) * scene.sunColor.w * sunUp;
-        if (facing > 0.0) {
-            var visible = 1.0;
-            if (shadowsOn) { visible = transmission(origin, l, 100000.0, self_, -1); }
-            light += sun * facing * visible;
-            let h = normalize(l + v);
-            specular += sun * pow(max(dot(n, h), 0.0), 16.0 + shine * 112.0) * shine * visible;
-            light += srgbToLinear(scene.colorShiftTop.rgb) * facing * visible;
-        } else {
-            light += srgbToLinear(scene.colorShiftBottom.rgb) * -facing;
-        }
-    }
-    let moon = scene.toMoon.w;
-    if (moon > 0.0) {
-        let facing = dot(n, scene.toMoon.xyz);
-        if (facing > 0.0) {
-            var visible = 1.0;
-            if (shadowsOn) { visible = transmission(origin, scene.toMoon.xyz, 100000.0, self_, -1); }
-            light += vec3<f32>(0.55, 0.62, 0.85) * moon * facing * visible;
-        }
-    }
+struct DecalOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) worldPosition: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+}
 
-    // PointLights, SpotLights and SurfaceLights.
-    let lightCount = i32(scene.colorShiftTop.w);
-    for (var i = 0; i < lightCount; i += 1) {
-        let L = lights.items[i];
-        let toLight = L.position.xyz - in.worldPosition;
-        let d = length(toLight);
-        let range = L.position.w;
-        if (d >= range || d < 1e-4) { continue; }
-        let l = toLight / d;
-        var strength = 1.0 - d / range;
-        strength *= strength;
-        if (L.direction.w > -1.5) {
-            let cosAngle = dot(-l, L.direction.xyz);
-            strength *= smoothstep(L.direction.w, min(L.direction.w + 0.08, 1.0), cosAngle);
-        }
-        let facing = dot(n, l);
-        if (facing <= 0.0 || strength <= 0.0) { continue; }
-        var visible = 1.0;
-        if (shadowsOn && L.extra.x > 0.5) {
-            visible = transmission(origin, l, d - 0.05, self_, i32(L.extra.y));
-        }
-        let c = srgbToLinear(L.color.rgb) * L.color.w * strength * visible;
-        light += c * facing;
-        let h = normalize(l + v);
-        specular += c * pow(max(dot(n, h), 0.0), 16.0 + shine * 112.0) * shine;
-    }
+@vertex
+fn vertex(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>) -> DecalOut {
+    let world = quad.model * vec4<f32>(position, 1.0);
+    var out: DecalOut;
+    out.clip = scene.viewProjection * world;
+    out.worldPosition = world.xyz;
+    out.uv = uv * quad.uv.xy + quad.uv.zw;
+    return out;
+}
 
-    var color = albedo * light + specular;
-
-    // Reflectance mirrors the sky.
-    let reflectance = in.extra.z;
-    if (reflectance > 0.0) {
-        let r = reflect(-v, n);
-        var env = srgbToLinear(scene.ambient.rgb) + srgbToLinear(scene.outdoorAmbient.rgb);
-        if (scene.skyTop.w > 0.5) { env = skyColor(r, false); }
-        color = mix(color, env * (0.4 + 0.6 * albedo), reflectance);
-    }
-
-    color = applyFog(color * scene.grading.w, distance, -v);
-    return vec4<f32>(grade(linearToSrgb(color)) * alpha, alpha);
+@fragment
+fn fragment(in: DecalOut) -> @location(0) vec4<f32> {
+    let texel = textureSample(image, imageSampler, in.uv);
+    let alpha = texel.a * quad.tint.a;
+    if (alpha <= 0.002) { discard; }
+    // Textures are premultiplied; light works on the straight colour.
+    let straight = texel.rgb / max(texel.a, 1e-4);
+    let albedo = srgbToLinear(straight * quad.tint.rgb);
+    let toEye = scene.cameraPosition.xyz - in.worldPosition;
+    let distance = length(toEye);
+    let v = toEye / max(distance, 1e-6);
+    let normal = normalize(quad.model[2].xyz);
+    let lit = shade(albedo, normal, in.worldPosition, v, 0.05, i32(quad.info.y), 1.0, 0.0);
+    let color = mix(albedo, lit, clamp(quad.info.x, 0.0, 1.0));
+    let fogged = applyFog(color * scene.grading.w, distance, -v);
+    return vec4<f32>(grade(linearToSrgb(fogged)) * alpha, alpha);
 }
 ]]
 

@@ -63,6 +63,7 @@ local Vector3 = require("@pkg/janis/khione/engine/vector3")
 local Color3 = require("@pkg/janis/khione/engine/color3")
 local UDims = require("@pkg/janis/khione/engine/udim")
 local Sequences = require("@pkg/janis/khione/engine/sequence")
+local Shapes = require("@pkg/janis/khione/engine/shapes")
 
 local UDim = UDims.UDim
 local UDim2 = UDims.UDim2
@@ -673,8 +674,9 @@ Instance.defineClass({
     }
 })
 
--- Interface on a part's face. Stored for compatibility and imports; not
--- drawn, since the GPU layer cannot render into a texture.
+-- Interface on a part's face: on its Adornee or the part it is in, drawn
+-- onto a canvas CanvasSize pixels big (or PixelsPerStud per stud) that is
+-- stretched over the face. LightInfluence 0 shows it at full brightness.
 Instance.defineClass({
     name = "SurfaceGui",
     super = "GuiBase2d",
@@ -1026,8 +1028,13 @@ end
 -- logical pixels and returns the draw list. Also kept on the PlayerGui,
 -- where Gui.input finds it. With a camera, BillboardGuis in `workspace`
 -- and the PlayerGui are laid out too, behind the ScreenGuis.
-function Gui.layout(playerGui: any, width: number, height: number, camera: any?, workspace: any?): {any}
-    local entries = {}
+-- SurfaceGuis laid out at least once, which are the ones that can be
+-- clicked.
+local surfaces = setmetatable({}, { __mode = "k" })
+
+-- The function that places one root (a ScreenGui, a BillboardGui or a
+-- SurfaceGui) and its subtree into `entries`.
+local function placer(entries: {any})
 
     local function place(node: any, px: number, py: number, pw: number, ph: number,
                          angle: number, tx: number, ty: number, clip: {number}?, screen: any,
@@ -1216,6 +1223,12 @@ function Gui.layout(playerGui: any, width: number, height: number, camera: any?,
         local slots = layoutSlots(mods.layout, root, w, h, 1)
         place(root, x, y, w, h, 0, 0, 0, clip, root, 1, 1, slots)
     end
+    return placeRoot
+end
+
+function Gui.layout(playerGui: any, width: number, height: number, camera: any?, workspace: any?): {any}
+    local entries = {}
+    local placeRoot = placer(entries)
 
     -- Billboards first, furthest first, so the nearest and then the HUD
     -- draw over them. The camera projects onto this window.
@@ -1254,6 +1267,92 @@ function Gui.layout(playerGui: any, width: number, height: number, camera: any?,
 
     rawset(playerGui, "_entries", entries)
     return entries
+end
+
+-- The size in pixels of a SurfaceGui's canvas on a face `faceW` x `faceH`
+-- studs: CanvasSize, or PixelsPerStud times the face.
+function Gui.surfaceSize(gui: any, faceW: number, faceH: number): (number, number)
+    local p = gui._props
+    if p.SizingMode == "PixelsPerStud" then
+        return math.max(faceW * p.PixelsPerStud, 1), math.max(faceH * p.PixelsPerStud, 1)
+    end
+    -- FixedSize: CanvasSize's width, and its height kept to the face's shape
+    -- would distort; Roblox stretches the canvas to the face, so do we.
+    return math.max(p.CanvasSize.X, 1), math.max(p.CanvasSize.Y, 1)
+end
+
+-- Lays out a SurfaceGui (or any root) alone, on a canvas of `width` x
+-- `height` pixels, for drawing onto a part's face.
+function Gui.layoutSurface(gui: any, width: number, height: number): {any}
+    local entries = {}
+    rawset(gui, "_absX", 0)
+    rawset(gui, "_absY", 0)
+    rawset(gui, "_absW", width)
+    rawset(gui, "_absH", height)
+    rawset(gui, "_absAngle", 0)
+    placer(entries)(gui, 0, 0, width, height, gui._props.ClipsDescendants and { 0, 0, width, height } or nil)
+    rawset(gui, "_entries", entries)
+    surfaces[gui] = true
+    return entries
+end
+
+-- The part a SurfaceGui is shown on.
+local function surfacePart(gui: any): any?
+    local part = gui._props.Adornee ?? gui._parent
+    if part != nil and part._class.ancestry.BasePart then return part end
+    return nil
+end
+
+-- Mouse events for SurfaceGuis: the mouse's ray is cast into the world, and
+-- where it meets the face a SurfaceGui is on, the event is handed to that
+-- SurfaceGui as if its canvas were a screen, so its buttons hover, press
+-- and click as on-screen ones do. Events the screen GUI took are skipped;
+-- events a SurfaceGui takes are added to `consumed`.
+function Gui.surfaceInput(workspace: any, camera: any, events: {any}, consumed: {any})
+    local live = {}
+    for gui, _ in surfaces do
+        if not gui._destroyed and gui._props.Enabled and gui._entries != nil then
+            local part = surfacePart(gui)
+            if part != nil and part:IsDescendantOf(workspace) then live[gui] = part end
+        end
+    end
+    if next(live) == nil then return end
+
+    for _, event in events do
+        local kind = event.kind
+        local isMouse = kind == "mousemove" or kind == "mousedown" or kind == "mouseup" or kind == "scroll"
+        if isMouse and not consumed[event] and event.x != nil then
+            local ok, ray = pcall(function() return camera:ViewportPointToRay(event.x, event.y) end)
+            local hitGui, hx, hy = nil, 0, 0
+            if ok and ray != nil then
+                local result = workspace:Raycast(ray.Origin, ray.Direction * 2048)
+                if result != nil then
+                    for gui, part in live do
+                        if part == result.Instance and Shapes.faceOf(part, result.Normal) == gui._props.Face then
+                            local centre, right, up, _, w, h = Shapes.faceFrame(part, gui._props.Face)
+                            local rel = result.Position - centre
+                            local u = rel:Dot(right) / w + 0.5
+                            local v = 0.5 - rel:Dot(up) / h
+                            hitGui, hx, hy = gui, u * gui._absW, v * gui._absH
+                            break
+                        end
+                    end
+                end
+            end
+            for gui, _ in live do
+                local copy = table.clone(event)
+                if gui == hitGui then
+                    copy.x, copy.y = hx, hy
+                else
+                    -- Elsewhere: lets go of hover, without clicking.
+                    if kind != "mousemove" and kind != "mouseup" then continue end
+                    copy.x, copy.y = -1e9, -1e9
+                end
+                local taken = Gui.input(gui, { copy })
+                if taken[copy] and gui == hitGui then consumed[event] = true end
+            end
+        end
+    end
 end
 
 -- Window point -> the entry's unrotated box, the inverse of its transform.

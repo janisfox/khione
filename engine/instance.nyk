@@ -160,6 +160,15 @@ function Instance.bumpStructure()
     structure.version += 1
 end
 
+-- Bumped by every write to a property of a GUI object or a UI modifier, so
+-- whatever caches a drawing of some GUI (a SurfaceGui's canvas) knows when
+-- it may be stale without watching every object's Changed.
+local gui = { version = 0 }
+
+function Instance.guiVersion(): number
+    return gui.version + structure.version
+end
+
 -- One metatable for every instance of every class: the class is a field on
 -- the instance, so __index and __newindex exist once and class lookup is a
 -- table hop.
@@ -274,6 +283,8 @@ mt.__newindex = function(self, key: string, value: any)
 
     self._props[key] = checked
     if spec.structural then structure.version += 1 end
+    local ancestry = class.ancestry
+    if ancestry.GuiBase2d or ancestry.UIComponent then gui.version += 1 end
     if class.valueChanged then
         -- Value objects report the new value, as Roblox's do.
         if key == "Value" then fire(self, "Changed", checked) end

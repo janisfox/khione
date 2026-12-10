@@ -214,6 +214,9 @@ step = function(game: {any}, events: {any}, dt: number, read: boolean?)
     -- The GUI sees the mouse first, as in Roblox: a click on a button is the
     -- button's, and UserInputService reports it as gameProcessedEvent.
     local consumed = Gui.input(game._playerGui, events)
+    -- Then SurfaceGuis, through the mouse's ray into the world.
+    local camera = game._workspace.CurrentCamera
+    if camera != nil then Gui.surfaceInput(game._workspace, camera, events, consumed) end
     input:Step(events, consumed)
     -- The default controls: WASD walks the LocalPlayer's character, the
     -- right mouse button and the wheel turn and zoom the follow camera.
@@ -351,6 +354,7 @@ function khione.new(options: Options?): {any}?
 
     if wantsGpu and (options.renderer ?? true) then
         game._renderer = Renderer.new(window)
+        game._renderer.guiRoot = game._playerGui
         if options.gui ?? true then
             game._guiRenderer = GuiRenderer.new(window)
         end

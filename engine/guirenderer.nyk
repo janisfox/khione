@@ -18,6 +18,7 @@ local frost = require("@pkg/janis/frost")
 
 local Gui = require("@pkg/janis/khione/engine/gui")
 local Color3 = require("@pkg/janis/khione/engine/color3")
+local Content = require("@pkg/janis/khione/engine/content")
 
 -- The caret blinks at this period, in seconds.
 local BLINK = 1.0
@@ -30,9 +31,6 @@ function GuiRenderer.new(window: any)
     return setmetatable({
         window = window,
         layer = frost.new(window),
-        -- path -> Image, or false once loading it has failed, so a missing
-        -- file is reported once rather than sixty times a second.
-        images = {},
         -- object -> { key, size }: the size TextScaled found, kept until
         -- the text or box changes, since finding it measures several times.
         scaled = setmetatable({}, { __mode = "k" }),
@@ -64,26 +62,10 @@ local STROKE = {
     { 0.7071, 0.7071 }, { -0.7071, 0.7071 }, { 0.7071, -0.7071 }, { -0.7071, -0.7071 }
 }
 
+-- Paths, Roblox content ids (engine/content.nyk) and Images or Canvases
+-- already in memory.
 function methods.image(self, source: any): any
-    if type(source) != "string" then return source end
-    if source == "" then return nil end
-    local cached = self.images[source]
-    if cached == false then return nil end
-    if cached != nil then return cached end
-    -- Roblox asset ids from an imported place: there is nowhere to fetch
-    -- them from, which is not worth a message per image.
-    if string.find(source, "^rbxasset") or string.find(source, "^https?://") then
-        self.images[source] = false
-        return nil
-    end
-    local ok, image = pcall(ui.loadImage, source)
-    if not ok then
-        print("khione: could not load image \"" .. source .. "\": " .. tostring(image))
-        self.images[source] = false
-        return nil
-    end
-    self.images[source] = image
-    return image
+    return Content.image(source)
 end
 
 -- The radius frost draws for a UICorner on a w x h box.
@@ -453,10 +435,124 @@ end
 
 function methods.close(self)
     self.layer:close()
-    for _, image in self.images do
-        if image != false then image:close() end
+end
+
+-- DRAWING ON A CANVAS ---------------------------------------------------------
+--
+-- A SurfaceGui is drawn onto an @nyk/ui canvas, which the 3D renderer then
+-- stretches over a part's face. A canvas has the same drawing calls frost
+-- has, near enough, so the same drawEntry paints both: this adapter takes
+-- frost's calls (anchors, "#rrggbbaa" colours) and makes canvas calls.
+-- What a canvas cannot do it skips: rotation, image tint and sub-rects.
+
+local canvasLayer = {}
+local canvasLayerMt = { __index = canvasLayer }
+
+local function anchorOf(anchor: any): (number, number)
+    if anchor == "center" then return 0.5, 0.5 end
+    if type(anchor) == "table" then return anchor[1] ?? 0, anchor[2] ?? 0 end
+    return 0, 0
+end
+
+function canvasLayer.rect(self, x: number, y: number, w: number, h: number, color: any, options: any?)
+    local ax, ay = anchorOf(options and options.anchor)
+    local radius = options and options.radius or 0
+    self.canvas:fillRect(x - ax * w, y - ay * h, w, h, color, radius > 0 and { radius = radius } or nil)
+end
+
+function canvasLayer.strokeRect(self, x: number, y: number, w: number, h: number, color: any, options: any?)
+    local ax, ay = anchorOf(options and options.anchor)
+    local width = options and options.width or 1
+    local radius = options and options.radius or 0
+    -- frost strokes inside the box; a canvas strokes on the line.
+    local inset = width / 2
+    self.canvas:strokeRect(x - ax * w + inset, y - ay * h + inset, w - width, h - width, color, {
+        width = width, radius = radius > 0 and math.max(radius - inset, 0) or nil
+    })
+end
+
+local function textOptions(options: any): any
+    return {
+        size = options.size, color = options.color, font = options.font,
+        lineHeight = options.lineHeight, maxWidth = options.maxWidth,
+        overflow = options.overflow, align = options.align
+    }
+end
+
+function canvasLayer.measure(self, s: string, options: any?): (number, number, number)
+    return ui.measureText(s, textOptions(options ?? {}))
+end
+
+function canvasLayer.text(self, x: number, y: number, s: string, options: any?): (number, number)
+    local opts = textOptions(options ?? {})
+    local ax, ay = anchorOf(options and options.anchor)
+    local w, h = ui.measureText(s, opts)
+    if opts.maxWidth != nil then
+        -- Aligned inside maxWidth, from the box's left edge.
+        return self.canvas:text(x - ax * opts.maxWidth, y - ay * h, s, opts)
     end
-    self.images = {}
+    return self.canvas:text(x - ax * w, y - ay * h, s, opts)
+end
+
+function canvasLayer.image(self, image: any, x: number, y: number, options: any?)
+    local o = options ?? {}
+    local w = o.width ?? image.width
+    local h = o.height ?? image.height
+    local ax, ay = anchorOf(o.anchor)
+    self.canvas:drawImage(image, x - ax * w, y - ay * h, {
+        width = w, height = h, opacity = o.opacity, fit = o.fit
+    })
+end
+
+function canvasLayer.panel(self, id: any, x: number, y: number, w: number, h: number, paint: any, options: any?)
+    local ax, ay = anchorOf(options and options.anchor)
+    local cw, ch = math.max(math.ceil(w), 1), math.max(math.ceil(h), 1)
+    local scratch = ui.canvas(cw, ch)
+    paint(scratch, w, h)
+    self.canvas:drawImage(scratch, x - ax * w, y - ay * h, { width = w, height = h })
+    scratch:close()
+end
+
+function canvasLayer.pushClip(self, x: number, y: number, w: number, h: number)
+    self.canvas:pushClip(x, y, w, h)
+end
+
+function canvasLayer.popClip(self) self.canvas:popClip() end
+function canvasLayer.pushOpacity(self, opacity: number) self.canvas:pushOpacity(opacity) end
+function canvasLayer.popOpacity(self) self.canvas:popOpacity() end
+
+-- Paints laid-out entries (Gui.layoutSurface) onto a canvas, cleared first.
+function GuiRenderer.paintCanvas(canvas: any, root: any, entries: {any})
+    local painter = setmetatable({
+        layer = setmetatable({ canvas = canvas }, canvasLayerMt),
+        scaled = setmetatable({}, { __mode = "k" }),
+        stats = { objects = #entries }
+    }, mt)
+    canvas:clear()
+    local hud = painter.layer
+    local clipped = nil
+    for i = 1, #entries do
+        local entry = entries[i]
+        if entry.clip != clipped then
+            if clipped != nil then hud:popClip() end
+            clipped = entry.clip
+            if clipped != nil then
+                hud:pushClip(clipped[1], clipped[2],
+                    math.max(clipped[3] - clipped[1], 0), math.max(clipped[4] - clipped[2], 0))
+            end
+        end
+        local opacity = entry.opacity ?? 1
+        if opacity < 1 then
+            if opacity > 0 then
+                hud:pushOpacity(opacity)
+                painter:drawEntry(root, entry)
+                hud:popOpacity()
+            end
+        else
+            painter:drawEntry(root, entry)
+        end
+    end
+    if clipped != nil then hud:popClip() end
 end
 
 return table.freeze(GuiRenderer)

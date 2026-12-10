@@ -21,6 +21,8 @@
 -- Hull coordinates are -1..1 times the part's half size; render meshes
 -- -0.5..0.5 times its full size, as the renderer's cube always was.
 
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+
 local Shapes = {}
 
 local KINDS = { "Block", "Ball", "Cylinder", "Wedge", "CornerWedge" }
@@ -601,6 +603,47 @@ function Shapes.mesh(kind: string): {any}
     local mesh = pack(positions, normals, indices)
     meshCache[kind] = mesh
     return mesh
+end
+
+-- A face of a part as the quad a decal is laid on: the directions of the
+-- image's right and up, and the face's outward normal, in the part's own
+-- space. Each is what a viewer facing that side sees upright and unmirrored.
+Shapes.FACE_FRAMES = {
+    Front = { right = { -1, 0, 0 }, up = { 0, 1, 0 }, normal = { 0, 0, -1 } },
+    Back = { right = { 1, 0, 0 }, up = { 0, 1, 0 }, normal = { 0, 0, 1 } },
+    Top = { right = { 1, 0, 0 }, up = { 0, 0, -1 }, normal = { 0, 1, 0 } },
+    Bottom = { right = { 1, 0, 0 }, up = { 0, 0, 1 }, normal = { 0, -1, 0 } },
+    Right = { right = { 0, 0, -1 }, up = { 0, 1, 0 }, normal = { 1, 0, 0 } },
+    Left = { right = { 0, 0, 1 }, up = { 0, 1, 0 }, normal = { -1, 0, 0 } }
+}
+
+-- The face a decal or SurfaceGui is on, in world space: its centre, its
+-- right and up directions, its normal and its size in studs.
+function Shapes.faceFrame(part: any, face: string)
+    local frame = Shapes.FACE_FRAMES[face] ?? Shapes.FACE_FRAMES.Front
+    local cf = part._props.CFrame
+    local size = part._props.Size
+    local function axis(v: {number})
+        return Vector3.new(
+            cf.R00 * v[1] + cf.R01 * v[2] + cf.R02 * v[3],
+            cf.R10 * v[1] + cf.R11 * v[2] + cf.R12 * v[3],
+            cf.R20 * v[1] + cf.R21 * v[2] + cf.R22 * v[3])
+    end
+    local function extent(v: {number}): number
+        return math.abs(v[1]) * size.X + math.abs(v[2]) * size.Y + math.abs(v[3]) * size.Z
+    end
+    local normal = axis(frame.normal)
+    local centre = cf.Position + normal * (extent(frame.normal) / 2)
+    return centre, axis(frame.right), axis(frame.up), normal, extent(frame.right), extent(frame.up)
+end
+
+-- Which face of a part a world-space normal points out of.
+function Shapes.faceOf(part: any, normal: any): string
+    local n = part._props.CFrame:VectorToObjectSpace(normal)
+    local ax, ay, az = math.abs(n.X), math.abs(n.Y), math.abs(n.Z)
+    if ax >= ay and ax >= az then return n.X > 0 and "Right" or "Left" end
+    if ay >= az then return n.Y > 0 and "Top" or "Bottom" end
+    return n.Z > 0 and "Back" or "Front"
 end
 
 return table.freeze(Shapes)
