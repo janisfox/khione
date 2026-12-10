@@ -59,6 +59,7 @@ local Shaders = require("@pkg/janis/khione/engine/shaders")
 local Content = require("@pkg/janis/khione/engine/content")
 local Meshes = require("@pkg/janis/khione/engine/meshes")
 local Csg = require("@pkg/janis/khione/engine/csg")
+local Particles = require("@pkg/janis/khione/engine/particles")
 local Instance = require("@pkg/janis/khione/engine/instance")
 local Physics = require("@pkg/janis/khione/engine/physics")
 local Voxels = require("@pkg/janis/khione/engine/voxels")
@@ -158,6 +159,10 @@ local FACE_DIRECTIONS = {
 local QUAD_STRIDE = 112
 local MAX_GLOWS = 256
 local GLOW_STRIDE = 32
+-- Particles: 256 to a draw, 48 bytes each, up to this many drawn.
+local PARTICLES_PER_DRAW = 256
+local PARTICLE_STRIDE = 48
+local MAX_PARTICLES = 4096
 -- A SurfaceGui's canvas is at most this many pixels on a side.
 local MAX_SURFACE_PIXELS = 1024
 
@@ -231,6 +236,11 @@ function Renderer.new(window: {any})
         shader = glowShader, vertex = { "vec3", "vec2" }, depth = false, cull = "none", blend = "alpha"
     })
 
+    local particleShader = device:shader(Shaders.PARTICLE)
+    local particlePipeline = device:pipeline({
+        shader = particleShader, vertex = { "vec3", "vec2" }, depth = true, cull = "none", blend = "alpha"
+    })
+
     local meshes = {}
     for _, kind in SHAPE_ORDER do
         local mesh = Shapes.mesh(kind)
@@ -256,6 +266,10 @@ function Renderer.new(window: {any})
         decalShader = decalShader,
         glowShader = glowShader,
         glowPipeline = glowPipeline,
+        particleShader = particleShader,
+        particlePipeline = particlePipeline,
+        particleBuffers = {},
+        particleBytes = buffer.create(PARTICLES_PER_DRAW * PARTICLE_STRIDE),
         glowBuffer = device:buffer(MAX_GLOWS * GLOW_STRIDE, "uniform"),
         glowBytes = buffer.create(MAX_GLOWS * GLOW_STRIDE),
         decalPipeline = decalPipeline,
@@ -1083,6 +1097,56 @@ local function glowVisible(workspace: any, eye: any, centre: any, owner: any): b
     return hit == nil or hit.Distance >= distance - 0.05
 end
 
+-- The particles to draw, written into one buffer per 256, farthest first.
+-- Returns { buffer, count } per draw.
+function methods.stageParticles(self, workspace: any, eye: any, planes: {number}): {any}
+    local live = Particles.collect(workspace)
+    if #live == 0 then return {} end
+    local ex, ey, ez = eye.X, eye.Y, eye.Z
+    local shown = {}
+    for _, q in live do
+        if sphereVisible(planes, q.x, q.y, q.z, q.size) then
+            local dx, dy, dz = q.x - ex, q.y - ey, q.z - ez
+            q.distance = dx * dx + dy * dy + dz * dz
+            table.insert(shown, q)
+        end
+    end
+    table.sort(shown, function(a, b) return a.distance > b.distance end)
+    local count = math.min(#shown, MAX_PARTICLES)
+    local draws = {}
+    local bytes = self.particleBytes
+    local first = 1
+    while first <= count do
+        local last = math.min(first + PARTICLES_PER_DRAW - 1, count)
+        local index = #draws + 1
+        local target = self.particleBuffers[index]
+        if target == nil then
+            target = self.device:buffer(PARTICLES_PER_DRAW * PARTICLE_STRIDE, "uniform")
+            self.particleBuffers[index] = target
+        end
+        for i = first, last do
+            local q = shown[i]
+            local o = (i - first) * PARTICLE_STRIDE
+            buffer.writef32(bytes, o, q.x)
+            buffer.writef32(bytes, o + 4, q.y)
+            buffer.writef32(bytes, o + 8, q.z)
+            buffer.writef32(bytes, o + 12, q.size)
+            buffer.writef32(bytes, o + 16, q.r)
+            buffer.writef32(bytes, o + 20, q.g)
+            buffer.writef32(bytes, o + 24, q.b)
+            buffer.writef32(bytes, o + 28, q.a)
+            buffer.writef32(bytes, o + 32, q.emission)
+            buffer.writef32(bytes, o + 36, q.sharpness)
+            buffer.writef32(bytes, o + 40, q.zOffset ?? 0)
+            buffer.writef32(bytes, o + 44, 0)
+        end
+        target:write(bytes)
+        table.insert(draws, { buffer = target, count = last - first + 1 })
+        first = last + 1
+    end
+    return draws
+end
+
 function methods.stageGlow(self, workspace: any, lighting: any, camera: any, viewProjection: {number},
                            lights: {any}): number
     local bloom = effect(lighting, camera, "BloomEffect")
@@ -1471,6 +1535,9 @@ function methods.render(self, workspace: {any}, lighting: {any}, camera: {any}, 
     stats.decals = #decalDraws
     local glowCount = self:stageGlow(workspace, lighting, camera, viewProjection, lights)
     stats.glows = glowCount
+    local particleDraws = self:stageParticles(workspace, eye, planes)
+    stats.particles = 0
+    for _, draw in particleDraws do stats.particles += draw.count end
 
     -- ViewportFrames, after the world so their batches follow its own.
     local viewportDraws = {}
@@ -1537,6 +1604,18 @@ function methods.render(self, workspace: {any}, lighting: {any}, camera: {any}, 
     end
 
     if not decalsDrawn then drawDecals() end
+
+    for i, draw in particleDraws do
+        if i == 1 then
+            frame:pipeline(self.particlePipeline)
+            frame:bind(0, self.sceneBuffer)
+            frame:vertices(self.quadVertices)
+            frame:indices(self.quadIndices, "u16")
+        end
+        frame:bind(1, draw.buffer)
+        frame:draw(6, draw.count)
+        stats.drawCalls += 1
+    end
 
     if glowCount > 0 then
         frame:pipeline(self.glowPipeline)
@@ -1613,6 +1692,9 @@ function methods.close(self)
     self.decalShader:close()
     self.glowBuffer:close()
     self.glowPipeline:close()
+    for _, b in self.particleBuffers do b:close() end
+    self.particlePipeline:close()
+    self.particleShader:close()
     self.glowShader:close()
     self.opaquePipeline:close()
     self.blendPipeline:close()

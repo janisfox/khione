@@ -982,6 +982,7 @@ Instance.defineClass({
 require("@pkg/janis/khione/engine/joints")
 require("@pkg/janis/khione/engine/environment")
 require("@pkg/janis/khione/engine/misc")
+require("@pkg/janis/khione/engine/particles")
 require("@pkg/janis/khione/engine/character")
 require("@pkg/janis/khione/engine/terrain")
 

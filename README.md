@@ -83,6 +83,7 @@ Each layer knows only about the ones below it.
 | `engine/tween.nyk` | `TweenService`, `TweenInfo`, `Debris`. |
 | `engine/misc.nyk` | Value objects, scripts, storage services, Bindable and Remote events, decals, sounds, effects. |
 | `engine/meshes.nyk` | Roblox `.mesh` (v1 to v5) and `.obj` files, for `MeshPart` and `SpecialMesh`. |
+| `engine/particles.nyk` | `ParticleEmitter`, `Fire`, `Smoke`, `Sparkles` and `Explosion`. |
 | `engine/csg.nyk` | Unions: Roblox's `MeshData` and `PhysicalConfigData`, and convex hulls. |
 | `engine/region3.nyk` | `Region3`. |
 | `engine/voxels.nyk`, `engine/terrain.nyk` | `Terrain`: Roblox's SmoothGrid voxels, the Fill/Read/Write API, meshing and collision. |
@@ -98,7 +99,7 @@ Each layer knows only about the ones below it.
 
 The tests are `engine/_test_*.nyk`, one suite per area (`math`,
 `transform`, `instance`, `render`, `gui`, `physics`, `rbx`, `character`,
-`mesh`, `terrain`, `luau`);
+`mesh`, `terrain`, `luau`, `particles`);
 `_test_all.nyk` runs each in its own process. All but `render` run without
 a window.
 
@@ -205,6 +206,19 @@ blocks it), `ChangeState`, `GetState` and `SetStateEnabled`; and the
 `Died` events. At zero health its joints break and, after
 `Players.RespawnTime`, a new character loads. Limbs swing as it walks; there
 is no animation playback.
+
+## Particles and explosions
+
+`ParticleEmitter`, `Fire`, `Smoke` and `Sparkles` emit from the part or
+`Attachment` they are in, each frame; a `ParticleEmitter`'s `Rate`,
+`Lifetime`, `Speed`, `SpreadAngle`, `EmissionDirection`, `Acceleration`,
+`Drag`, `Size`, `Color`, `Transparency`, `LightEmission`, `LockedToPart`
+and `TimeScale` apply, and `:Emit(n)` and `:Clear()` work. They are drawn
+as camera-facing soft discs, sorted, after the world. An `Explosion`
+parented into the Workspace goes off once: it throws unanchored parts in
+`BlastRadius` away by `BlastPressure`, breaks the joints within
+`DestroyJointRadiusPercent` of it (which kills a character), fires `Hit`
+for each part it reaches, and, if `Visible`, shows a fireball.
 
 ## Lighting and shadows
 
@@ -416,8 +430,10 @@ model's column *j* over `scale_j` squared. The shader reconstructs it.
   those parts draw as their box.
 - **Terrain** has no water waves, grass decoration, or `CopyRegion`, and
   raycasts do not stop at water.
-- **No sound or particles.** `Sound` and `ParticleEmitter` are kept as
-  data.
+- **No sound.** `Sound` is kept as data; Neyuki has no audio.
+- **Particles are soft discs.** `ParticleEmitter` textures are not drawn,
+  nor are `Beam`, `Trail`, `Highlight` or `SelectionBox`; particles are not
+  lit (`LightInfluence` is ignored).
 - **No animation playback.** A walking character swings its limbs
   procedurally; an `Animator` or `Animation` is kept but plays nothing.
 - **Some constraints are kept but not simulated**: `PrismaticConstraint`,

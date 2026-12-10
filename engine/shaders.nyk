@@ -647,6 +647,55 @@ fn fragment(in: GlowOut) -> @location(0) vec4<f32> {
 }
 ]]
 
+-- Particles: camera-facing discs, depth-tested, drawn nearest last.
+-- Premultiplied: LightEmission takes alpha away, so 1 adds the colour to
+-- what is behind and 0 covers it.
+Shaders.PARTICLE = COMMON .. [[
+struct Particle {
+    centre: vec4<f32>,     // xyz: world position, w: diameter in studs
+    color: vec4<f32>,      // rgb: colour, a: opacity
+    extra: vec4<f32>,      // x: light emission, y: edge sharpness, z: pull toward the camera
+}
+
+struct Particles {
+    items: array<Particle, 256>,
+}
+
+@group(0) @binding(1) var<uniform> particles: Particles;
+
+struct ParticleOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) offset: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) extra: vec4<f32>,
+}
+
+@vertex
+fn vertex(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
+          @builtin(instance_index) index: u32) -> ParticleOut {
+    let p = particles.items[index];
+    let toEye = normalize(scene.cameraPosition.xyz - p.centre.xyz);
+    let world = p.centre.xyz + toEye * p.extra.z
+        + (scene.cameraRight.xyz * position.x + scene.cameraUp.xyz * position.y) * p.centre.w;
+    var out: ParticleOut;
+    out.clip = scene.viewProjection * vec4<f32>(world, 1.0);
+    out.offset = position.xy * 2.0;
+    out.color = p.color;
+    out.extra = p.extra;
+    return out;
+}
+
+@fragment
+fn fragment(in: ParticleOut) -> @location(0) vec4<f32> {
+    if (clipped(in.clip)) { discard; }
+    let d2 = dot(in.offset, in.offset);
+    if (d2 >= 1.0) { discard; }
+    let a = in.color.a * pow(1.0 - d2, in.extra.y);
+    if (a < 0.004) { discard; }
+    return vec4<f32>(in.color.rgb * a, a * (1.0 - in.extra.x));
+}
+]]
+
 Shaders.SKY = COMMON .. [[
 struct SkyOut {
     @builtin(position) clip: vec4<f32>,

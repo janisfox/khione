@@ -1,0 +1,172 @@
+--!importall
+-- Checks for particles and explosions (engine/particles.nyk). Run with:
+--     neyuki run engine/_test_particles.nyk
+local khione = require("@pkg/janis/khione")
+local Particles = require("@pkg/janis/khione/engine/particles")
+local Physics = require("@pkg/janis/khione/engine/physics")
+
+local Instance = khione.Instance
+local Vector3 = khione.Vector3
+local Vector2 = khione.Vector2
+local CFrame = khione.CFrame
+local Color3 = khione.Color3
+
+local failures = 0
+local checks = 0
+
+function check(name: string, ok: boolean, detail: string?)
+    checks += 1
+    if ok then
+        print("  ok   " .. name)
+    else
+        failures += 1
+        print("  FAIL " .. name .. (detail != nil and ("  -> " .. detail) or ""))
+    end
+end
+
+local function frames(workspace: any, n: number)
+    for _ = 1, n do
+        Physics.step(workspace, 1 / 60)
+        Particles.step(workspace, 1 / 60)
+    end
+end
+
+print("ParticleEmitter")
+do
+    local game = Instance.new("DataModel")
+    local ws = game.Workspace
+    local part = Instance.new("Part", { Size = Vector3.new(2, 2, 2), CFrame = CFrame.new(0, 10, 0), Parent = ws })
+    local emitter = Instance.new("ParticleEmitter", {
+        Rate = 60, Lifetime = khione.NumberRange.new(1), Speed = khione.NumberRange.new(10),
+        Color = khione.ColorSequence.new(Color3.fromRGB(255, 0, 0), Color3.fromRGB(0, 0, 255)),
+        Size = khione.NumberSequence.new(2, 0), Parent = part
+    })
+    frames(ws, 30)
+    check("emits at its Rate", Particles.count(ws) >= 28 and Particles.count(ws) <= 31, tostring(Particles.count(ws)))
+    local live = Particles.collect(ws)
+    local above, inside = 0, 0
+    for _, q in live do
+        if q.y > 11 then above += 1 end
+        if math.abs(q.x) <= 1.01 and math.abs(q.z) <= 1.01 then inside += 1 end
+    end
+    check("toward its EmissionDirection, Top by default", above > #live / 2, tostring(above) .. "/" .. tostring(#live))
+    check("from inside its part", inside == #live)
+    frames(ws, 60)
+    check("particles die after their Lifetime", Particles.count(ws) <= 61, tostring(Particles.count(ws)))
+    local young, old = nil, nil
+    for _, q in Particles.collect(ws) do
+        if young == nil or q.size > young.size then young = q end
+        if old == nil or q.size < old.size then old = q end
+    end
+    check("Size follows its sequence", young.size > 1.5 and old.size < 0.5, tostring(young.size) .. " " .. tostring(old.size))
+    check("Color follows its sequence", young.r > 0.8 and young.b < 0.2 and old.b > 0.8, string.format("%.2f %.2f", young.r, old.b))
+    emitter.Enabled = false
+    frames(ws, 70)
+    check("a disabled emitter emits nothing", Particles.count(ws) == 0, tostring(Particles.count(ws)))
+    emitter:Emit(25)
+    check("Emit emits now, even disabled", Particles.count(ws) == 25)
+    emitter:Clear()
+    check("Clear removes them", Particles.count(ws) == 0)
+    emitter.EmissionDirection = "Bottom"
+    emitter.Acceleration = Vector3.new(0, 0, 0)
+    emitter:Emit(10)
+    frames(ws, 10)
+    local below = 0
+    for _, q in Particles.collect(ws) do if q.y < 10 then below += 1 end end
+    check("EmissionDirection Bottom emits down", below == 10, tostring(below))
+    emitter:Clear()
+
+    local attachment = Instance.new("Attachment", { Position = Vector3.new(0, 0, 5), Parent = part })
+    emitter.Parent = attachment
+    emitter:Emit(5)
+    local all = Particles.collect(ws)
+    check("in an Attachment, from the attachment", #all == 5 and math.abs(all[1].z - 5) < 1e-3)
+    check("a SpreadAngle is kept", (function()
+        emitter.SpreadAngle = Vector2.new(30, 30)
+        return emitter.SpreadAngle.X == 30
+    end)())
+end
+
+print("Fire, Smoke and Sparkles")
+do
+    local game = Instance.new("DataModel")
+    local ws = game.Workspace
+    for i, class in { "Fire", "Smoke", "Sparkles" } do
+        local part = Instance.new("Part", { CFrame = CFrame.new(i * 10, 0, 0), Parent = ws })
+        Instance.new(class, { Parent = part })
+    end
+    frames(ws, 60)
+    local byX = { 0, 0, 0 }
+    local risen = 0
+    for _, q in Particles.collect(ws) do
+        local i = math.floor(q.x / 10 + 0.5)
+        if byX[i] != nil then byX[i] += 1 end
+        if q.y > 0.5 then risen += 1 end
+    end
+    check("Fire burns", byX[1] > 10, tostring(byX[1]))
+    check("Smoke smokes", byX[2] > 5, tostring(byX[2]))
+    check("Sparkles sparkle", byX[3] > 5, tostring(byX[3]))
+    check("fire and smoke rise", risen > (byX[1] + byX[2]) / 2)
+end
+
+print("Explosion")
+do
+    local game = Instance.new("DataModel")
+    local ws = game.Workspace
+    Instance.new("Part", { Size = Vector3.new(100, 1, 100), CFrame = CFrame.new(0, -0.5, 0), Parent = ws })
+    local near = Instance.new("Part", { Anchored = false, Size = Vector3.new(2, 2, 2), CFrame = CFrame.new(3, 1, 0), Parent = ws })
+    local far = Instance.new("Part", { Anchored = false, Size = Vector3.new(2, 2, 2), CFrame = CFrame.new(30, 1, 0), Parent = ws })
+    local a = Instance.new("Part", { Anchored = true, Size = Vector3.new(1, 1, 1), CFrame = CFrame.new(-3, 4, 0), Parent = ws })
+    local b = Instance.new("Part", { Anchored = false, Size = Vector3.new(1, 1, 1), CFrame = CFrame.new(-3, 3, 0), Parent = ws })
+    local weld = Instance.new("WeldConstraint", { Part0 = a, Part1 = b, Parent = a })
+    frames(ws, 10)
+    local hits = {}
+    local explosion = Instance.new("Explosion", { Position = Vector3.new(0, 1, 0), BlastRadius = 6 })
+    explosion.Hit:Connect(function(part, distance) hits[part] = distance end)
+    explosion.Parent = ws
+    frames(ws, 1)
+    check("Hit fires for parts in reach", hits[near] != nil and hits[far] == nil)
+    check("with their distance", hits[near] != nil and math.abs(hits[near] - 3) < 0.1, tostring(hits[near]))
+    check("unanchored parts are thrown away from it", near.AssemblyLinearVelocity.X > 20, tostring(near.AssemblyLinearVelocity))
+    check("parts out of reach are not", far.AssemblyLinearVelocity.Magnitude < 1)
+    check("joints in reach break", weld._parent == nil)
+    check("it shows a fireball", Particles.count(ws) > 0)
+    frames(ws, 20)
+    local x = near.Position.X
+    check("so the part flies", x > 5, tostring(x))
+    local before = near.AssemblyLinearVelocity
+    frames(ws, 1)
+    check("an explosion goes off once", (near.AssemblyLinearVelocity - before).Magnitude < 20)
+    frames(ws, 120)
+    check("and its fireball fades", Particles.count(ws) == 0, tostring(Particles.count(ws)))
+
+    local still = Instance.new("Part", { Anchored = false, Size = Vector3.new(2, 2, 2), CFrame = CFrame.new(0, 1, -30), Parent = ws })
+    frames(ws, 10)
+    local quiet = Instance.new("Explosion", { Position = Vector3.new(2, 1, -30), BlastPressure = 0, Visible = false,
+        DestroyJointRadiusPercent = 0, Parent = ws })
+    frames(ws, 1)
+    check("BlastPressure 0 pushes nothing", still.AssemblyLinearVelocity.Magnitude < 1, tostring(still.AssemblyLinearVelocity))
+    check("Visible false shows nothing", Particles.count(ws) == 0)
+    quiet:Destroy()
+end
+
+print("Characters")
+do
+    local game = Instance.new("DataModel")
+    local ws = game.Workspace
+    Instance.new("SpawnLocation", { Size = Vector3.new(10, 1, 10), CFrame = CFrame.new(0, -0.5, 0), Parent = ws })
+    local player = game:GetService("Players").LocalPlayer
+    local model = player:LoadCharacter()
+    frames(ws, 5)
+    local humanoid = model:FindFirstChildOfClass("Humanoid")
+    local died = false
+    humanoid.Died:Connect(function() died = true end)
+    Instance.new("Explosion", { Position = model:GetPivot().Position, Parent = ws })
+    frames(ws, 2)
+    check("an explosion kills a character in it", humanoid.Health == 0 and died)
+end
+
+print(string.format("%d checks, %d failures", checks, failures))
+if failures > 0 then
+    os.exit(1)
+end

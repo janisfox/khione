@@ -65,6 +65,7 @@ local PhysicalProperties = require("@pkg/janis/khione/engine/physicalproperties"
 local Materials = require("@pkg/janis/khione/engine/materials")
 local Character = require("@pkg/janis/khione/engine/character")
 local Scripts = require("@pkg/janis/khione/engine/luau/runtime")
+local Particles = require("@pkg/janis/khione/engine/particles")
 
 -- Registers Part, Camera, Lighting, Workspace, DataModel and the services.
 require("@pkg/janis/khione/engine/classes")
@@ -93,6 +94,8 @@ khione.Ray = require("@pkg/janis/khione/engine/misc").Ray
 khione.Region3 = require("@pkg/janis/khione/engine/region3")
 -- The Luau script runtime: khione.Scripts.exec(game, source) and the rest.
 khione.Scripts = Scripts
+-- Particle simulation, for stepping a world by hand: Particles.step(workspace, dt).
+khione.Particles = Particles
 -- Roblox files: khione.Rbx.loadModel(path, parent), game:LoadPlace(path).
 khione.Rbx = require("@pkg/janis/khione/engine/rbx/import")
 local Sequences = require("@pkg/janis/khione/engine/sequence")
@@ -273,6 +276,9 @@ step = function(game: {any}, events: {any}, dt: number, read: boolean?)
         end
     end
     Instance.fire(run, "PostSimulation", dt)
+
+    -- Particles move after the parts they come from.
+    Particles.step(workspace, dt)
 
     -- The follow camera, after the character moved and before the draw.
     Character.camera(game)

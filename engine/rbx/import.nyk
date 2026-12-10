@@ -61,6 +61,7 @@ local TOKENS = {
     MeshType = enum({ "Head", "Torso", "Wedge", "Sphere", "Cylinder", "FileMesh", "Brick", "Prism",
         "Pyramid", "ParallelRamp", "RightAngleRamp", "CornerWedge" }),
     Face = NORMAL_ID,
+    EmissionDirection = NORMAL_ID,
     TextXAlignment = { [0] = "Left", [1] = "Right", [2] = "Center" },
     TextYAlignment = { [0] = "Top", [1] = "Center", [2] = "Bottom" },
     FillDirection = enum({ "Horizontal", "Vertical" }),

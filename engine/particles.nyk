@@ -1,0 +1,539 @@
+--!importall
+-- Particles: ParticleEmitter, Fire, Smoke, Sparkles and Explosion.
+--
+--     Particles.step(workspace, dt)   -- each frame: emit, move, age
+--     Particles.collect(workspace)    -- the live particles, for drawing
+--
+-- Simulated on the CPU, one list per emitter, and drawn by the renderer
+-- as camera-facing round sprites, nearest last. A ParticleEmitter in a
+-- part emits from anywhere in the part, toward its EmissionDirection face;
+-- in an Attachment, from the attachment, along its axes. Size, Color and
+-- Transparency follow their sequences over each particle's life;
+-- LightEmission 1 adds its colour to what is behind, as in Roblox.
+-- Textures are not drawn: every particle is a soft disc.
+--
+-- Fire, Smoke and Sparkles are emitters with Roblox's look built in. An
+-- Explosion, once in the Workspace, pushes the unanchored parts within
+-- BlastRadius away, breaks the joints within DestroyJointRadiusPercent of
+-- it, kills a Humanoid whose character loses its joints, fires Hit for
+-- each part it reaches, and shows a fireball.
+
+local Instance = require("@pkg/janis/khione/engine/instance")
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+local Vector2 = require("@pkg/janis/khione/engine/vector2")
+local Color3 = require("@pkg/janis/khione/engine/color3")
+local Sequences = require("@pkg/janis/khione/engine/sequence")
+
+local NumberSequence = Sequences.NumberSequence
+local ColorSequence = Sequences.ColorSequence
+local NumberRange = Sequences.NumberRange
+local checks = Instance.checks
+
+local Particles = {}
+
+-- Per emitter, at most; the oldest go first.
+local MAX_PER_EMITTER = 600
+
+local function sequenceCheck(kind: any, name: string)
+    return function(value: any, where: string)
+        if type(value) == "number" and kind == NumberSequence then return NumberSequence.new(value) end
+        if Color3.is(value) and kind == ColorSequence then return ColorSequence.new(value) end
+        if not kind.is(value) then error(where .. " expects a " .. name) end
+        return value
+    end
+end
+
+local function rangeCheck(value: any, where: string)
+    if type(value) == "number" then return NumberRange.new(value) end
+    if not NumberRange.is(value) then error(where .. " expects a NumberRange") end
+    return value
+end
+
+local function vector2Check(value: any, where: string)
+    if not Vector2.is(value) then error(where .. " expects a Vector2") end
+    return value
+end
+
+local FACES = {
+    Top = Vector3.new(0, 1, 0), Bottom = Vector3.new(0, -1, 0),
+    Front = Vector3.new(0, 0, -1), Back = Vector3.new(0, 0, 1),
+    Right = Vector3.new(1, 0, 0), Left = Vector3.new(-1, 0, 0)
+}
+
+local function faceCheck(value: any, where: string)
+    if type(value) == "table" and value.Name != nil then value = value.Name end
+    if FACES[value] == nil then error(where .. " expects a face: Top, Bottom, Front, Back, Left or Right") end
+    return value
+end
+
+-- STATE -------------------------------------------------------------------
+
+-- emitter -> { list = { particle }, carry = emission owed, seed }
+local states = setmetatable({}, { __mode = "k" })
+
+local function stateOf(emitter: any)
+    local state = states[emitter]
+    if state == nil then
+        state = { list = {}, carry = 0 }
+        states[emitter] = state
+    end
+    return state
+end
+
+local function random(lo: number, hi: number): number
+    return lo + (hi - lo) * math.random()
+end
+
+local function inRange(range: any): number
+    return random(range.Min, range.Max)
+end
+
+-- Where an emitter is: its frame, and the half size of the volume it
+-- emits from (zero for an attachment), or nil if it is nowhere.
+local function frameOf(emitter: any): (any?, any?)
+    local parent = emitter._parent
+    if parent == nil then return nil, nil end
+    local ancestry = parent._class.ancestry
+    if ancestry.BasePart then
+        return parent._props.CFrame, parent._props.Size / 2
+    elseif parent._class.name == "Attachment" then
+        return parent.WorldCFrame, Vector3.zero
+    end
+    return nil, nil
+end
+
+-- A direction within `spread` degrees (x and y) of `axis`.
+local function spreadAround(frame: any, axis: any, spreadX: number, spreadY: number): any
+    local ax = math.rad(random(-spreadX, spreadX))
+    local ay = math.rad(random(-spreadY, spreadY))
+    -- Tilt the face's direction about two axes across it.
+    local local1 = axis
+    local across1 = math.abs(axis.Y) < 0.9 and Vector3.new(0, 1, 0) or Vector3.new(1, 0, 0)
+    local u = local1:Cross(across1).Unit
+    local v = local1:Cross(u).Unit
+    local tilted = (local1 * math.cos(ax) + u * math.sin(ax)).Unit
+    tilted = (tilted * math.cos(ay) + v * math.sin(ay)).Unit
+    return frame:VectorToWorldSpace(tilted)
+end
+
+local function spawnOne(emitter: any, state: any, settings: any)
+    local frame, half = frameOf(emitter)
+    if frame == nil then return end
+    local origin
+    if half.X > 0 or half.Y > 0 or half.Z > 0 then
+        origin = frame * Vector3.new(random(-half.X, half.X), random(-half.Y, half.Y), random(-half.Z, half.Z))
+    else
+        origin = frame.Position
+    end
+    local direction = spreadAround(frame, settings.axis, settings.spreadX, settings.spreadY)
+    local speed = settings.speed()
+    local list = state.list
+    if #list >= MAX_PER_EMITTER then table.remove(list, 1) end
+    table.insert(list, {
+        x = origin.X, y = origin.Y, z = origin.Z,
+        vx = direction.X * speed, vy = direction.Y * speed, vz = direction.Z * speed,
+        age = 0, life = math.max(settings.life(), 1e-3),
+        rotation = settings.rotation(), spin = settings.spin(),
+        -- Where on the size and transparency envelopes this one sits.
+        jitter = math.random() * 2 - 1
+    })
+end
+
+-- How each class emits: { rate, axis, spread, speed(), life(), ...,
+-- size(t), color(t), alpha(t), emission, acceleration, drag }.
+local function settingsOf(emitter: any): any
+    local p = emitter._props
+    local class = emitter._class.name
+    if class == "ParticleEmitter" then
+        local spread = p.SpreadAngle
+        return {
+            rate = p.Rate,
+            axis = FACES[p.EmissionDirection],
+            spreadX = spread.X, spreadY = spread.Y,
+            speed = function() return inRange(p.Speed) end,
+            life = function() return inRange(p.Lifetime) end,
+            rotation = function() return inRange(p.Rotation) end,
+            spin = function() return inRange(p.RotSpeed) end,
+            size = function(t) return p.Size:Evaluate(t) end,
+            color = function(t) return p.Color:Evaluate(t) end,
+            alpha = function(t) return 1 - p.Transparency:Evaluate(t) end,
+            emission = p.LightEmission,
+            acceleration = p.Acceleration,
+            drag = p.Drag,
+            timeScale = p.TimeScale,
+            zOffset = p.ZOffset,
+            locked = p.LockedToPart
+        }
+    elseif class == "Fire" then
+        local size, heat = p.Size, p.Heat
+        local a, b = p.Color, p.SecondaryColor
+        return {
+            rate = 65,
+            axis = FACES.Top, spreadX = 15, spreadY = 15,
+            speed = function() return random(0.4, 0.8) * math.abs(heat) / 2 end,
+            life = function() return random(0.6, 1.1) end,
+            rotation = function() return random(0, 360) end,
+            spin = function() return random(-90, 90) end,
+            size = function(t) return size * (0.35 + 0.35 * math.sin(math.pi * math.min(t * 1.3, 1))) end,
+            color = function(t) return a:Lerp(b, math.clamp(t * 1.4, 0, 1)) end,
+            alpha = function(t) return 0.9 * (1 - t) end,
+            emission = 0.9,
+            acceleration = Vector3.new(0, heat * (heat >= 0 and 0.6 or 1), 0),
+            drag = 1,
+            timeScale = 1, zOffset = 0, locked = false,
+            point = true
+        }
+    elseif class == "Smoke" then
+        local size, rise = p.Size, p.RiseVelocity
+        local opacity = p.Opacity
+        local color = p.Color
+        return {
+            rate = 20,
+            axis = FACES.Top, spreadX = 10, spreadY = 10,
+            speed = function() return math.abs(rise) end,
+            life = function() return random(4, 6) end,
+            rotation = function() return random(0, 360) end,
+            spin = function() return random(-20, 20) end,
+            size = function(t) return size * (0.4 + 1.6 * t) end,
+            color = function() return color end,
+            alpha = function(t) return opacity * math.min(t * 6, 1) * (1 - t) end,
+            emission = 0,
+            acceleration = Vector3.new(0, rise >= 0 and 0.3 or -0.3, 0),
+            drag = 0.2,
+            timeScale = 1, zOffset = 0, locked = false,
+            point = true
+        }
+    elseif class == "Sparkles" then
+        local color = p.SparkleColor
+        return {
+            rate = 30,
+            axis = FACES.Top, spreadX = 180, spreadY = 180,
+            speed = function() return random(1, 3) end,
+            life = function() return random(0.6, 1.2) end,
+            rotation = function() return 0 end,
+            spin = function() return 0 end,
+            size = function(t) return 0.35 * (1 - t * 0.5) end,
+            color = function() return color end,
+            alpha = function(t) return 1 - t end,
+            emission = 1,
+            acceleration = Vector3.zero,
+            drag = 0.5,
+            timeScale = 1, zOffset = 0, locked = false,
+            sharp = true
+        }
+    end
+    return nil
+end
+
+-- CLASSES -----------------------------------------------------------------
+
+Instance.defineClass({
+    name = "ParticleEmitter",
+    super = "Instance",
+    properties = {
+        Enabled = { default = true, check = checks.boolean },
+        Rate = { default = 20, check = checks.number },
+        Lifetime = { default = NumberRange.new(5, 10), check = rangeCheck },
+        Speed = { default = NumberRange.new(5), check = rangeCheck },
+        SpreadAngle = { default = Vector2.new(0, 0), check = vector2Check },
+        Rotation = { default = NumberRange.new(0), check = rangeCheck },
+        RotSpeed = { default = NumberRange.new(0), check = rangeCheck },
+        Size = { default = NumberSequence.new(1), check = sequenceCheck(NumberSequence, "NumberSequence") },
+        Transparency = { default = NumberSequence.new(0), check = sequenceCheck(NumberSequence, "NumberSequence") },
+        Color = { default = ColorSequence.new(Color3.new(1, 1, 1)), check = sequenceCheck(ColorSequence, "ColorSequence") },
+        LightEmission = { default = 0, check = checks.number },
+        LightInfluence = { default = 1, check = checks.number },
+        Acceleration = { default = Vector3.zero, check = checks.Vector3 },
+        Drag = { default = 0, check = checks.number },
+        EmissionDirection = { default = "Top", check = faceCheck },
+        LockedToPart = { default = false, check = checks.boolean },
+        TimeScale = { default = 1, check = checks.number },
+        ZOffset = { default = 0, check = checks.number },
+        Texture = { default = "rbxasset://textures/particles/sparkles_main.dds", check = checks.string },
+        VelocityInheritance = { default = 0, check = checks.number }
+    },
+    methods = {
+        -- Emits `count` particles now, whether or not it is Enabled.
+        Emit = function(self, count: number?)
+            local settings = settingsOf(self)
+            local state = stateOf(self)
+            for _ = 1, math.floor(count ?? 16) do spawnOne(self, state, settings) end
+        end,
+        Clear = function(self)
+            stateOf(self).list = {}
+        end
+    }
+})
+
+Instance.defineClass({
+    name = "Fire",
+    super = "Instance",
+    properties = {
+        Enabled = { default = true, check = checks.boolean },
+        Size = { default = 5, check = checks.number },
+        Heat = { default = 9, check = checks.number },
+        Color = { default = Color3.fromRGB(236, 139, 70), check = checks.Color3 },
+        SecondaryColor = { default = Color3.fromRGB(139, 80, 55), check = checks.Color3 },
+        TimeScale = { default = 1, check = checks.number }
+    }
+})
+
+Instance.defineClass({
+    name = "Smoke",
+    super = "Instance",
+    properties = {
+        Enabled = { default = true, check = checks.boolean },
+        Size = { default = 1, check = checks.number },
+        Opacity = { default = 0.5, check = checks.number },
+        RiseVelocity = { default = 1, check = checks.number },
+        Color = { default = Color3.fromRGB(128, 128, 128), check = checks.Color3 },
+        TimeScale = { default = 1, check = checks.number }
+    }
+})
+
+Instance.defineClass({
+    name = "Sparkles",
+    super = "Instance",
+    properties = {
+        Enabled = { default = true, check = checks.boolean },
+        SparkleColor = { default = Color3.fromRGB(144, 25, 255), check = checks.Color3 },
+        TimeScale = { default = 1, check = checks.number }
+    }
+})
+
+Instance.defineClass({
+    name = "Explosion",
+    super = "Instance",
+    properties = {
+        Position = { default = Vector3.zero, check = checks.Vector3 },
+        BlastRadius = { default = 4, check = checks.number },
+        BlastPressure = { default = 500000, check = checks.number },
+        DestroyJointRadiusPercent = { default = 1, check = checks.number },
+        ExplosionType = { default = "Craters", check = checks.string },
+        Visible = { default = true, check = checks.boolean },
+        TimeScale = { default = 1, check = checks.number }
+    },
+    signals = { "Hit" }
+})
+
+-- EXPLOSIONS --------------------------------------------------------------
+
+local exploded = setmetatable({}, { __mode = "k" })
+-- The fireballs: { x, y, z, radius, age }.
+local fireballs = {}
+
+local function explode(explosion: any, workspace: any)
+    local p = explosion._props
+    local centre = p.Position
+    local radius = math.max(p.BlastRadius, 0)
+    local jointRadius = radius * math.clamp(p.DestroyJointRadiusPercent, 0, 1)
+    local hits = workspace:GetPartBoundsInRadius(centre, radius)
+    local broken = {}
+    for _, part in hits do
+        local offset = part._props.CFrame.Position - centre
+        local distance = offset.Magnitude
+        if distance <= jointRadius then broken[part] = true end
+    end
+
+    -- Joints with a part inside the joint radius break.
+    if next(broken) != nil then
+        for _, item in workspace:GetDescendants() do
+            if item:IsA("JointInstance") or item:IsA("WeldConstraint") then
+                local a, b = item._props.Part0, item._props.Part1
+                if (a != nil and broken[a]) or (b != nil and broken[b]) then item:Destroy() end
+            end
+        end
+        -- A character that lost its joints is dead.
+        local dead = {}
+        for part, _ in broken do
+            local model = part:FindFirstAncestorOfClass("Model")
+            if model != nil and not dead[model] then
+                local humanoid = model:FindFirstChildOfClass("Humanoid")
+                if humanoid != nil then
+                    dead[model] = true
+                    humanoid.Health = 0
+                end
+            end
+        end
+    end
+
+    -- Pushed outward, the nearer the harder.
+    local pressure = p.BlastPressure
+    if pressure > 0 then
+        for _, part in hits do
+            if not part._props.Anchored then
+                local offset = part._props.CFrame.Position - centre
+                local distance = offset.Magnitude
+                local direction = distance > 1e-3 and offset / distance or Vector3.new(0, 1, 0)
+                local falloff = 1 - math.clamp(distance / math.max(radius, 1e-3), 0, 1) * 0.5
+                local mass = part:GetMass()
+                local speed = math.min(pressure * 0.0015 * falloff / math.max(mass, 0.1), 300)
+                part.AssemblyLinearVelocity = part.AssemblyLinearVelocity + direction * speed
+            end
+        end
+    end
+
+    for _, part in hits do
+        Instance.fire(explosion, "Hit", part, (part._props.CFrame.Position - centre).Magnitude)
+    end
+
+    if p.Visible then
+        table.insert(fireballs, { x = centre.X, y = centre.Y, z = centre.Z, radius = math.max(radius, 1), age = 0,
+            particles = {} })
+        local ball = fireballs[#fireballs]
+        for _ = 1, 48 do
+            local d = Vector3.new(random(-1, 1), random(-1, 1), random(-1, 1))
+            if d.Magnitude < 1e-3 then d = Vector3.new(0, 1, 0) end
+            d = d.Unit * random(0.4, 1) * ball.radius * 2.5
+            table.insert(ball.particles, { x = centre.X, y = centre.Y, z = centre.Z, vx = d.X, vy = d.Y, vz = d.Z,
+                age = 0, life = random(0.5, 0.9), jitter = math.random() })
+        end
+    end
+end
+
+-- STEPPING ----------------------------------------------------------------
+
+-- Every emitter and explosion in the Workspace, re-found when the tree
+-- changes.
+local found = setmetatable({}, { __mode = "k" })
+
+local EMITTERS = { ParticleEmitter = true, Fire = true, Smoke = true, Sparkles = true, Explosion = true }
+
+local function emittersIn(workspace: any): {any}
+    local entry = found[workspace]
+    local version = Instance.structureVersion()
+    if entry != nil and entry.version == version then return entry.list end
+    local list = {}
+    local function walk(node: any)
+        for _, child in node._children do
+            if EMITTERS[child._class.name] then table.insert(list, child) end
+            walk(child)
+        end
+    end
+    walk(workspace)
+    found[workspace] = { version = version, list = list }
+    return list
+end
+
+local function advance(list: {any}, dt: number, settings: any)
+    local accel = settings.acceleration
+    local ax, ay, az = accel.X, accel.Y, accel.Z
+    local keep = 0
+    local damping = settings.drag > 0 and 2 ^ (-settings.drag * dt) or 1
+    for i = 1, #list do
+        local q = list[i]
+        q.age += dt
+        if q.age < q.life then
+            q.vx = (q.vx + ax * dt) * damping
+            q.vy = (q.vy + ay * dt) * damping
+            q.vz = (q.vz + az * dt) * damping
+            q.x += q.vx * dt
+            q.y += q.vy * dt
+            q.z += q.vz * dt
+            q.rotation = (q.rotation ?? 0) + (q.spin ?? 0) * dt
+            keep += 1
+            list[keep] = q
+        end
+    end
+    for i = #list, keep + 1, -1 do list[i] = nil end
+end
+
+-- One frame of every emitter in the Workspace.
+function Particles.step(workspace: any, dt: number)
+    for _, emitter in emittersIn(workspace) do
+        if emitter._parent != nil then
+            if emitter._class.name == "Explosion" then
+                if not exploded[emitter] then
+                    exploded[emitter] = true
+                    local ok, err = pcall(explode, emitter, workspace)
+                    if not ok then print("khione: explosion: " .. tostring(err)) end
+                end
+            else
+                local settings = settingsOf(emitter)
+                local state = stateOf(emitter)
+                local scaled = dt * (settings.timeScale ?? 1)
+                local lockedFrame = nil
+                if settings.locked then lockedFrame = frameOf(emitter) end
+                -- Locked particles move with what emits them.
+                if lockedFrame != nil and state.lastFrame != nil then
+                    local delta = lockedFrame * state.lastFrame:Inverse()
+                    for _, q in state.list do
+                        local moved = delta * Vector3.new(q.x, q.y, q.z)
+                        q.x, q.y, q.z = moved.X, moved.Y, moved.Z
+                    end
+                end
+                state.lastFrame = lockedFrame
+                advance(state.list, scaled, settings)
+                if emitter._props.Enabled and settings.rate > 0 then
+                    state.carry += settings.rate * scaled
+                    local count = math.floor(state.carry)
+                    state.carry -= count
+                    for _ = 1, math.min(count, MAX_PER_EMITTER) do spawnOne(emitter, state, settings) end
+                end
+            end
+        end
+    end
+    local still = {}
+    for _, ball in fireballs do
+        ball.age += dt
+        advance(ball.particles, dt, { acceleration = Vector3.new(0, 4, 0), drag = 3 })
+        if #ball.particles > 0 then table.insert(still, ball) end
+    end
+    fireballs = still
+end
+
+-- The live particles to draw, each { x, y, z, size, r, g, b, a, emission,
+-- sharpness }, in no order.
+function Particles.collect(workspace: any): {any}
+    local out = {}
+    for _, emitter in emittersIn(workspace) do
+        local state = states[emitter]
+        if state != nil and #state.list > 0 and emitter._parent != nil then
+            local settings = settingsOf(emitter)
+            if settings != nil then
+                for _, q in state.list do
+                    local t = math.clamp(q.age / q.life, 0, 1)
+                    local alpha = math.clamp(settings.alpha(t), 0, 1)
+                    local size = settings.size(t, q.jitter)
+                    if alpha > 0.003 and size > 0 then
+                        local color = settings.color(t)
+                        table.insert(out, {
+                            x = q.x, y = q.y, z = q.z, size = size,
+                            r = color.R, g = color.G, b = color.B, a = alpha,
+                            emission = math.clamp(settings.emission, 0, 1),
+                            sharpness = settings.sharp and 8 or (settings.point and 2.5 or 1.2),
+                            zOffset = settings.zOffset
+                        })
+                    end
+                end
+            end
+        end
+    end
+    -- Fireballs: yellow at first, through orange, to dark smoke.
+    for _, ball in fireballs do
+        for _, q in ball.particles do
+            local t = math.clamp(q.age / q.life, 0, 1)
+            local hot = Color3.fromRGB(255, 230, 120):Lerp(Color3.fromRGB(255, 110, 30), math.min(t * 2, 1))
+            local color = t < 0.6 and hot or hot:Lerp(Color3.fromRGB(70, 60, 55), (t - 0.6) / 0.4)
+            table.insert(out, {
+                x = q.x, y = q.y, z = q.z, size = ball.radius * (0.6 + t * 0.8) * (0.7 + q.jitter * 0.6),
+                r = color.R, g = color.G, b = color.B, a = 1 - t,
+                emission = t < 0.6 and 0.8 or 0.2, sharpness = 2, zOffset = 0
+            })
+        end
+    end
+    return out
+end
+
+-- How many particles are alive, for tests and stats.
+function Particles.count(workspace: any): number
+    local n = 0
+    for _, emitter in emittersIn(workspace) do
+        local state = states[emitter]
+        if state != nil then n += #state.list end
+    end
+    for _, ball in fireballs do n += #ball.particles end
+    return n
+end
+
+return table.freeze(Particles)

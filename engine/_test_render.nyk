@@ -589,6 +589,42 @@ check("a disabled BloomEffect does nothing", renderer.stats.glows == 0)
 bloom:Destroy()
 glowing:Destroy()
 
+print("Particles")
+do
+    local Particles = require("@pkg/janis/khione/engine/particles")
+    camera.CFrame = CFrame.lookAt(Vector3.new(0, 0, 12), Vector3.zero)
+    local holder = Instance.new("Part", { Size = Vector3.new(0.1, 0.1, 0.1), Transparency = 1, Parent = workspace })
+    local emitter = Instance.new("ParticleEmitter", {
+        Rate = 0, Speed = khione.NumberRange.new(0), Lifetime = khione.NumberRange.new(10),
+        Size = khione.NumberSequence.new(3), Color = khione.ColorSequence.new(Color3.fromRGB(0, 255, 0)),
+        Parent = holder
+    })
+    draw()
+    local cr, cg = centre()
+    check("no particles, nothing drawn", renderer.stats.particles == 0 and cg < 5)
+    emitter:Emit(1)
+    draw()
+    local r, g, b, a = centre()
+    check("a particle is drawn where it is, in its colour", renderer.stats.particles == 1 and g > 200 and r < 30,
+        describe(r, g, b, a))
+    local ex, ey = project(1.4, 0, 0)
+    r, g, b, a = pixelAt(ex, ey)
+    check("as a soft disc: fainter at its edge", g < 120, describe(r, g, b, a))
+    local wall = Instance.new("Part", {
+        Size = Vector3.new(20, 20, 1), CFrame = CFrame.new(0, 0, 4), Color = Color3.fromRGB(0, 0, 0), Parent = workspace
+    })
+    draw()
+    r, g, b, a = centre()
+    check("a part in front hides it", g - r < 10, describe(r, g, b, a))
+    wall:Destroy()
+    emitter:Clear()
+    emitter:Emit(600)
+    Particles.step(workspace, 0)
+    draw()
+    check("more than one draw's worth are all drawn", renderer.stats.particles == 600, tostring(renderer.stats.particles))
+    holder:Destroy()
+end
+
 print("Terrain")
 renderer.terrainBudget = math.huge
 local terrain = workspace.Terrain or khione.Instance.new("Terrain", { Parent = workspace })

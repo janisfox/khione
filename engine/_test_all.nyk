@@ -23,7 +23,8 @@ local SUITES = {
     { name = "characters", file = "engine/_test_character.nyk" },
     { name = "meshes", file = "engine/_test_mesh.nyk" },
     { name = "terrain", file = "engine/_test_terrain.nyk" },
-    { name = "luau", file = "engine/_test_luau.nyk" }
+    { name = "luau", file = "engine/_test_luau.nyk" },
+    { name = "particles", file = "engine/_test_particles.nyk" }
 }
 
 local verbose = false

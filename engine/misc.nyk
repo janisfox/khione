@@ -3,11 +3,11 @@
 -- storage services, decals, sounds and effects. (Players, Humanoid and
 -- the character controller are in engine/character.nyk.)
 --
--- Most of these are DATA here. Khione runs Neyuki, not Luau, so a Script's
--- Source is kept but not run; a Sound is kept but not played (there is no
--- audio dependency); a ParticleEmitter is kept but not drawn. They exist so
--- an imported place keeps its whole tree, a script can find and read them,
--- and a game built on Khione can give them behaviour of its own.
+-- Some of these are DATA here: a Sound is kept but not played (there is
+-- no audio dependency), and a Beam, Trail or Highlight is kept but not
+-- drawn. They exist so an imported place keeps its whole tree, a script
+-- can find and read them, and a game can give them behaviour of its own.
+-- Scripts run through engine/luau/; particles are engine/particles.nyk.
 --
 -- What does behave: value objects fire Changed with their new value, as in
 -- Roblox; CollectionService finds tagged instances; PhysicsService manages
@@ -363,8 +363,10 @@ Instance.defineClass({
 Instance.defineClass({ name = "SoundGroup", super = "Instance",
     properties = { Volume = { default = 0.5, check = checks.number } } })
 
-for _, name in { "ParticleEmitter", "Beam", "Trail", "Fire", "Smoke", "Sparkles", "Explosion", "Highlight",
-                  "SelectionBox", "ForceField", "Dialog", "DialogChoice", "Hint", "Message" } do
+-- ParticleEmitter, Fire, Smoke, Sparkles and Explosion are in
+-- engine/particles.nyk.
+for _, name in { "Beam", "Trail", "Highlight", "SelectionBox", "ForceField", "Dialog", "DialogChoice", "Hint",
+                  "Message" } do
     Instance.defineClass({
         name = name,
         super = "Instance",
