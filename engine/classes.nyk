@@ -499,11 +499,23 @@ Instance.defineClass({
     }
 })
 
+-- A union. Its shape is MeshData (engine/csg.nyk reads it), in the
+-- union's space at InitialSize and stretched to Size; UsePartColor draws
+-- it in Color rather than the colours of the parts it was made from. One
+-- with no MeshData is drawn, and always collides, as its box.
+local function bytesCheck(value: any, where: string): any
+    if value != nil and type(value) != "buffer" then error(where .. " expects a buffer or nil") end
+    return value
+end
+
 Instance.defineClass({
     name = "PartOperation",
     super = "BasePart",
     properties = {
-        UsePartColor = { default = false, check = checks.boolean }
+        UsePartColor = { default = false, check = checks.boolean },
+        MeshData = { default = nil, check = bytesCheck },
+        PhysicalConfigData = { default = nil, check = bytesCheck },
+        InitialSize = { default = Vector3.new(1, 1, 1), check = checks.Vector3 }
     }
 })
 Instance.defineClass({ name = "UnionOperation", super = "PartOperation" })

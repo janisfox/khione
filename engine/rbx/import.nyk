@@ -122,9 +122,7 @@ local ALIASES = {
     ModelStreamingMode = false,
     LevelOfDetail = false,
     PhysicsGrid = false,
-    PhysicalConfigData = false,
     ChildData = false,
-    MeshData = false,
     CurrentCamera = false,     -- the place's camera becomes the game's
     DistributedGameTime = false,
     PivotOffset = false
@@ -176,6 +174,9 @@ local function convert(prop: any, name: string): any
     if kind == "bytes" and (name == "SmoothGrid" or name == "MaterialColors") then
         -- Terrain's voxels and colours, decoded by the Terrain itself.
         return type(v) == "buffer" and v or SKIP
+    elseif (kind == "bytes" or kind == "SharedString") and (name == "MeshData" or name == "PhysicalConfigData") then
+        -- A union's geometry, read when it is drawn (engine/csg.nyk).
+        return (type(v) == "buffer" and buffer.len(v) > 0) and v or SKIP
     elseif kind == "bytes" or kind == "SharedString" or kind == "Bytecode" then
         return SKIP
     elseif kind == "int" and (name == "BrickColor" or name == "TeamColor") then

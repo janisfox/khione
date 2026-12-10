@@ -47,7 +47,7 @@ for _, suite in SUITES do
     if result.ok then
         total += tonumber(checks ?? "0") ?? 0
         print(string.format("  pass  %-14s %s checks", suite.name, checks ?? "?"))
-    elseif string.find(result.stdout, "skipped") != nil then
+    elseif string.find(result.stdout, "checks skipped", 1, true) != nil then
         print(string.format("  skip  %-14s (no GPU on this machine)", suite.name))
     else
         failed += 1

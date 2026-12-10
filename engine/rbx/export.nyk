@@ -203,6 +203,17 @@ local function writeItem(out: {string}, instance: any, refs: {any}, depth: numbe
         end
     end
 
+    -- A union's geometry, as it came.
+    if instance:IsA("PartOperation") then
+        for _, name in { "MeshData", "PhysicalConfigData" } do
+            local data = instance[name]
+            if data != nil then
+                table.insert(out, string.format("%s\t\t<BinaryString name=\"%s\">%s</BinaryString>", indent, name,
+                    buffer.tobase64(data)))
+            end
+        end
+    end
+
     -- Attributes (but for the one recording the original class) and tags.
     local attributes = {}
     local any = false

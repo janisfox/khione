@@ -275,6 +275,10 @@ end
 function Shapes.localHull(part: any): {any}?
     local props = part._props
     local size = props.Size
+    if part._class.ancestry != nil and part._class.ancestry.PartOperation then
+        local hull = Shapes.unionHull(part)
+        if hull != nil then return hull end
+    end
     local kind = Shapes.kindOf(part)
     local cached = part._hull
     if cached != nil and rawequal(cached.size, size) and cached.kind == kind then
@@ -362,6 +366,39 @@ function Shapes.customHull(verts: {any}, faces: {any}): {any}
     }
 end
 
+-- A union collides as the convex hull of its geometry (Roblox's "Hull"
+-- collision fidelity), stretched from InitialSize to Size; nil, and so a
+-- box, for one without geometry here. The corners are cached per union.
+local unionCorners = setmetatable({}, { __mode = "k" })
+function Shapes.unionHull(part: any): {any}?
+    local props = part._props
+    local physical, mesh = props.PhysicalConfigData, props.MeshData
+    local entry = unionCorners[part]
+    if entry == nil or entry.physical != physical or entry.mesh != mesh then
+        local Csg = require("@pkg/janis/khione/engine/csg")
+        local verts, faces = nil, nil
+        local points = Csg.points(physical, mesh)
+        if points != nil then verts, faces = Csg.convexHull(points) end
+        entry = { physical = physical, mesh = mesh, verts = verts, faces = faces }
+        unionCorners[part] = entry
+    end
+    if entry.verts == nil then return nil end
+    local size = props.Size
+    local cached = part._hull
+    if cached != nil and cached.kind == "Hull" and rawequal(cached.size, size) and cached.from == entry then
+        return cached
+    end
+    local initial = props.InitialSize
+    local sx, sy, sz = size.X / initial.X, size.Y / initial.Y, size.Z / initial.Z
+    local scaled = {}
+    for i, v in entry.verts do scaled[i] = { v[1] * sx, v[2] * sy, v[3] * sz } end
+    local hull = Shapes.customHull(scaled, entry.faces)
+    hull.size = size
+    hull.from = entry
+    rawset(part, "_hull", hull)
+    return hull
+end
+
 -- The radius of a sphere about the part's centre that holds all of it.
 function Shapes.boundingRadius(part: any): number
     local size = part._props.Size
@@ -380,6 +417,33 @@ end
 -- should see, as in Roblox.
 function Shapes.rayLocal(part: any, ox: number, oy: number, oz: number,
                          dx: number, dy: number, dz: number, maxT: number)
+    if part._class.ancestry != nil and part._class.ancestry.PartOperation then
+        local hull = Shapes.unionHull(part)
+        if hull != nil then
+            -- Against each face plane: the latest entry and earliest exit.
+            local tIn, tOut = 0, maxT
+            local hx, hy, hz = 0, 1, 0
+            for f = 1, #hull.faces do
+                local nx, ny, nz = hull.nx[f], hull.ny[f], hull.nz[f]
+                local dist = nx * ox + ny * oy + nz * oz - hull.d[f]
+                local along = nx * dx + ny * dy + nz * dz
+                if math.abs(along) < 1e-12 then
+                    if dist > 0 then return nil end
+                else
+                    local t = -dist / along
+                    if along < 0 then
+                        if t > tIn then tIn, hx, hy, hz = t, nx, ny, nz end
+                    elseif t < tOut then
+                        tOut = t
+                    end
+                    if tIn > tOut then return nil end
+                end
+            end
+            -- Starting inside crosses no surface inwards.
+            if tIn <= 0 then return nil end
+            return tIn, hx, hy, hz
+        end
+    end
     local kind = Shapes.kindOf(part)
     local size = part._props.Size
 

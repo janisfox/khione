@@ -288,4 +288,14 @@ function Meshes.clear()
     cache = {}
 end
 
+-- A mesh from flat lists of positions, normals and 0-based triangle
+-- indices, or nil if there is nothing to draw.
+Meshes.build = build
+
+-- Puts a mesh made in memory (a union's, say) where Meshes.load finds it,
+-- under a name no file has.
+function Meshes.register(name: string, mesh: any)
+    cache[name] = mesh
+end
+
 return table.freeze(Meshes)

@@ -6,6 +6,8 @@
 -- tools/make_test_meshes.py): a 2x2 base at y = 0, the apex at y = 2.
 local Meshes = require("@pkg/janis/khione/engine/meshes")
 local Content = require("@pkg/janis/khione/engine/content")
+local Instance = require("@pkg/janis/khione/engine/instance")
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
 
 local failures = 0
 local checks = 0
@@ -22,6 +24,10 @@ end
 
 local function near(a: number, b: number): boolean
     return math.abs(a - b) < 1e-4
+end
+
+local function near2(a: number, b: number, tolerance: number): boolean
+    return math.abs(a - b) < tolerance
 end
 
 local function box(mesh): string
@@ -83,6 +89,70 @@ check("garbage is nil", Meshes.decode(buffer.fromstring("hello there, not a mesh
 local short = buffer.fromstring("version 2.00\n" .. string.rep("A", 20))
 local ok, result = pcall(Meshes.decode, short)
 check("a truncated file is nil, not an error", ok and result == nil, tostring(result))
+
+print("Unions")
+do
+    local khione = require("@pkg/janis/khione")
+    local Csg = require("@pkg/janis/khione/engine/csg")
+    for _, file in { "fixtures/rbx/unions.rbxmx", "fixtures/rbx/unions.rbxm" } do
+        local roots = khione.Rbx.loadModel(file)
+        local union = roots[1]
+        check(file .. ": MeshData comes across", union != nil and type(union.MeshData) == "buffer")
+        local drawn = Csg.meshes(union.MeshData)
+        check(file .. ": MeshData decodes", drawn != nil)
+        if drawn != nil then
+            check(file .. ": 48 vertices, 28 triangles", drawn.whole.vertexCount == 48 and drawn.whole.count == 84,
+                tostring(drawn.whole.vertexCount) .. " " .. tostring(drawn.whole.count))
+            check(file .. ": in the union's space at InitialSize", box(drawn.whole) == "(-2.5, -1, -1)..(2.5, 1, 1)", box(drawn.whole))
+            check(file .. ": in its parts' colour", drawn.color != nil and drawn.color:ToHex() == "#c4281c",
+                drawn.color and drawn.color:ToHex())
+        end
+        check(file .. ": the same bytes decode once", Csg.meshes(roots[2].MeshData) == Csg.meshes(roots[2].MeshData))
+        check(file .. ": the blue one", Csg.meshes(roots[3].MeshData) != nil and box(Csg.meshes(roots[3].MeshData).whole) == "(-2, -1, -1)..(2, 1, 1)")
+        check(file .. ": PhysicalConfigData comes across", type(union.PhysicalConfigData) == "buffer")
+    end
+    local saved = khione.Rbx.saveModel((khione.Rbx.loadModel("fixtures/rbx/unions.rbxmx")))
+    local again = khione.Rbx.loadModel(saved)
+    check("a saved union keeps its geometry", again[1] != nil and Csg.meshes(again[1].MeshData) != nil)
+    -- Half the triangles recoloured: two colours, drawn as two pieces.
+    local plain = Csg.deobfuscate(khione.Rbx.loadModel("fixtures/rbx/unions.rbxmx")[1].MeshData)
+    for i = 0, 23 do buffer.writeu32(plain, 10 + 32 + 8 + i * 84 + 24, 0xFF00FF00) end
+    local two = Csg.meshes(Csg.deobfuscate(plain))
+    check("a union of two colours splits by colour", two != nil and #two.colors == 2, two and tostring(#two.colors))
+    if two != nil and #two.colors == 2 then
+        local total = 0
+        for _, entry in two.colors do total += Meshes.load(entry.name).count end
+        check("into pieces that add up to the whole", total == two.whole.count, tostring(total))
+        check("each stretched as the whole is", box(Meshes.load(two.colors[1].name)) == box(two.whole))
+        local hexes = { two.colors[1].color:ToHex(), two.colors[2].color:ToHex() }
+        table.sort(hexes)
+        check("in their own colours", hexes[1] == "#00ff00" and hexes[2] == "#c4281c", table.concat(hexes, " "))
+    end
+    -- Collision: the blue step's convex hull. A ray down at x = -1.8 meets
+    -- its sloped side at y = 0.2, where its box would be hit at y = 1.
+    local world = Instance.new("DataModel")
+    local blue = khione.Rbx.loadModel("fixtures/rbx/unions.rbxmx")[3]
+    blue.Anchored = true
+    blue.CFrame = khione.CFrame.new(0, 0, 0)
+    blue.Parent = world.Workspace
+    local function down(x: number): number?
+        local hit = world.Workspace:Raycast(Vector3.new(x, 10, 0), Vector3.new(0, -20, 0))
+        return hit != nil and hit.Position.Y or nil
+    end
+    check("a union is hit by rays as its hull: the top", near(down(0) ?? -99, 1), tostring(down(0)))
+    check("and its sloped side, not its box", near(down(-1.8) ?? -99, 0.2), tostring(down(-1.8)))
+    blue.Size = Vector3.new(8, 4, 4)
+    check("stretched with its Size", near(down(-3.6) ?? -99, 0.4), tostring(down(-3.6)))
+    check("missed outside it", down(5) == nil)
+    local ball = Instance.new("Part", { Shape = "Ball", Size = Vector3.new(1, 1, 1), Anchored = false,
+        CFrame = khione.CFrame.new(0, 6, 0), Parent = world.Workspace })
+    for _ = 1, 120 do khione.Physics.step(world.Workspace, 1 / 60) end
+    check("a ball comes to rest on top of it", near2(ball.Position.Y, 2.5, 0.1), tostring(ball.Position.Y))
+    check("a union with no MeshData has no mesh", Csg.meshes(nil) == nil)
+    check("an asset reference is not geometry", Csg.meshes(buffer.fromstring("CSGK" .. string.rep("0", 32))) == nil)
+    local junkData = buffer.fromstring(string.rep("x", 200))
+    check("junk MeshData is not geometry", Csg.meshes(junkData) == nil)
+end
 
 print("")
 print(string.format("%d checks, %d failures", checks, failures))

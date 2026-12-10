@@ -505,6 +505,9 @@ local function newRecord(part: any, body: any)
     local density, friction, elasticity, fw, ew = physicalOf(part)
     local kind = Shapes.kindOf(part)
     local props = part._props
+    local hull = Shapes.localHull(part)
+    -- A union's hull: tested as a hull, bounded by its box.
+    if hull != nil and hull.kind == "Hull" then kind = "Hull" end
     local rec = {
         part = part,
         body = body,
@@ -512,7 +515,7 @@ local function newRecord(part: any, body: any)
         isRoot = part == body.root,
         kind = kind,
         ball = kind == "Ball",
-        hull = Shapes.localHull(part),
+        hull = hull,
         bound = Shapes.boundingRadius(part),
         collide = props.CanCollide,
         touch = props.CanTouch,

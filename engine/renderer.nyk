@@ -58,6 +58,7 @@ local Materials = require("@pkg/janis/khione/engine/materials")
 local Shaders = require("@pkg/janis/khione/engine/shaders")
 local Content = require("@pkg/janis/khione/engine/content")
 local Meshes = require("@pkg/janis/khione/engine/meshes")
+local Csg = require("@pkg/janis/khione/engine/csg")
 local Instance = require("@pkg/janis/khione/engine/instance")
 local Physics = require("@pkg/janis/khione/engine/physics")
 local Voxels = require("@pkg/janis/khione/engine/voxels")
@@ -94,6 +95,9 @@ local MESH_TYPES = { Brick = "Block", Sphere = "Ball", Cylinder = "Cylinder", We
 -- The kind a part is drawn as: a shape, "Head", or "mesh:" and a MeshId
 -- whose file was found.
 local function drawKind(part: any, mesh: any?): string
+    -- One colour of a union (see unionPieces).
+    local piece = rawget(part, "_csgKind")
+    if piece != nil then return piece end
     if mesh != nil then
         local props = mesh._props
         if props.MeshType == "FileMesh" then
@@ -106,8 +110,42 @@ local function drawKind(part: any, mesh: any?): string
     elseif part._class.name == "MeshPart" then
         local id = part._props.MeshId
         if id != "" and Meshes.load(id) != nil then return "mesh:" .. id end
+    elseif part._class.ancestry.PartOperation then
+        local drawn = Csg.meshes(part._props.MeshData)
+        if drawn != nil then return "mesh:" .. drawn.name end
     end
     return Shapes.kindOf(part)
+end
+
+-- A union drawn in the colours of the parts it was made from: one stand-in
+-- per colour, which reads the union's properties but for Color and draws
+-- that colour's triangles. Nil when the union draws as itself: in its own
+-- Color (UsePartColor), or with no geometry.
+local piecesOf = setmetatable({}, { __mode = "k" })
+local function unionPieces(part: any): {any}?
+    local props = part._props
+    if props.UsePartColor then return nil end
+    local data = props.MeshData
+    local drawn = Csg.meshes(data)
+    if drawn == nil then return nil end
+    local cached = piecesOf[part]
+    if cached != nil and cached.data == data then return cached.list end
+    local list = {}
+    local function piece(color: any, kind: string)
+        table.insert(list, {
+            _props = setmetatable({ Color = color }, { __index = props }),
+            _class = part._class,
+            _csgKind = kind,
+            _union = part
+        })
+    end
+    if #drawn.colors > 0 then
+        for _, entry in drawn.colors do piece(entry.color, "mesh:" .. entry.name) end
+    else
+        piece(drawn.color ?? props.Color, "mesh:" .. drawn.name)
+    end
+    piecesOf[part] = { data = data, list = list }
+    return list
 end
 
 -- A part's face as a direction in its own space, for SpotLight and
@@ -448,17 +486,24 @@ function methods.collect(self, root: {any}, planes: {number}, eye: any, inViewpo
                         if props.Material == "Neon" then
                             table.insert(neon, { part = child, distance = distance, radius = radius })
                         end
-                        local kind = drawKind(child, nil)
-                        local list = opaque[kind]
-                        if list == nil then
-                            list = { items = {}, count = 0 }
-                            opaque[kind] = list
+                        local pieces = ancestry.PartOperation and unionPieces(child) or nil
+                        for p = 1, pieces != nil and #pieces or 1 do
+                            local item = pieces != nil and pieces[p] or child
+                            local kind = drawKind(item, nil)
+                            local list = opaque[kind]
+                            if list == nil then
+                                list = { items = {}, count = 0 }
+                                opaque[kind] = list
+                            end
+                            list.count += 1
+                            list.items[list.count] = item
                         end
-                        list.count += 1
-                        list.items[list.count] = child
                     else
-                        self.blendedCount += 1
-                        blended[self.blendedCount] = child
+                        local pieces = ancestry.PartOperation and unionPieces(child) or nil
+                        for p = 1, pieces != nil and #pieces or 1 do
+                            self.blendedCount += 1
+                            blended[self.blendedCount] = pieces != nil and pieces[p] or child
+                        end
                     end
                 end
             elseif ancestry.Light then

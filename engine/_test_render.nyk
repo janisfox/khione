@@ -296,6 +296,35 @@ r, g, b, a = pixelAt(px, py)
 check("a mesh that is not here is drawn as the box", r > 250, describe(r, g, b, a))
 pyramid:Destroy()
 
+-- A union is drawn from its MeshData: the blue one in the fixture is a
+-- step, empty at its upper corners, in the colour of the parts it was made
+-- of unless UsePartColor says its own.
+local unions = khione.Rbx.loadModel("fixtures/rbx/unions.rbxmx")
+local union = unions[3]
+union.Anchored = true
+union.Size = Vector3.new(8, 4, 4)
+union.CFrame = CFrame.new(0, 0, 0)
+union.Material = "Neon"
+union.Color = Color3.fromRGB(255, 0, 0)
+union.Parent = workspace
+draw()
+px, py = project(-3.5, 1.5, 2)
+r, g, b, a = pixelAt(px, py)
+check("a union is its shape: the box's corner is empty", r < 5 and b < 5, describe(r, g, b, a))
+px, py = project(0, 0, 2)
+r, g, b, a = pixelAt(px, py)
+check("and in its parts' colour", b > 150 and r < 40, describe(r, g, b, a))
+union.UsePartColor = true
+draw()
+r, g, b, a = pixelAt(px, py)
+check("UsePartColor draws it in its own Color", r > 250 and b < 5, describe(r, g, b, a))
+union.MeshData = nil
+draw()
+px, py = project(-3.5, 1.5, 2)
+r, g, b, a = pixelAt(px, py)
+check("a union with no geometry is its box", r > 250, describe(r, g, b, a))
+for _, item in unions do item:Destroy() end
+
 local headPart = Instance.new("Part", {
     Size = Vector3.new(8, 8, 8), CFrame = CFrame.new(0, 0, 0),
     Color = Color3.fromRGB(255, 255, 0), Material = "Neon", Parent = workspace

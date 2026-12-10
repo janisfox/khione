@@ -83,6 +83,7 @@ Each layer knows only about the ones below it.
 | `engine/tween.nyk` | `TweenService`, `TweenInfo`, `Debris`. |
 | `engine/misc.nyk` | Value objects, scripts, storage services, Bindable and Remote events, decals, sounds, effects. |
 | `engine/meshes.nyk` | Roblox `.mesh` (v1 to v5) and `.obj` files, for `MeshPart` and `SpecialMesh`. |
+| `engine/csg.nyk` | Unions: Roblox's `MeshData` and `PhysicalConfigData`, and convex hulls. |
 | `engine/region3.nyk` | `Region3`. |
 | `engine/voxels.nyk`, `engine/terrain.nyk` | `Terrain`: Roblox's SmoothGrid voxels, the Fill/Read/Write API, meshing and collision. |
 | `engine/luau/` | A Luau lexer, parser and compiler, and the runtime that runs a place's scripts. |
@@ -406,8 +407,10 @@ model's column *j* over `scale_j` squared. The shader reconstructs it.
 - **Scripts have no network to cross.** Remotes are direct calls; there is
   no `HttpService` traffic, `DataStoreService`, `MarketplaceService` or
   asset loading by id (`require(12345)`, `InsertService`).
-- **Unions are drawn as their box.** The finished geometry of a union
-  lives on Roblox's servers.
+- **Unions collide as their convex hull**, as with Roblox's `Hull`
+  collision fidelity, so a hollow union is solid inside. They are drawn
+  exactly, from the `MeshData` a place keeps with them (versions 2, 4 and
+  5). A union saved only as a reference to an asset is drawn as its box.
 - **Mesh assets must be on disk.** `MeshId` and `TextureID` paths and
   `rbxasset://` files are loaded; `rbxassetid://` ids cannot be fetched, so
   those parts draw as their box.
