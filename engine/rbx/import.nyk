@@ -513,6 +513,19 @@ function Rbx.loadPlace(game: any, pathOrData: any, options: {any}?): {any}
     return report
 end
 
+-- The enum tables, for engine/rbx/export.nyk to write numbers back.
+Rbx.TOKENS = TOKENS
+
+-- Saving, in engine/rbx/export.nyk; required when first used, since it
+-- requires this module.
+function Rbx.saveModel(roots: {any}, path: string?): string
+    return require("@pkg/janis/khione/engine/rbx/export").saveModel(roots, path)
+end
+
+function Rbx.savePlace(game: any, path: string?): string
+    return require("@pkg/janis/khione/engine/rbx/export").savePlace(game, path)
+end
+
 -- A report as readable lines, for printing.
 function Rbx.describe(report: any): string
     local lines = { string.format("%d instances", report.created) }

@@ -269,6 +269,49 @@ do
     check("clear replaces the Workspace", #world.Workspace:GetChildren() == 2, tostring(#world.Workspace:GetChildren()))
 end
 
+print("Saving")
+do
+    local original = Rbx.loadModel(DIR .. "car.rbxmx")[1]
+    original:SetAttribute("Speed", 12.5)
+    original:SetAttribute("Label", "a < b & c")
+    original:SetAttribute("Tint", Color3.new(0, 0.5, 1))
+    original:SetAttribute("Spot", Vector3.new(1, 2, 3))
+    local xml = Rbx.saveModel({ original })
+    check("saveModel writes Roblox XML", string.find(xml, "<roblox", 1, true) == 1
+        and string.find(xml, "<Item class=\"Model\"", 1, true) != nil)
+    check("a part's Size is written as size", string.find(xml, "<Vector3 name=\"size\">", 1, true) != nil)
+    check("enums are written as numbers", string.find(xml, "<token name=\"Material\">512</token>", 1, true) != nil)
+    local copy, copyReport = Rbx.loadModel(xml)
+    local car2 = copy[1]
+    local body2 = car2:FindFirstChild("Body")
+    check("it reads back", car2.Name == "Car" and body2 != nil)
+    check("parts keep their properties", body2.Size == Vector3.new(8, 2, 4) and body2.Material == "Wood"
+        and body2.Color == Color3.fromRGB(255, 0, 0) and body2.Anchored == false
+        and body2.CFrame.Position:FuzzyEq(original:FindFirstChild("Body").CFrame.Position, 1e-6)
+        and body2.CFrame.LookVector:FuzzyEq(original:FindFirstChild("Body").CFrame.LookVector, 1e-6))
+    check("references survive", car2.PrimaryPart == body2
+        and car2:FindFirstChild("Motor").Attachment0 == body2:FindFirstChild("Axle"))
+    check("attributes survive", car2:GetAttribute("Speed") == 12.5 and car2:GetAttribute("Label") == "a < b & c"
+        and sameColor(car2:GetAttribute("Tint"), Color3.new(0, 0.5, 1)) and car2:GetAttribute("Spot") == Vector3.new(1, 2, 3))
+    check("tags survive", car2:HasTag("Vehicle") and car2:HasTag("Red"))
+    check("script source survives, ]]> and all",
+        car2:FindFirstChild("Drive").Source == original:FindFirstChild("Drive").Source)
+    check("text with markup characters survives", car2:FindFirstChild("Tag"):FindFirstChild("Label").Text == "Fast & <loud>")
+    check("a class Khione lacks goes out as itself", string.find(xml, "class=\"Flux Capacitor\"", 1, true) != nil
+        and copyReport.unknownClasses["Flux Capacitor"] == 1)
+
+    local world = Instance.new("DataModel")
+    world:LoadPlace(DIR .. "place.rbxlx")
+    world.Lighting.ClockTime = 18.25
+    local placeXml = Rbx.savePlace(world)
+    local world2 = Instance.new("DataModel")
+    world2:LoadPlace(placeXml)
+    check("a saved place loads back", world2.Workspace:FindFirstChild("Floor") != nil and world2.Workspace.Gravity == 50)
+    check("its time of day", near(world2.Lighting.ClockTime, 18.25))
+    check("its GUI", world2.PlayerGui:FindFirstChild("Hud") != nil)
+    check("the PlayerGui itself is not saved", string.find(placeXml, "class=\"PlayerGui\"", 1, true) == nil)
+end
+
 print("")
 print(string.format("%d checks, %d failures", checks, failures))
 if failures > 0 then os.exit(1) end

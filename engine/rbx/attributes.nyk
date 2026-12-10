@@ -140,4 +140,89 @@ function Attributes.decode(data: any): {[string]: any}
     return out
 end
 
+-- Encodes { name = value } as AttributesSerialize bytes. Values of a type
+-- Roblox attributes cannot hold are left out.
+function Attributes.encode(attributes: {[string]: any}): buffer
+    -- Queued and then written into one buffer: bytes cannot be gathered in
+    -- a string, which must be valid UTF-8.
+    local size = 0
+    local writes = {}
+    local function write(fn: (buffer, number, any) -> (), width: number, value: any)
+        table.insert(writes, { fn = fn, width = width, value = value })
+        size += width
+    end
+    local function u8(v: number) write(buffer.writeu8, 1, v) end
+    local function u32(v: number) write(buffer.writeu32, 4, v) end
+    local function i32(v: number) write(buffer.writei32, 4, v) end
+    local function f32(v: number) write(buffer.writef32, 4, v) end
+    local function f64(v: number) write(buffer.writef64, 8, v) end
+    local function str(v: string)
+        u32(#v)
+        table.insert(writes, { text = v, width = #v })
+        size += #v
+    end
+
+    local names = {}
+    for name, value in attributes do
+        local kind = type(value)
+        if kind == "string" or kind == "boolean" or kind == "number" or Vector3.is(value) or Vector2.is(value)
+            or Color3.is(value) or UDims.UDim.is(value) or UDims.UDim2.is(value) or BrickColor.is(value)
+            or CFrame.is(value) or Sequences.NumberSequence.is(value) or Sequences.ColorSequence.is(value)
+            or Sequences.NumberRange.is(value) then
+            table.insert(names, name)
+        end
+    end
+    table.sort(names)
+
+    u32(#names)
+    for _, name in names do
+        local value = attributes[name]
+        str(name)
+        local kind = type(value)
+        if kind == "string" then
+            u8(0x02); str(value)
+        elseif kind == "boolean" then
+            u8(0x03); u8(value and 1 or 0)
+        elseif kind == "number" then
+            u8(0x06); f64(value)
+        elseif UDims.UDim2.is(value) then
+            u8(0x0A); f32(value.X.Scale); i32(value.X.Offset); f32(value.Y.Scale); i32(value.Y.Offset)
+        elseif UDims.UDim.is(value) then
+            u8(0x09); f32(value.Scale); i32(value.Offset)
+        elseif BrickColor.is(value) then
+            u8(0x0E); u32(value.Number)
+        elseif Color3.is(value) then
+            u8(0x0F); f32(value.R); f32(value.G); f32(value.B)
+        elseif Vector2.is(value) then
+            u8(0x10); f32(value.X); f32(value.Y)
+        elseif Vector3.is(value) then
+            u8(0x11); f32(value.X); f32(value.Y); f32(value.Z)
+        elseif CFrame.is(value) then
+            local x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22 = value:GetComponents()
+            u8(0x14); f32(x); f32(y); f32(z); u8(0)
+            for _, r in { r00, r01, r02, r10, r11, r12, r20, r21, r22 } do f32(r) end
+        elseif Sequences.NumberSequence.is(value) then
+            u8(0x17); u32(#value.Keypoints)
+            for _, k in value.Keypoints do f32(k.Envelope); f32(k.Time); f32(k.Value) end
+        elseif Sequences.ColorSequence.is(value) then
+            u8(0x19); u32(#value.Keypoints)
+            for _, k in value.Keypoints do f32(0); f32(k.Time); f32(k.Value.R); f32(k.Value.G); f32(k.Value.B) end
+        elseif Sequences.NumberRange.is(value) then
+            u8(0x1B); f32(value.Min); f32(value.Max)
+        end
+    end
+
+    local out = buffer.create(size)
+    local at = 0
+    for _, w in writes do
+        if w.text != nil then
+            buffer.writestring(out, at, w.text)
+        else
+            w.fn(out, at, w.value)
+        end
+        at += w.width
+    end
+    return out
+end
+
 return table.freeze(Attributes)

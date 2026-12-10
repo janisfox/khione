@@ -1,0 +1,282 @@
+-- Khione instances out to Roblox's XML format (.rbxmx, .rbxlx), which
+-- Roblox Studio opens and engine/rbx/import.nyk reads back.
+--
+--     Export.saveModel({ model }, "car.rbxmx")
+--     Export.savePlace(game, "level.rbxlx")
+--
+-- Every stored property whose value has a Roblox type is written, under the
+-- name Roblox serialises it as ("size" for a part's Size, "Color3uint8" for
+-- its Color). Enum strings go back to their numbers. Properties Khione has
+-- and Roblox does not are written too; Studio ignores what it does not
+-- know. A Folder made for a class Khione lacks is written as that class
+-- again, with its children, though its own properties were not kept.
+
+local fs = require("@neyuki/fs")
+
+local Instance = require("@pkg/janis/khione/engine/instance")
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+local Vector2 = require("@pkg/janis/khione/engine/vector2")
+local Color3 = require("@pkg/janis/khione/engine/color3")
+local CFrame = require("@pkg/janis/khione/engine/cframe")
+local UDims = require("@pkg/janis/khione/engine/udim")
+local BrickColor = require("@pkg/janis/khione/engine/brickcolor")
+local PhysicalProperties = require("@pkg/janis/khione/engine/physicalproperties")
+local Materials = require("@pkg/janis/khione/engine/materials")
+local Sequences = require("@pkg/janis/khione/engine/sequence")
+local Import = require("@pkg/janis/khione/engine/rbx/import")
+local Attributes = require("@pkg/janis/khione/engine/rbx/attributes")
+
+local UDim = UDims.UDim
+local UDim2 = UDims.UDim2
+
+local Export = {}
+
+-- Enum string -> number, per property.
+local NUMBERS = {}
+for name, names in Import.TOKENS do
+    local back = {}
+    for number, value in names do
+        if back[value] == nil or number < back[value] then back[value] = number end
+    end
+    NUMBERS[name] = back
+end
+
+-- Khione names Roblox writes under another.
+local WRITTEN_AS = {
+    BasePart = { Size = "size", Shape = "shape", Color = "Color3uint8" },
+    Model = { WorldPivot = "WorldPivotData" }
+}
+
+-- Properties that are Khione's own bookkeeping, not data.
+local NOT_WRITTEN = { Parent = true, ClassName = true, Archivable = true }
+
+local function escape(text: string): string
+    return (string.gsub(text, "[<>&\"]", { ["<"] = "&lt;", [">"] = "&gt;", ["&"] = "&amp;", ["\""] = "&quot;" }))
+end
+
+-- A number as Roblox writes it.
+local function num(v: number): string
+    if v != v then return "NAN" end
+    if v == math.huge then return "INF" end
+    if v == -math.huge then return "-INF" end
+    if math.abs(v) < 1e15 and v == math.floor(v) then return string.format("%d", v) end
+    return string.format("%.9g", v)
+end
+
+local function cframeBody(cf: any): string
+    local x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22 = cf:GetComponents()
+    return string.format(
+        "<X>%s</X><Y>%s</Y><Z>%s</Z><R00>%s</R00><R01>%s</R01><R02>%s</R02><R10>%s</R10><R11>%s</R11><R12>%s</R12><R20>%s</R20><R21>%s</R21><R22>%s</R22>",
+        num(x), num(y), num(z), num(r00), num(r01), num(r02), num(r10), num(r11), num(r12), num(r20), num(r21), num(r22))
+end
+
+-- One property as an XML element, or nil for a value with no Roblox type.
+local function element(instance: any, name: string, value: any, refs: {any}): string?
+    local kind = type(value)
+    local n = escape(name)
+    if kind == "string" then
+        local enumNumbers = NUMBERS[name]
+        if name == "Material" and Materials.exists(value) then
+            return string.format("<token name=\"Material\">%d</token>", Materials.get(value).Id)
+        elseif enumNumbers != nil and enumNumbers[value] != nil then
+            return string.format("<token name=\"%s\">%d</token>", n, enumNumbers[value])
+        elseif name == "Source" then
+            -- CDATA cannot hold "]]>", so split it across two sections.
+            local safe = string.gsub(value, "%]%]>", "]]]]><![CDATA[>")
+            return string.format("<ProtectedString name=\"Source\"><![CDATA[%s]]></ProtectedString>", safe)
+        elseif name == "FontFace" then
+            return string.format("<Font name=\"FontFace\"><Family><url>rbxasset://fonts/families/%s.json</url></Family><Weight>400</Weight><Style>Normal</Style></Font>",
+                escape(value))
+        elseif name == "Image" or name == "Texture" or string.find(name, "Id$") then
+            return string.format("<Content name=\"%s\"><url>%s</url></Content>", n, escape(value))
+        end
+        return string.format("<string name=\"%s\">%s</string>", n, escape(value))
+    elseif kind == "boolean" then
+        return string.format("<bool name=\"%s\">%s</bool>", n, value and "true" or "false")
+    elseif kind == "number" then
+        if (name == "ZIndex" or name == "LayoutOrder" or name == "DisplayOrder" or name == "BorderSizePixel")
+            and value == value and math.abs(value) < 2 ^ 31 then
+            return string.format("<int name=\"%s\">%d</int>", n, value)
+        end
+        return string.format("<float name=\"%s\">%s</float>", n, num(value))
+    elseif Instance.is(value) then
+        local ref = refs[value]
+        if ref == nil then return string.format("<Ref name=\"%s\">null</Ref>", n) end
+        return string.format("<Ref name=\"%s\">%s</Ref>", n, ref)
+    elseif Vector3.is(value) then
+        return string.format("<Vector3 name=\"%s\"><X>%s</X><Y>%s</Y><Z>%s</Z></Vector3>", n,
+            num(value.X), num(value.Y), num(value.Z))
+    elseif Vector2.is(value) then
+        return string.format("<Vector2 name=\"%s\"><X>%s</X><Y>%s</Y></Vector2>", n, num(value.X), num(value.Y))
+    elseif CFrame.is(value) then
+        if name == "WorldPivotData" then
+            return string.format("<OptionalCoordinateFrame name=\"WorldPivotData\"><CFrame>%s</CFrame></OptionalCoordinateFrame>",
+                cframeBody(value))
+        end
+        return string.format("<CoordinateFrame name=\"%s\">%s</CoordinateFrame>", n, cframeBody(value))
+    elseif Color3.is(value) then
+        if name == "Color3uint8" then
+            local function byte(c: number): number return math.clamp(math.floor(c * 255 + 0.5), 0, 255) end
+            return string.format("<Color3uint8 name=\"Color3uint8\">%d</Color3uint8>",
+                0xFF000000 | (byte(value.R) << 16) | (byte(value.G) << 8) | byte(value.B))
+        end
+        return string.format("<Color3 name=\"%s\"><R>%s</R><G>%s</G><B>%s</B></Color3>", n,
+            num(value.R), num(value.G), num(value.B))
+    elseif UDim2.is(value) then
+        return string.format("<UDim2 name=\"%s\"><XS>%s</XS><XO>%d</XO><YS>%s</YS><YO>%d</YO></UDim2>", n,
+            num(value.X.Scale), math.floor(value.X.Offset), num(value.Y.Scale), math.floor(value.Y.Offset))
+    elseif UDim.is(value) then
+        return string.format("<UDim name=\"%s\"><S>%s</S><O>%d</O></UDim>", n, num(value.Scale), math.floor(value.Offset))
+    elseif BrickColor.is(value) then
+        return string.format("<BrickColor name=\"%s\">%d</BrickColor>", n, value.Number)
+    elseif PhysicalProperties.is(value) then
+        return string.format(
+            "<PhysicalProperties name=\"%s\"><CustomPhysics>true</CustomPhysics><Density>%s</Density><Friction>%s</Friction><Elasticity>%s</Elasticity><FrictionWeight>%s</FrictionWeight><ElasticityWeight>%s</ElasticityWeight></PhysicalProperties>",
+            n, num(value.Density), num(value.Friction), num(value.Elasticity), num(value.FrictionWeight), num(value.ElasticityWeight))
+    elseif Sequences.NumberSequence.is(value) then
+        local parts = {}
+        for _, k in value.Keypoints do
+            table.insert(parts, string.format("%s %s %s", num(k.Time), num(k.Value), num(k.Envelope)))
+        end
+        return string.format("<NumberSequence name=\"%s\">%s </NumberSequence>", n, table.concat(parts, " "))
+    elseif Sequences.ColorSequence.is(value) then
+        local parts = {}
+        for _, k in value.Keypoints do
+            table.insert(parts, string.format("%s %s %s %s 0", num(k.Time), num(k.Value.R), num(k.Value.G), num(k.Value.B)))
+        end
+        return string.format("<ColorSequence name=\"%s\">%s </ColorSequence>", n, table.concat(parts, " "))
+    elseif Sequences.NumberRange.is(value) then
+        return string.format("<NumberRange name=\"%s\">%s %s </NumberRange>", n, num(value.Min), num(value.Max))
+    end
+    return nil
+end
+
+-- The Roblox class an instance is written as.
+local function className(instance: any): string
+    if instance.ClassName == "Folder" then
+        local original = instance:GetAttribute("RobloxClass")
+        if type(original) == "string" then return original end
+    end
+    return instance.ClassName
+end
+
+local function writeItem(out: {string}, instance: any, refs: {any}, depth: number)
+    local indent = string.rep("\t", depth)
+    local class = instance._class
+    table.insert(out, string.format("%s<Item class=\"%s\" referent=\"%s\">", indent, escape(className(instance)), refs[instance]))
+    table.insert(out, indent .. "\t<Properties>")
+
+    local props = instance._props
+    local names = {}
+    for name, _ in class.properties do
+        if not NOT_WRITTEN[name] then table.insert(names, name) end
+    end
+    table.sort(names)
+    local isFolderStandIn = instance.ClassName == "Folder" and instance:GetAttribute("RobloxClass") != nil
+    for _, name in names do
+        if not isFolderStandIn or name == "Name" then
+            local written = name
+            for base, renames in WRITTEN_AS do
+                if renames[name] != nil and instance:IsA(base) then written = renames[name] end
+            end
+            local value = props[name]
+            if value != nil then
+                local line = element(instance, written, value, refs)
+                if line != nil then table.insert(out, indent .. "\t\t" .. line) end
+            end
+        end
+    end
+
+    -- Roblox saves the time of day as a string; ClockTime is not saved.
+    if instance.ClassName == "Lighting" then
+        local t = (props.ClockTime ?? 14) % 24
+        local seconds = math.floor(t * 3600 + 0.5)
+        table.insert(out, string.format("%s\t\t<string name=\"TimeOfDay\">%02d:%02d:%02d</string>", indent,
+            seconds // 3600, (seconds // 60) % 60, seconds % 60))
+    end
+
+    -- Attributes (but for the one recording the original class) and tags.
+    local attributes = {}
+    local any = false
+    for key, value in instance:GetAttributes() do
+        if not (isFolderStandIn and key == "RobloxClass") then
+            attributes[key] = value
+            any = true
+        end
+    end
+    if any then
+        local bytes = Attributes.encode(attributes)
+        table.insert(out, string.format("%s\t\t<BinaryString name=\"AttributesSerialize\">%s</BinaryString>",
+            indent, buffer.tobase64(bytes)))
+    end
+    local tags = instance:GetTags()
+    if #tags > 0 then
+        table.sort(tags)
+        local joined = buffer.create(0)
+        local size = 0
+        for i, tag in tags do size += #tag + (i > 1 and 1 or 0) end
+        joined = buffer.create(size)
+        local at = 0
+        for i, tag in tags do
+            if i > 1 then
+                buffer.writeu8(joined, at, 0)
+                at += 1
+            end
+            buffer.writestring(joined, at, tag)
+            at += #tag
+        end
+        table.insert(out, string.format("%s\t\t<BinaryString name=\"Tags\">%s</BinaryString>", indent, buffer.tobase64(joined)))
+    end
+
+    table.insert(out, indent .. "\t</Properties>")
+    for _, child in instance:GetChildren() do
+        writeItem(out, child, refs, depth + 1)
+    end
+    table.insert(out, indent .. "</Item>")
+end
+
+local function number(refs: {any}, instance: any, counter: {number})
+    counter[1] += 1
+    refs[instance] = "RBX" .. tostring(counter[1])
+    for _, child in instance:GetChildren() do number(refs, child, counter) end
+end
+
+local function document(roots: {any}): string
+    local refs = {}
+    local counter = { 0 }
+    for _, root in roots do number(refs, root, counter) end
+    local out = { "<roblox xmlns:xmime=\"http://www.w3.org/2005/05/xmlmime\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:noNamespaceSchemaLocation=\"http://www.roblox.com/roblox.xsd\" version=\"4\">",
+        "\t<External>null</External>", "\t<External>nil</External>" }
+    for _, root in roots do writeItem(out, root, refs, 1) end
+    table.insert(out, "</roblox>")
+    return table.concat(out, "\n") .. "\n"
+end
+
+-- The XML of a model: `roots` and everything under them. Written to `path`
+-- too when one is given.
+function Export.saveModel(roots: {any}, path: string?): string
+    local xml = document(roots)
+    if path != nil then fs.write(path, xml) end
+    return xml
+end
+
+-- The services a place is saved with, in Studio's order.
+local PLACE_SERVICES = {
+    "Workspace", "Lighting", "ReplicatedFirst", "ReplicatedStorage", "ServerScriptService",
+    "ServerStorage", "StarterGui", "StarterPack", "StarterPlayer", "SoundService", "Teams"
+}
+
+-- The XML of a place: the game's services that hold the world. The
+-- PlayerGui is the screen, not the place, so StarterGui is what is saved.
+function Export.savePlace(game: any, path: string?): string
+    local roots = {}
+    for _, name in PLACE_SERVICES do
+        local service = game:FindFirstChildOfClass(name)
+        if service != nil then table.insert(roots, service) end
+    end
+    local xml = document(roots)
+    if path != nil then fs.write(path, xml) end
+    return xml
+end
+
+return table.freeze(Export)
