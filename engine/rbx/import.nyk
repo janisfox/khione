@@ -173,7 +173,10 @@ end
 -- A neutral value as the Khione value for property `name`, or SKIP.
 local function convert(prop: any, name: string): any
     local kind, v = prop.type, prop.value
-    if kind == "bytes" or kind == "SharedString" or kind == "Bytecode" then
+    if kind == "bytes" and (name == "SmoothGrid" or name == "MaterialColors") then
+        -- Terrain's voxels and colours, decoded by the Terrain itself.
+        return type(v) == "buffer" and v or SKIP
+    elseif kind == "bytes" or kind == "SharedString" or kind == "Bytecode" then
         return SKIP
     elseif kind == "int" and (name == "BrickColor" or name == "TeamColor") then
         -- Older XML writes BrickColors as plain numbers.
@@ -451,7 +454,11 @@ function Rbx.loadPlace(game: any, pathOrData: any, options: {any}?): {any}
 
     if options != nil and options.clear then
         for _, child in workspace:GetChildren() do
-            if not child:IsA("Camera") then child:Destroy() end
+            if child:IsA("Terrain") then
+                child:Clear()
+            elseif not child:IsA("Camera") then
+                child:Destroy()
+            end
         end
         for _, child in lighting:GetChildren() do child:Destroy() end
     end
@@ -475,7 +482,16 @@ function Rbx.loadPlace(game: any, pathOrData: any, options: {any}?): {any}
             props.Name = nil
             applyProperties(service, { class = className, props = props }, report, refs)
             for _, child in item.children do
-                if className == "Workspace" and child.class == "Camera" and workspace.CurrentCamera != nil then
+                local terrain = workspace:FindFirstChildOfClass("Terrain")
+                if className == "Workspace" and child.class == "Terrain" and terrain != nil then
+                    -- The place's terrain goes into the Workspace's own.
+                    made[child] = terrain
+                    local props2 = table.clone(child.props)
+                    props2.Name = nil
+                    local ok, err = pcall(applyProperties, terrain, { class = "Terrain", props = props2 }, report, refs)
+                    if not ok then table.insert(report.warnings, "Terrain: " .. tostring(err)) end
+                    for _, grandchild in child.children do build(grandchild, terrain, report, refs, made) end
+                elseif className == "Workspace" and child.class == "Camera" and workspace.CurrentCamera != nil then
                     -- The place's camera is the game's camera.
                     local camera = workspace.CurrentCamera
                     made[child] = camera

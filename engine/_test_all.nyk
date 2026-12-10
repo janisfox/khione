@@ -21,7 +21,8 @@ local SUITES = {
     { name = "physics", file = "engine/_test_physics.nyk" },
     { name = "import", file = "engine/_test_rbx.nyk" },
     { name = "characters", file = "engine/_test_character.nyk" },
-    { name = "meshes", file = "engine/_test_mesh.nyk" }
+    { name = "meshes", file = "engine/_test_mesh.nyk" },
+    { name = "terrain", file = "engine/_test_terrain.nyk" }
 }
 
 local verbose = false

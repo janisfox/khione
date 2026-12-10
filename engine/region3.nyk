@@ -1,0 +1,66 @@
+-- Region3: an axis-aligned box between two corners, as Roblox has it.
+-- Terrain's region methods take one (engine/terrain.nyk).
+--
+--   local region = Region3.new(Vector3.new(0, 0, 0), Vector3.new(16, 8, 16))
+--   region.CFrame.Position  -- the centre
+--   region.Size             -- max - min
+--   region:ExpandToGrid(4)  -- grown out to multiples of 4
+
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+local CFrame = require("@pkg/janis/khione/engine/cframe")
+
+local Region3 = {}
+
+local methods = {}
+local mt = { __kind = "Region3", __index = methods }
+
+local function make(lo: any, hi: any)
+    return table.freeze(setmetatable({
+        CFrame = CFrame.new((lo + hi) / 2),
+        Size = hi - lo,
+        _min = lo,
+        _max = hi
+    }, mt))
+end
+
+mt.__tostring = function(self)
+    return "Region3{" .. tostring(self._min) .. " .. " .. tostring(self._max) .. "}"
+end
+
+mt.__eq = function(a, b)
+    return a._min == b._min and a._max == b._max
+end
+
+-- The corners in either order: Roblox keeps them as given, so a min that
+-- is above the max is an empty region. Here they are sorted, which is what
+-- every caller means.
+function Region3.new(a: any?, b: any?)
+    a = a ?? Vector3.zero
+    b = b ?? Vector3.zero
+    if not Vector3.is(a) or not Vector3.is(b) then error("Region3.new expects two Vector3s") end
+    local lo = Vector3.new(math.min(a.X, b.X), math.min(a.Y, b.Y), math.min(a.Z, b.Z))
+    local hi = Vector3.new(math.max(a.X, b.X), math.max(a.Y, b.Y), math.max(a.Z, b.Z))
+    return make(lo, hi)
+end
+
+function Region3.is(value: any): boolean
+    return type(value) == "table" and getmetatable(value) == mt
+end
+
+-- Grown out so both corners are multiples of `resolution`.
+function methods.ExpandToGrid(self, resolution: number)
+    if type(resolution) != "number" or resolution <= 0 then
+        error("Region3:ExpandToGrid expects a positive resolution")
+    end
+    local lo, hi = self._min, self._max
+    local function down(v) return math.floor(v / resolution) * resolution end
+    local function up(v) return math.ceil(v / resolution) * resolution end
+    return make(Vector3.new(down(lo.X), down(lo.Y), down(lo.Z)), Vector3.new(up(hi.X), up(hi.Y), up(hi.Z)))
+end
+
+-- The corners, for code that wants them rather than a centre and size.
+function methods.Corners(self)
+    return self._min, self._max
+end
+
+return table.freeze(Region3)

@@ -48,6 +48,7 @@ local Vector3 = require("@pkg/janis/khione/engine/vector3")
 local CFrame = require("@pkg/janis/khione/engine/cframe")
 local Shapes = require("@pkg/janis/khione/engine/shapes")
 local Materials = require("@pkg/janis/khione/engine/materials")
+local Voxels = require("@pkg/janis/khione/engine/voxels")
 
 local Physics = {}
 
@@ -538,12 +539,16 @@ local function rebuild(world: any)
     local constraints = {}
     local movers = {}
 
+    local terrain = nil
     local function walk(node)
         local children = node._children
         for i = 1, #children do
             local child = children[i]
             local ancestry = child._class.ancestry
-            if ancestry.BasePart then
+            if child._class.name == "Terrain" then
+                -- The landscape, not a box: collided with voxel by voxel.
+                if terrain == nil and node == workspace then terrain = child end
+            elseif ancestry.BasePart then
                 partId(child)
                 table.insert(parts, child)
             elseif JOINTS[child._class.name] then
@@ -651,10 +656,16 @@ local function rebuild(world: any)
             massProperties(body)
             -- Carry the sleep state across a rebuild, so spawning a bullet
             -- does not wake every resting crate in the world.
+            -- Unless a script moved or pushed it since the last step: the
+            -- rebuild takes the new place as written, so the move that
+            -- would have woken it has to be noticed here.
             local old = oldBodyOf[root]
             if old != nil and old.root == root and not old.anchored then
-                body.sleeping = old.sleeping
-                body.sleepTime = old.sleepTime
+                local untouched = rawequal(old.written[root], rp.CFrame)
+                    and rawequal(old.writtenV, rp.AssemblyLinearVelocity)
+                    and rawequal(old.writtenW, rp.AssemblyAngularVelocity)
+                body.sleeping = old.sleeping and untouched
+                body.sleepTime = untouched and old.sleepTime or 0
             end
         end
         refreshBody(body)
@@ -674,6 +685,7 @@ local function rebuild(world: any)
     end
 
     world.parts = parts
+    world.terrain = terrain
     world.records = records
     world.recordOf = recordOf
     world.bodies = bodies
@@ -1905,7 +1917,9 @@ local function testPair(world, a, b, aActive, bActive, m, stamp, touchedNow, con
     if touch then
         for _, p in points do
             if p[4] > -0.001 then
-                touchedNow[key] = { a.part, b.part }
+                -- Terrain's solids touch as the Terrain.
+                local ta, tb = a.touchAs ?? a.part, b.touchAs ?? b.part
+                touchedNow[pairKey(ta, tb)] = { ta, tb }
                 break
             end
         end
@@ -1915,6 +1929,92 @@ local function testPair(world, a, b, aActive, bActive, m, stamp, touchedNow, con
         table.insert(contacts, updateManifold(world.manifolds, key, a, b, nx, ny, nz, points, aActive, bActive))
     end
     return 1
+end
+
+-- TERRAIN -----------------------------------------------------------------
+--
+-- Terrain's solids (engine/voxels.nyk) are prisms with a sloped top, made
+-- into records when a moving body comes near them, and kept on the prism,
+-- which is rebuilt -- and so forgotten -- when its voxels change.
+
+local function terrainBody(world: any, terrain: any)
+    local body = world.terrainBody
+    if body == nil or body.root != terrain then
+        body = newBody(terrain, true, false, {})
+        body.px, body.py, body.pz = 0, 0, 0
+        body.comx, body.comy, body.comz = 0, 0, 0
+        body.r00, body.r01, body.r02 = 1, 0, 0
+        body.r10, body.r11, body.r12 = 0, 1, 0
+        body.r20, body.r21, body.r22 = 0, 0, 1
+        world.terrainBody = body
+    end
+    return body
+end
+
+local function terrainRecord(world: any, terrain: any, prism: any)
+    local rec = prism.record
+    local tp = terrain._props
+    if rec == nil then
+        local cx, cz = (prism.x0 + prism.x1) / 2, (prism.z0 + prism.z1) / 2
+        local cy = (prism.bottom + prism.top) / 2
+        local ax, bx = prism.x0 - cx, prism.x1 - cx
+        local az, bz = prism.z0 - cz, prism.z1 - cz
+        local floor = prism.bottom - cy
+        local hull = Shapes.customHull({
+            { ax, floor, az }, { bx, floor, az }, { bx, floor, bz }, { ax, floor, bz },
+            { ax, prism.h00 - cy, az }, { bx, prism.h10 - cy, az },
+            { bx, prism.h11 - cy, bz }, { ax, prism.h01 - cy, bz }
+        }, {
+            { 1, 2, 3, 4 }, { 5, 6, 7, 8 },
+            { 1, 2, 6, 5 }, { 2, 3, 7, 6 }, { 3, 4, 8, 7 }, { 4, 1, 5, 8 }
+        })
+        local material = Materials.get(Voxels.material(prism.slot))
+        local proxy = { _props = { Material = Voxels.material(prism.slot) }, _class = { name = "TerrainSolid", ancestry = {} } }
+        rec = {
+            part = proxy, body = terrainBody(world, terrain), touchAs = terrain,
+            isRoot = false, kind = "Hull", ball = false, hull = hull, bound = hull.radius,
+            radius = 0, vstamp = -1, wx = {}, wy = {}, wz = {}, wnx = {}, wny = {}, wnz = {},
+            friction = material.Friction, elasticity = material.Elasticity,
+            frictionWeight = 1, elasticityWeight = 1,
+            r00 = 1, r01 = 0, r02 = 0, r10 = 0, r11 = 1, r12 = 0, r20 = 0, r21 = 0, r22 = 1,
+            x = cx, y = cy, z = cz,
+            minX = prism.x0, maxX = prism.x1, minY = prism.bottom, maxY = prism.top,
+            minZ = prism.z0, maxZ = prism.z1
+        }
+        prism.record = rec
+    end
+    rec.body = terrainBody(world, terrain)
+    rec.touchAs = terrain
+    rec.collide = tp.CanCollide
+    rec.touch = tp.CanTouch
+    rec.group = tp.CollisionGroup
+    return rec
+end
+
+-- Every awake body against the terrain near it.
+local function terrainContacts(world: any, sorted: {any}, h: number, stamp: number,
+                               touchedNow: {any}, contacts: {any}, seen: {any}): number
+    local terrain = world.terrain
+    if terrain == nil or terrain._grid == nil then return 0 end
+    local tp = terrain._props
+    if not tp.CanCollide and not tp.CanTouch then return 0 end
+    local grid = terrain._grid
+    if Voxels.bounds(grid) == nil then return 0 end
+    local pairCount = 0
+    for i = 1, #sorted do
+        local a = sorted[i]
+        local A = a.body
+        if A.invMass > 0 and not A.sleeping and (a.collide or a.touch) then
+            local m = reachOf(a, h) + SPECULATIVE
+            local solids = Voxels.solidsIn(grid, { a.minX - m, a.minY - m, a.minZ - m },
+                { a.maxX + m, a.maxY + m, a.maxZ + m })
+            for _, prism in solids do
+                local b = terrainRecord(world, terrain, prism)
+                pairCount += testPair(world, a, b, true, false, m, stamp, touchedNow, contacts, seen)
+            end
+        end
+    end
+    return pairCount
 end
 
 -- Broadphase and narrowphase: sort by min X (insertion sort, since the
@@ -1964,6 +2064,7 @@ local function findContacts(world: any, h: number, stamp: number, touchedNow: {a
             end
         end
     end
+    pairCount += terrainContacts(world, sorted, h, stamp, touchedNow, contacts, seen)
     for key, _ in world.manifolds do
         if not seen[key] then world.manifolds[key] = nil end
     end
@@ -2229,10 +2330,12 @@ local function fireTouches(world: any, touchedNow: {any})
         if touchedNow[key] == nil then
             -- Pairs nobody tested -- both asleep or anchored -- are still
             -- touching; only a pair that was tested and missed has ended.
-            local ra, rb = recordOf[pair[1]], recordOf[pair[2]]
-            local resting = ra != nil and rb != nil
-                and (ra.body.sleeping or ra.body.invMass == 0)
-                and (rb.body.sleeping or rb.body.invMass == 0)
+            local function still(part: any): boolean
+                if part._class.name == "Terrain" then return true end
+                local rec = recordOf[part]
+                return rec != nil and (rec.body.sleeping or rec.body.invMass == 0)
+            end
+            local resting = still(pair[1]) and still(pair[2])
             if resting then
                 touchedNow[key] = pair
             else
@@ -2463,6 +2566,16 @@ function Physics.raycast(workspace: any, origin: any, direction: any, params: an
             end
         end
     end
+    local material = bestPart != nil and bestPart._props.Material or nil
+    local terrain = worldOf(workspace).terrain
+    if terrain != nil and terrain._grid != nil and filter(terrain) then
+        local t, nx, ny, nz, slot = Voxels.raycast(terrain._grid, ox, oy, oz, dx, dy, dz, bestT)
+        if t != nil and t < bestT then
+            bestT, bestPart = t, terrain
+            bnx, bny, bnz = nx, ny, nz
+            material = Voxels.material(slot)
+        end
+    end
     if bestPart == nil then return nil end
     local len = sqrt(bnx * bnx + bny * bny + bnz * bnz)
     if len > 0 then bnx, bny, bnz = bnx / len, bny / len, bnz / len end
@@ -2471,7 +2584,7 @@ function Physics.raycast(workspace: any, origin: any, direction: any, params: an
         Position = Vector3.new(ox + dx * bestT, oy + dy * bestT, oz + dz * bestT),
         Normal = Vector3.new(bnx, bny, bnz),
         Distance = bestT * sqrt(length2),
-        Material = bestPart._props.Material
+        Material = material
     }, resultMt))
 end
 

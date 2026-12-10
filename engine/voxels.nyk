@@ -1,0 +1,966 @@
+-- The voxels behind Terrain: storage, Roblox's SmoothGrid format, the
+-- shapes the Fill methods paint, the surface the renderer draws and the
+-- solids physics collides with.
+--
+-- A voxel is a 4-stud cube; voxel (i, j, k) spans i*4 .. i*4+4 on X, and
+-- so on, so its centre is at (i*4+2, j*4+2, k*4+2), as Roblox's
+-- Terrain:CellCenterToWorld has it. Each holds a material slot and an
+-- occupancy, 0..255: how full of its material it is. Voxels are kept in
+-- chunks of 32 x 32 x 32 with X varying fastest, then Z, then Y, which is
+-- the order SmoothGrid stores them in.
+--
+-- SMOOTHGRID: what a Roblox place stores Terrain in.
+--
+--   bytes 0, 1   1 (the version) and 5 (log2 of the chunk size, so 32)
+--   per chunk    12 bytes: the chunk's position as a step from the
+--                previous chunk (the first from 0, 0, 0), three big-endian
+--                int32s with their bytes interleaved: the top byte of X, Y
+--                and Z, then the next byte of each, down to the lowest.
+--                Then runs of voxels until 32768 are filled, each
+--                  lead byte  low 6 bits: the material slot (MATERIALS);
+--                             0x40: an occupancy byte follows (otherwise
+--                             full, or empty for Air); 0x80: a count
+--                             byte follows (otherwise the run is one)
+--                  count      c > 0: c + 1 voxels; 0: one voxel, followed
+--                             by a byte of water sharing it
+-- Chunks come sorted by X, then Y, then Z. (Places with Roblox's newer
+-- "expanded terrain" keep their voxels in an asset instead; those come in
+-- empty.)
+--
+-- THE SURFACE is extracted with surface nets: a vertex in each 2x2x2 block
+-- of voxel centres the surface passes through, at the average of where
+-- the occupancy crosses one half along its edges, and a quad across every
+-- voxel face between solid and not. It is smooth where occupancies are
+-- smooth -- which is what the Fill methods make -- and exactly a voxel's
+-- face where they are all-or-nothing.
+--
+-- THE SOLID physics sees is a column of prisms per run of solid voxels:
+-- flat at the bottom, and at the top a plane through the heights where
+-- the surface crosses, averaged with the neighbouring columns', so walking
+-- up a hill is a slope and not a staircase.
+
+local Voxels = {}
+
+local CHUNK = 32
+local CELLS = CHUNK * CHUNK * CHUNK
+local VOXEL = 4
+local FULL = 255
+local FARTHEST_CHUNK = 32000 // (CHUNK * VOXEL) + 1
+
+Voxels.CHUNK = CHUNK
+Voxels.VOXEL = VOXEL
+
+-- Slot -> material name, as SmoothGrid numbers them (slot 0 first).
+local MATERIALS = {
+    "Air", "Water", "Grass", "Slate", "Concrete", "Brick", "Sand", "WoodPlanks", "Rock",
+    "Glacier", "Snow", "Sandstone", "Mud", "Basalt", "Ground", "CrackedLava", "Asphalt",
+    "Cobblestone", "Ice", "LeafyGrass", "Salt", "Limestone", "Pavement"
+}
+local SLOT = {}
+for i, name in MATERIALS do SLOT[name] = i - 1 end
+
+Voxels.MATERIALS = table.freeze(table.clone(MATERIALS))
+
+-- The terrain material a name is, or nil. Slot 0 is Air, 1 Water.
+function Voxels.slot(name: string): number?
+    return SLOT[name]
+end
+
+function Voxels.material(slot: number): string
+    return MATERIALS[slot + 1] ?? "Air"
+end
+
+-- Roblox's default MaterialColors, in MaterialColors' order: every slot
+-- but Air and Water, Grass to Pavement.
+local DEFAULT_COLORS = {
+    Grass = { 106, 127, 63 }, Slate = { 63, 127, 107 }, Concrete = { 127, 102, 63 },
+    Brick = { 138, 86, 62 }, Sand = { 143, 126, 95 }, WoodPlanks = { 139, 109, 79 },
+    Rock = { 102, 108, 111 }, Glacier = { 101, 176, 234 }, Snow = { 195, 199, 218 },
+    Sandstone = { 137, 90, 71 }, Mud = { 58, 46, 36 }, Basalt = { 30, 30, 37 },
+    Ground = { 102, 92, 59 }, CrackedLava = { 232, 156, 74 }, Asphalt = { 115, 123, 107 },
+    Cobblestone = { 132, 123, 90 }, Ice = { 129, 194, 224 }, LeafyGrass = { 115, 132, 74 },
+    Salt = { 198, 189, 181 }, Limestone = { 206, 173, 148 }, Pavement = { 148, 148, 140 }
+}
+
+function Voxels.defaultColors(): {any}
+    local out = {}
+    for name, rgb in DEFAULT_COLORS do out[name] = { rgb[1], rgb[2], rgb[3] } end
+    return out
+end
+
+-- MaterialColors as Roblox stores it: 6 bytes of nothing, then the 21
+-- colours as RGB bytes.
+function Voxels.encodeColors(colors: {any}): buffer
+    local out = buffer.create(6 + 21 * 3)
+    for slot = 2, 22 do
+        local rgb = colors[MATERIALS[slot + 1]] ?? DEFAULT_COLORS[MATERIALS[slot + 1]]
+        local o = 6 + (slot - 2) * 3
+        buffer.writeu8(out, o, rgb[1])
+        buffer.writeu8(out, o + 1, rgb[2])
+        buffer.writeu8(out, o + 2, rgb[3])
+    end
+    return out
+end
+
+function Voxels.decodeColors(data: buffer): {any}
+    local colors = Voxels.defaultColors()
+    if buffer.len(data) < 6 + 21 * 3 then return colors end
+    for slot = 2, 22 do
+        local o = 6 + (slot - 2) * 3
+        colors[MATERIALS[slot + 1]] = { buffer.readu8(data, o), buffer.readu8(data, o + 1), buffer.readu8(data, o + 2) }
+    end
+    return colors
+end
+
+-- STORAGE -----------------------------------------------------------------
+
+local function key(cx: number, cy: number, cz: number): number
+    return ((cx + 4096) * 8192 + (cy + 4096)) * 8192 + (cz + 4096)
+end
+
+function Voxels.new()
+    -- `edit` counts edits, and each chunk remembers the last one that
+    -- touched it; caches built from a chunk and its neighbours are good
+    -- while none of them has been edited since. `epoch` moves on Clear.
+    return { chunks = {}, edit = 1, epoch = 1, bounds = nil }
+end
+
+local function newChunk(grid: any, cx: number, cy: number, cz: number)
+    local k = key(cx, cy, cz)
+    local chunk = {
+        x = cx, y = cy, z = cz, key = k,
+        mat = buffer.create(CELLS),
+        occ = buffer.create(CELLS),
+        liquid = nil,
+        filled = 0,
+        edited = grid.edit
+    }
+    grid.chunks[k] = chunk
+    grid.bounds = nil
+    return chunk
+end
+
+function Voxels.chunk(grid: any, cx: number, cy: number, cz: number): any?
+    return grid.chunks[key(cx, cy, cz)]
+end
+
+-- Starts an edit: every voxel set until the next begin is stamped with it.
+function Voxels.begin(grid: any)
+    grid.edit += 1
+    grid.bounds = nil
+end
+
+-- Slot and occupancy (0..255) of a voxel.
+function Voxels.get(grid: any, i: number, j: number, k: number): (number, number)
+    local cx, cy, cz = i // CHUNK, j // CHUNK, k // CHUNK
+    local chunk = grid.chunks[key(cx, cy, cz)]
+    if chunk == nil then return 0, 0 end
+    local index = (i - cx * CHUNK) + (k - cz * CHUNK) * CHUNK + (j - cy * CHUNK) * CHUNK * CHUNK
+    return buffer.readu8(chunk.mat, index), buffer.readu8(chunk.occ, index)
+end
+
+function Voxels.set(grid: any, i: number, j: number, k: number, slot: number, occupancy: number)
+    if slot == 0 or occupancy <= 0 then
+        slot, occupancy = 0, 0
+    end
+    local cx, cy, cz = i // CHUNK, j // CHUNK, k // CHUNK
+    if math.abs(cx) > FARTHEST_CHUNK or math.abs(cy) > FARTHEST_CHUNK or math.abs(cz) > FARTHEST_CHUNK then
+        return
+    end
+    local chunk = grid.chunks[key(cx, cy, cz)]
+    if chunk == nil then
+        if slot == 0 then return end
+        chunk = newChunk(grid, cx, cy, cz)
+    end
+    local index = (i - cx * CHUNK) + (k - cz * CHUNK) * CHUNK + (j - cy * CHUNK) * CHUNK * CHUNK
+    local old = buffer.readu8(chunk.mat, index)
+    if old == 0 and slot != 0 then chunk.filled += 1 end
+    if old != 0 and slot == 0 then chunk.filled -= 1 end
+    buffer.writeu8(chunk.mat, index, slot)
+    buffer.writeu8(chunk.occ, index, math.clamp(math.floor(occupancy + 0.5), 0, FULL))
+    if chunk.liquid != nil then chunk.liquid[index] = nil end
+    chunk.edited = grid.edit
+end
+
+function Voxels.clear(grid: any)
+    grid.chunks = {}
+    grid.edit += 1
+    grid.epoch += 1
+    grid.bounds = nil
+end
+
+-- How many voxels are not Air.
+function Voxels.count(grid: any): number
+    local total = 0
+    for _, chunk in grid.chunks do total += chunk.filled end
+    return total
+end
+
+-- The box, in studs, that holds every chunk with something in it; nil for
+-- an empty grid.
+function Voxels.bounds(grid: any): any?
+    if grid.bounds == nil then
+        local lo, hi = nil, nil
+        for _, c in grid.chunks do
+            if c.filled > 0 then
+                if lo == nil then
+                    lo, hi = { c.x, c.y, c.z }, { c.x, c.y, c.z }
+                else
+                    lo[1], lo[2], lo[3] = math.min(lo[1], c.x), math.min(lo[2], c.y), math.min(lo[3], c.z)
+                    hi[1], hi[2], hi[3] = math.max(hi[1], c.x), math.max(hi[2], c.y), math.max(hi[3], c.z)
+                end
+            end
+        end
+        if lo == nil then
+            grid.bounds = false
+        else
+            local s = CHUNK * VOXEL
+            grid.bounds = { lo[1] * s, lo[2] * s, lo[3] * s, (hi[1] + 1) * s, (hi[2] + 1) * s, (hi[3] + 1) * s }
+        end
+    end
+    return grid.bounds or nil
+end
+
+-- The latest edit to a chunk or any of its 26 neighbours: what a cache
+-- built from that neighbourhood depends on.
+function Voxels.stamp(grid: any, chunk: any): number
+    local latest = 0
+    local chunks = grid.chunks
+    for dy = -1, 1 do
+        for dz = -1, 1 do
+            for dx = -1, 1 do
+                local other = chunks[key(chunk.x + dx, chunk.y + dy, chunk.z + dz)]
+                if other != nil and other.edited > latest then latest = other.edited end
+            end
+        end
+    end
+    return latest * 65536 + grid.epoch
+end
+
+-- SMOOTHGRID --------------------------------------------------------------
+
+function Voxels.decode(data: buffer): any
+    local n = buffer.len(data)
+    if n < 2 then error("SmoothGrid is empty") end
+    local version = buffer.readu8(data, 0)
+    if version != 1 then error("SmoothGrid version " .. version .. " is not supported") end
+    local shift = buffer.readu8(data, 1)
+    if shift != 5 then error("SmoothGrid chunk size 2^" .. shift .. " is not supported") end
+
+    local grid = Voxels.new()
+    local pos = 2
+    local kx, ky, kz = 0, 0, 0
+    local function u8(): number
+        if pos >= n then error("SmoothGrid is truncated") end
+        local v = buffer.readu8(data, pos)
+        pos += 1
+        return v
+    end
+    local function signed(v: number): number
+        if v >= 0x80000000 then v -= 0x100000000 end
+        return v
+    end
+    while pos < n do
+        if pos + 12 > n then error("SmoothGrid is truncated") end
+        local d = { 0, 0, 0 }
+        for g = 0, 3 do
+            for axis = 1, 3 do
+                d[axis] = d[axis] * 256 + buffer.readu8(data, pos + g * 3 + axis - 1)
+            end
+        end
+        pos += 12
+        kx = signed((kx + d[1]) % 0x100000000)
+        ky = signed((ky + d[2]) % 0x100000000)
+        kz = signed((kz + d[3]) % 0x100000000)
+        if math.abs(kx) > FARTHEST_CHUNK or math.abs(ky) > FARTHEST_CHUNK or math.abs(kz) > FARTHEST_CHUNK then
+            error(string.format("SmoothGrid chunk (%d, %d, %d) is out of range", kx, ky, kz))
+        end
+        if grid.chunks[key(kx, ky, kz)] != nil then
+            error(string.format("SmoothGrid has chunk (%d, %d, %d) twice", kx, ky, kz))
+        end
+        local chunk = newChunk(grid, kx, ky, kz)
+        local index = 0
+        local filled = 0
+        while index < CELLS do
+            local lead = u8()
+            local slot = lead & 0x3f
+            if slot > 22 then error("SmoothGrid has unknown material " .. slot) end
+            local occ = slot == 0 and 0 or FULL
+            if lead & 0x40 != 0 then occ = u8() end
+            local count, liquid = 1, 0
+            if lead & 0x80 != 0 then
+                local c = u8()
+                if c > 0 then count = c + 1 else liquid = u8() end
+            end
+            if index + count > CELLS then error("SmoothGrid has a run past the end of a chunk") end
+            if slot == 0 or occ == 0 then
+                slot, occ = 0, 0
+            else
+                buffer.fill(chunk.mat, index, slot, count)
+                buffer.fill(chunk.occ, index, occ, count)
+                filled += count
+            end
+            if liquid > 0 then
+                chunk.liquid = chunk.liquid ?? {}
+                chunk.liquid[index] = liquid
+            end
+            index += count
+        end
+        chunk.filled = filled
+    end
+    return grid
+end
+
+function Voxels.encode(grid: any): buffer
+    local size = 4096
+    local out = buffer.create(size)
+    local pos = 0
+    local function put(v: number)
+        if pos >= size then
+            local bigger = buffer.create(size * 2)
+            buffer.copy(bigger, 0, out, 0, size)
+            out = bigger
+            size *= 2
+        end
+        buffer.writeu8(out, pos, v)
+        pos += 1
+    end
+    put(1)
+    put(5)
+
+    local order = {}
+    for _, chunk in grid.chunks do
+        if chunk.filled > 0 or chunk.liquid != nil then table.insert(order, chunk) end
+    end
+    table.sort(order, function(a, b)
+        if a.x != b.x then return a.x < b.x end
+        if a.y != b.y then return a.y < b.y end
+        return a.z < b.z
+    end)
+
+    local px, py, pz = 0, 0, 0
+    for _, chunk in order do
+        local d = { (chunk.x - px) % 0x100000000, (chunk.y - py) % 0x100000000, (chunk.z - pz) % 0x100000000 }
+        for g = 0, 3 do
+            local shift = 8 * (3 - g)
+            for axis = 1, 3 do put((d[axis] >> shift) & 0xff) end
+        end
+        px, py, pz = chunk.x, chunk.y, chunk.z
+
+        local mat, occ, liquid = chunk.mat, chunk.occ, chunk.liquid
+        local index = 0
+        while index < CELLS do
+            local slot = buffer.readu8(mat, index)
+            local o = buffer.readu8(occ, index)
+            local default = slot == 0 and 0 or FULL
+            local lead = slot
+            if o != default then lead |= 0x40 end
+            local water = liquid != nil and liquid[index] or nil
+            if water != nil then
+                put(lead | 0x80)
+                if o != default then put(o) end
+                put(0)
+                put(water)
+                index += 1
+            else
+                local run = 1
+                while run < 256 and index + run < CELLS
+                    and buffer.readu8(mat, index + run) == slot
+                    and buffer.readu8(occ, index + run) == o
+                    and (liquid == nil or liquid[index + run] == nil) do
+                    run += 1
+                end
+                if run > 1 then lead |= 0x80 end
+                put(lead)
+                if o != default then put(o) end
+                if run > 1 then put(run - 1) end
+                index += run
+            end
+        end
+    end
+    local result = buffer.create(pos)
+    buffer.copy(result, 0, out, 0, pos)
+    return result
+end
+
+-- PAINTING ----------------------------------------------------------------
+
+-- Paints `slot` over every voxel whose centre is within the box lo..hi
+-- (studs), with `fraction(x, y, z)` saying how much of the voxel at that
+-- centre is inside the shape, 0..1. Air carves: it takes away as much
+-- occupancy as the shape covers. Anything else fills up to the shape's
+-- coverage and takes the voxel over where it covers more than was there.
+function Voxels.paint(grid: any, lo: {number}, hi: {number}, slot: number, fraction: (number, number, number) -> number)
+    Voxels.begin(grid)
+    local i0, i1 = math.floor(lo[1] / VOXEL), math.floor(hi[1] / VOXEL)
+    local j0, j1 = math.floor(lo[2] / VOXEL), math.floor(hi[2] / VOXEL)
+    local k0, k1 = math.floor(lo[3] / VOXEL), math.floor(hi[3] / VOXEL)
+    for j = j0, j1 do
+        local y = j * VOXEL + 2
+        for k = k0, k1 do
+            local z = k * VOXEL + 2
+            for i = i0, i1 do
+                local f = fraction(i * VOXEL + 2, y, z)
+                if f > 0 then
+                    local cover = math.min(f, 1) * FULL
+                    local oldSlot, oldOcc = Voxels.get(grid, i, j, k)
+                    if slot == 0 then
+                        if oldSlot != 0 then
+                            Voxels.set(grid, i, j, k, oldSlot, math.min(oldOcc, FULL - cover))
+                        end
+                    elseif oldSlot == 0 or cover >= oldOcc or oldSlot == slot then
+                        Voxels.set(grid, i, j, k, slot, math.max(cover, oldSlot == 0 and 0 or oldOcc))
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- A signed distance, positive inside, as a voxel's coverage: a voxel whose
+-- centre is on the boundary is half full.
+local function coverage(distance: number): number
+    return math.clamp(0.5 + distance / VOXEL, 0, 1)
+end
+Voxels.coverage = coverage
+
+-- Signed distance to a box of half extents hx, hy, hz at the origin.
+function Voxels.boxDistance(x: number, y: number, z: number, hx: number, hy: number, hz: number): number
+    local qx, qy, qz = hx - math.abs(x), hy - math.abs(y), hz - math.abs(z)
+    if qx > 0 and qy > 0 and qz > 0 then return math.min(qx, qy, qz) end
+    local ox, oy, oz = math.min(qx, 0), math.min(qy, 0), math.min(qz, 0)
+    return -math.sqrt(ox * ox + oy * oy + oz * oz)
+end
+
+-- SURFACE -----------------------------------------------------------------
+
+local P = CHUNK + 2 -- a chunk and a voxel of its neighbours on each side
+local P2 = P * P
+
+-- The chunk's voxels and a one-voxel border from its neighbours, as
+-- solid density (0..1, 0 for Air and Water), water density and slot.
+local function padded(grid: any, chunk: any)
+    local count = P * P2
+    local solid = table.create(count, 0)
+    local water = table.create(count, 0)
+    local slots = table.create(count, 0)
+    local chunks = grid.chunks
+    for dy = -1, 1 do
+        for dz = -1, 1 do
+            for dx = -1, 1 do
+                local other = chunks[key(chunk.x + dx, chunk.y + dy, chunk.z + dz)]
+                if other != nil and other.filled > 0 then
+                    -- The local range of `other` that lands in the padding.
+                    local function range(d: number): (number, number, number)
+                        if d < 0 then return CHUNK - 1, CHUNK - 1, 0 end
+                        if d > 0 then return 0, 0, CHUNK + 1 end
+                        return 0, CHUNK - 1, 1
+                    end
+                    local x0, x1, px = range(dx)
+                    local y0, y1, py = range(dy)
+                    local z0, z1, pz = range(dz)
+                    local mat, occ = other.mat, other.occ
+                    for ly = y0, y1 do
+                        for lz = z0, z1 do
+                            local source = lz * CHUNK + ly * CHUNK * CHUNK
+                            local target = (pz + lz - z0) * P + (py + ly - y0) * P2 + px
+                            for lx = x0, x1 do
+                                local slot = buffer.readu8(mat, source + lx)
+                                if slot != 0 then
+                                    local t = target + lx - x0 + 1
+                                    local d = buffer.readu8(occ, source + lx) / FULL
+                                    slots[t] = slot
+                                    if slot == 1 then water[t] = d else solid[t] = d end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return solid, water, slots
+end
+
+-- Corner offsets of a dual cell, and its twelve edges as corner pairs.
+local CORNERS = {
+    { 0, 0, 0 }, { 1, 0, 0 }, { 0, 1, 0 }, { 1, 1, 0 },
+    { 0, 0, 1 }, { 1, 0, 1 }, { 0, 1, 1 }, { 1, 1, 1 }
+}
+local EDGES = {
+    { 1, 2 }, { 3, 4 }, { 5, 6 }, { 7, 8 },
+    { 1, 3 }, { 2, 4 }, { 5, 7 }, { 6, 8 },
+    { 1, 5 }, { 2, 6 }, { 3, 7 }, { 4, 8 }
+}
+local CORNER_OFFSET = {}
+for c = 1, 8 do
+    local o = CORNERS[c]
+    CORNER_OFFSET[c] = o[1] + o[3] * P + o[2] * P2
+end
+
+-- The surface nets vertex of every dual cell the surface passes through,
+-- for the field `density` where `inside` says which voxels count.
+local function netVertices(density: {number}, inside: (number) -> boolean)
+    local vx, vy, vz, nx, ny, nz = {}, {}, {}, {}, {}, {}
+    local at = {}
+    local count = 0
+    local d = table.create(8, 0)
+    local within = table.create(8, false)
+    for cj = 0, P - 2 do
+        for ck = 0, P - 2 do
+            for ci = 0, P - 2 do
+                local base = ci + ck * P + cj * P2 + 1
+                local n = 0
+                for c = 1, 8 do
+                    local t = base + CORNER_OFFSET[c]
+                    d[c] = density[t]
+                    within[c] = inside(t)
+                    if within[c] then n += 1 end
+                end
+                if n > 0 and n < 8 then
+                    local sx, sy, sz, crossings = 0, 0, 0, 0
+                    for _, e in EDGES do
+                        local a, b = e[1], e[2]
+                        if within[a] != within[b] then
+                            local da, db = d[a], d[b]
+                            local t = 0.5
+                            if da != db then t = math.clamp((0.5 - da) / (db - da), 0, 1) end
+                            local oa, ob = CORNERS[a], CORNERS[b]
+                            sx += oa[1] + (ob[1] - oa[1]) * t
+                            sy += oa[2] + (ob[2] - oa[2]) * t
+                            sz += oa[3] + (ob[3] - oa[3]) * t
+                            crossings += 1
+                        end
+                    end
+                    -- Density grows into the solid, so the normal is
+                    -- against its gradient.
+                    local gx = (d[2] + d[4] + d[6] + d[8]) - (d[1] + d[3] + d[5] + d[7])
+                    local gy = (d[3] + d[4] + d[7] + d[8]) - (d[1] + d[2] + d[5] + d[6])
+                    local gz = (d[5] + d[6] + d[7] + d[8]) - (d[1] + d[2] + d[3] + d[4])
+                    local len = math.sqrt(gx * gx + gy * gy + gz * gz)
+                    count += 1
+                    vx[count] = ci + sx / crossings
+                    vy[count] = cj + sy / crossings
+                    vz[count] = ck + sz / crossings
+                    if len > 1e-6 then
+                        nx[count], ny[count], nz[count] = -gx / len, -gy / len, -gz / len
+                    else
+                        nx[count], ny[count], nz[count] = 0, 1, 0
+                    end
+                    at[base] = count
+                end
+            end
+        end
+    end
+    return { x = vx, y = vy, z = vz, nx = nx, ny = ny, nz = nz, at = at }
+end
+
+-- The quads of one field, appended to `out[slot]` lists of positions,
+-- normals and indices. `face(here, there)` says whether the face between
+-- voxels `here` and `there` (padded indices) is part of this surface, and
+-- returns the slot it is drawn in and the side the solid is on (1: here).
+local AXES = {
+    { step = 1, b = P2, c = P }, -- X: the others are Y and Z
+    { step = P2, b = 1, c = P }, -- Y: X and Z
+    { step = P, b = 1, c = P2 } -- Z: X and Y
+}
+local DIRECTIONS = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } }
+
+local function quads(net: any, out: {any}, origin: {number}, open: {boolean},
+                     face: (number, number) -> (number?, number))
+    local at = net.at
+    local vx, vy, vz, nx, ny, nz = net.x, net.y, net.z, net.nx, net.ny, net.nz
+    local ox, oy, oz = origin[1], origin[2], origin[3]
+
+    local function emit(here: number, a: number)
+        local axis = AXES[a]
+        local slot, side = face(here, here + axis.step)
+        if slot == nil then return end
+        local cells = { at[here], at[here - axis.b], at[here - axis.b - axis.c], at[here - axis.c] }
+        local list = out[slot]
+        if list == nil then
+            list = { p = {}, n = {}, i = {}, count = 0 }
+            out[slot] = list
+        end
+        local first = list.count
+        local p = list.p
+        for q = 1, 4 do
+            local v = cells[q]
+            local o = list.count * 3
+            p[o + 1] = (vx[v] + ox) * VOXEL
+            p[o + 2] = (vy[v] + oy) * VOXEL
+            p[o + 3] = (vz[v] + oz) * VOXEL
+            list.n[o + 1], list.n[o + 2], list.n[o + 3] = nx[v], ny[v], nz[v]
+            list.count += 1
+        end
+        -- Wound to face away from the solid.
+        local dir = DIRECTIONS[a]
+        local b0 = first * 3
+        local ux, uy, uz = p[b0 + 4] - p[b0 + 1], p[b0 + 5] - p[b0 + 2], p[b0 + 6] - p[b0 + 3]
+        local wx, wy, wz = p[b0 + 7] - p[b0 + 1], p[b0 + 8] - p[b0 + 2], p[b0 + 9] - p[b0 + 3]
+        local cx = uy * wz - uz * wy
+        local cy = uz * wx - ux * wz
+        local cz = ux * wy - uy * wx
+        local facing = (cx * dir[1] + cy * dir[2] + cz * dir[3]) * side
+        local idx = list.i
+        local m = #idx
+        if facing >= 0 then
+            idx[m + 1], idx[m + 2], idx[m + 3] = first, first + 1, first + 2
+            idx[m + 4], idx[m + 5], idx[m + 6] = first, first + 2, first + 3
+        else
+            idx[m + 1], idx[m + 2], idx[m + 3] = first, first + 2, first + 1
+            idx[m + 4], idx[m + 5], idx[m + 6] = first, first + 3, first + 2
+        end
+    end
+
+    -- A face between two voxels belongs to the chunk of the one on its
+    -- lower side...
+    for pj = 1, CHUNK do
+        for pk = 1, CHUNK do
+            for pi = 1, CHUNK do
+                local here = pi + pk * P + pj * P2 + 1
+                emit(here, 1)
+                emit(here, 2)
+                emit(here, 3)
+            end
+        end
+    end
+    -- ...unless that chunk is empty and never drawn: then the faces on
+    -- this chunk's lower border are this chunk's.
+    for a = 1, 3 do
+        if open[a] then
+            for u = 1, CHUNK do
+                for v = 1, CHUNK do
+                    local here
+                    if a == 1 then here = u * P + v * P2 + 1
+                    elseif a == 2 then here = u + v * P + 1
+                    else here = u + v * P2 + 1 end
+                    emit(here, a)
+                end
+            end
+        end
+    end
+end
+
+-- The drawable surface of one chunk: a list of { slot, vertices (buffer,
+-- position and normal as six f32s), indices (buffer of u32), count,
+-- centre, radius }, one per material, Water's being the surface between
+-- water and air.
+function Voxels.mesh(grid: any, chunk: any): {any}
+    local solid, water, slots = padded(grid, chunk)
+    local origin = { chunk.x * CHUNK - 1 + 0.5, chunk.y * CHUNK - 1 + 0.5, chunk.z * CHUNK - 1 + 0.5 }
+    local out = {}
+    local open = {}
+    for a, offset in { { -1, 0, 0 }, { 0, -1, 0 }, { 0, 0, -1 } } do
+        local other = grid.chunks[key(chunk.x + offset[1], chunk.y + offset[2], chunk.z + offset[3])]
+        open[a] = other == nil or other.filled == 0
+    end
+
+    local function solidInside(t: number): boolean return solid[t] >= 0.5 end
+    local net = netVertices(solid, solidInside)
+    quads(net, out, origin, open, function(here: number, there: number): (number?, number)
+        local a, b = solid[here] >= 0.5, solid[there] >= 0.5
+        if a == b then return nil, 0 end
+        if a then return slots[here], 1 end
+        return slots[there], -1
+    end)
+
+    local hasWater = false
+    for t = 1, #water do
+        if water[t] > 0 then
+            hasWater = true
+            break
+        end
+    end
+    if hasWater then
+        local function wet(t: number): boolean return water[t] >= 0.5 end
+        local wetNet = netVertices(water, wet)
+        quads(wetNet, out, origin, open, function(here: number, there: number): (number?, number)
+            local a, b = water[here] >= 0.5, water[there] >= 0.5
+            if a == b then return nil, 0 end
+            -- Only where the water meets air: under the surface of
+            -- solid terrain there is nothing to see.
+            if a and solid[there] < 0.5 then return 1, 1 end
+            if b and solid[here] < 0.5 then return 1, -1 end
+            return nil, 0
+        end)
+    end
+
+    local meshes = {}
+    for slot, list in out do
+        local vertices = buffer.create(list.count * 24)
+        local p, n = list.p, list.n
+        local lo = { math.huge, math.huge, math.huge }
+        local hi = { -math.huge, -math.huge, -math.huge }
+        for v = 0, list.count - 1 do
+            local o = v * 24
+            local b = v * 3
+            for c = 1, 3 do
+                local value = p[b + c]
+                buffer.writef32(vertices, o + (c - 1) * 4, value)
+                buffer.writef32(vertices, o + 12 + (c - 1) * 4, n[b + c])
+                if value < lo[c] then lo[c] = value end
+                if value > hi[c] then hi[c] = value end
+            end
+        end
+        local idx = list.i
+        local indices = buffer.create(#idx * 4)
+        for i = 1, #idx do buffer.writeu32(indices, (i - 1) * 4, idx[i]) end
+        local cx, cy, cz = (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2, (lo[3] + hi[3]) / 2
+        local ex, ey, ez = hi[1] - cx, hi[2] - cy, hi[3] - cz
+        table.insert(meshes, {
+            slot = slot, vertices = vertices, indices = indices, count = #idx,
+            centre = { cx, cy, cz }, radius = math.sqrt(ex * ex + ey * ey + ez * ez)
+        })
+    end
+    table.sort(meshes, function(a, b) return a.slot < b.slot end)
+    return meshes
+end
+
+-- SOLIDS ------------------------------------------------------------------
+
+-- The solid columns of one chunk: for each (x, z) a list of prisms, each
+-- { x0, z0, x1, z1, bottom, h00, h10, h01, h11, slot, top } in studs,
+-- where h00 is the top's height at (x0, z0), h10 at (x1, z0) and so on,
+-- and `top` the highest of them. Keyed by lx + lz * 32.
+function Voxels.columns(grid: any, chunk: any): {any}
+    local solid, _, slots = padded(grid, chunk)
+    local function inside(pi: number, pj: number, pk: number): boolean
+        if pi < 0 or pi >= P or pj < 0 or pj >= P or pk < 0 or pk >= P then return false end
+        return solid[pi + pk * P + pj * P2 + 1] >= 0.5
+    end
+    local baseY = chunk.y * CHUNK - 1
+    -- Where the surface crosses above a solid voxel whose upper neighbour
+    -- is not solid, or nil if it is not a top.
+    local function topHeight(pi: number, pj: number, pk: number): number?
+        if not inside(pi, pj, pk) or inside(pi, pj + 1, pk) then return nil end
+        local d0 = solid[pi + pk * P + pj * P2 + 1]
+        local d1 = pj + 1 < P and solid[pi + pk * P + (pj + 1) * P2 + 1] or 0
+        local t = d0 > d1 and (d0 - 0.5) / (d0 - d1) or 1
+        return ((baseY + pj) * VOXEL + 2) + t * VOXEL
+    end
+    -- The neighbour column's top nearest `h` within a voxel, or nil.
+    local function nearTop(pi: number, pj: number, pk: number, h: number): number?
+        local best, bestGap = nil, VOXEL
+        for dj = -1, 1 do
+            local other = topHeight(pi, pj + dj, pk)
+            if other != nil and math.abs(other - h) < bestGap then
+                best, bestGap = other, math.abs(other - h)
+            end
+        end
+        return best
+    end
+
+    local columns = {}
+    local x0w, z0w = chunk.x * CHUNK, chunk.z * CHUNK
+    for pk = 1, CHUNK do
+        for pi = 1, CHUNK do
+            local list = nil
+            local pj = 1
+            while pj <= CHUNK do
+                if inside(pi, pj, pk) then
+                    local start = pj
+                    while pj + 1 <= CHUNK and inside(pi, pj + 1, pk) do pj += 1 end
+                    -- The run start..pj. Its top is a surface only if the
+                    -- voxel above is open; otherwise it runs on into the
+                    -- chunk above, whose own column carries on from there.
+                    local h = topHeight(pi, pj, pk)
+                    local flat = (baseY + pj + 1) * VOXEL
+                    local corners = { flat, flat, flat, flat }
+                    if h != nil then
+                        for c, offset in { { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, 1 } } do
+                            local sum, n = h, 1
+                            for _, step in { { offset[1], 0 }, { 0, offset[2] }, offset } do
+                                local other = nearTop(pi + step[1], pj, pk + step[2], h)
+                                if other != nil then
+                                    sum += other
+                                    n += 1
+                                end
+                            end
+                            corners[c] = sum / n
+                        end
+                        -- A plane through the four: the mean height and
+                        -- the average slope each way.
+                        local mean = (corners[1] + corners[2] + corners[3] + corners[4]) / 4
+                        local sx = ((corners[2] + corners[4]) - (corners[1] + corners[3])) / 4
+                        local sz = ((corners[3] + corners[4]) - (corners[1] + corners[2])) / 4
+                        corners = { mean - sx - sz, mean + sx - sz, mean - sx + sz, mean + sx + sz }
+                    end
+                    local bottom = (baseY + start) * VOXEL
+                    local top = -math.huge
+                    for c = 1, 4 do
+                        corners[c] = math.max(corners[c], bottom + 0.2)
+                        top = math.max(top, corners[c])
+                    end
+                    local i, k = x0w + pi - 1, z0w + pk - 1
+                    list = list ?? {}
+                    table.insert(list, {
+                        x0 = i * VOXEL, z0 = k * VOXEL, x1 = i * VOXEL + VOXEL, z1 = k * VOXEL + VOXEL,
+                        bottom = bottom, h00 = corners[1], h10 = corners[2], h01 = corners[3], h11 = corners[4],
+                        top = top, slot = slots[pi + pk * P + pj * P2 + 1]
+                    })
+                end
+                pj += 1
+            end
+            if list != nil then columns[(pi - 1) + (pk - 1) * CHUNK] = list end
+        end
+    end
+    return columns
+end
+
+-- The cached columns of a chunk, rebuilt when it or a neighbour changed.
+function Voxels.columnsOf(grid: any, chunk: any): {any}
+    local stamp = Voxels.stamp(grid, chunk)
+    if chunk.columnStamp != stamp then
+        chunk.columns = Voxels.columns(grid, chunk)
+        chunk.columnStamp = stamp
+    end
+    return chunk.columns
+end
+
+-- Every prism whose box meets lo..hi (studs).
+function Voxels.solidsIn(grid: any, lo: {number}, hi: {number}): {any}
+    local out = {}
+    local span = CHUNK * VOXEL
+    local i0, i1 = math.floor(lo[1] / VOXEL), math.floor(hi[1] / VOXEL)
+    local k0, k1 = math.floor(lo[3] / VOXEL), math.floor(hi[3] / VOXEL)
+    for cy = math.floor(lo[2] / span), math.floor(hi[2] / span) do
+        for cz = k0 // CHUNK, k1 // CHUNK do
+            for cx = i0 // CHUNK, i1 // CHUNK do
+                local chunk = grid.chunks[key(cx, cy, cz)]
+                if chunk != nil and chunk.filled > 0 then
+                    local columns = Voxels.columnsOf(grid, chunk)
+                    for k = math.max(k0, cz * CHUNK), math.min(k1, cz * CHUNK + CHUNK - 1) do
+                        for i = math.max(i0, cx * CHUNK), math.min(i1, cx * CHUNK + CHUNK - 1) do
+                            local list = columns[(i - cx * CHUNK) + (k - cz * CHUNK) * CHUNK]
+                            if list != nil then
+                                for _, prism in list do
+                                    if prism.bottom <= hi[2] and prism.top >= lo[2] then
+                                        table.insert(out, prism)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return out
+end
+
+-- A ray against one prism: the entry distance (in units of the ray's
+-- direction) and normal, or nil.
+local function rayPrism(prism: any, ox: number, oy: number, oz: number,
+                        dx: number, dy: number, dz: number, limit: number)
+    local enter, leave = 0, limit
+    local enx, eny, enz = 0, 0, 0
+    -- Planes as n . p <= d.
+    local w = prism.x1 - prism.x0
+    local sx = ((prism.h10 + prism.h11) - (prism.h00 + prism.h01)) / (2 * w)
+    local sz = ((prism.h01 + prism.h11) - (prism.h00 + prism.h10)) / (2 * w)
+    local cx, cz = (prism.x0 + prism.x1) / 2, (prism.z0 + prism.z1) / 2
+    local mean = (prism.h00 + prism.h10 + prism.h01 + prism.h11) / 4
+    -- Top: y - sx x - sz z <= mean - sx cx - sz cz.
+    local planes = {
+        { -1, 0, 0, -prism.x0 }, { 1, 0, 0, prism.x1 },
+        { 0, 0, -1, -prism.z0 }, { 0, 0, 1, prism.z1 },
+        { 0, -1, 0, -prism.bottom },
+        { -sx, 1, -sz, mean - sx * cx - sz * cz }
+    }
+    for _, plane in planes do
+        local nx, ny, nz, d = plane[1], plane[2], plane[3], plane[4]
+        local denom = nx * dx + ny * dy + nz * dz
+        local dist = d - (nx * ox + ny * oy + nz * oz)
+        if math.abs(denom) < 1e-12 then
+            if dist < 0 then return nil end
+        else
+            local t = dist / denom
+            if denom < 0 then
+                if t > enter then
+                    enter = t
+                    enx, eny, enz = nx, ny, nz
+                end
+            else
+                if t < leave then leave = t end
+            end
+            if enter > leave then return nil end
+        end
+    end
+    if enx == 0 and eny == 0 and enz == 0 then return nil end -- starts inside
+    local len = math.sqrt(enx * enx + eny * eny + enz * enz)
+    return enter, enx / len, eny / len, enz / len
+end
+
+-- The first solid a ray from (ox, oy, oz) along (dx, dy, dz), for t in
+-- 0..limit, enters: t, the normal and the slot; or nil. Walks the voxel
+-- columns under the ray in order and stops at the first hit.
+function Voxels.raycast(grid: any, ox: number, oy: number, oz: number,
+                        dx: number, dy: number, dz: number, limit: number)
+    local bounds = Voxels.bounds(grid)
+    if bounds == nil then return nil end
+    -- Clip to the terrain's box first: most rays never come near it.
+    local t0, t1 = 0, limit
+    local o = { ox, oy, oz }
+    local d = { dx, dy, dz }
+    for axis = 1, 3 do
+        local lo, hi = bounds[axis], bounds[axis + 3]
+        if math.abs(d[axis]) < 1e-12 then
+            if o[axis] < lo or o[axis] > hi then return nil end
+        else
+            local a, b = (lo - o[axis]) / d[axis], (hi - o[axis]) / d[axis]
+            if a > b then a, b = b, a end
+            t0, t1 = math.max(t0, a), math.min(t1, b)
+            if t0 > t1 then return nil end
+        end
+    end
+
+    -- A 2D walk over the columns the ray crosses, from t0 to t1.
+    local x, z = ox + dx * t0, oz + dz * t0
+    local i, k = math.floor(x / VOXEL), math.floor(z / VOXEL)
+    local stepI, stepK = dx > 0 and 1 or -1, dz > 0 and 1 or -1
+    local nextX = dx > 0 and (i + 1) * VOXEL or i * VOXEL
+    local nextZ = dz > 0 and (k + 1) * VOXEL or k * VOXEL
+    local tMaxX = math.abs(dx) > 1e-12 and (nextX - ox) / dx or math.huge
+    local tMaxZ = math.abs(dz) > 1e-12 and (nextZ - oz) / dz or math.huge
+    local tDeltaX = math.abs(dx) > 1e-12 and VOXEL / math.abs(dx) or math.huge
+    local tDeltaZ = math.abs(dz) > 1e-12 and VOXEL / math.abs(dz) or math.huge
+    local span = CHUNK * VOXEL
+    local cellStart = t0
+    for _ = 1, 100000 do
+        local cellEnd = math.min(tMaxX, tMaxZ, t1)
+        -- The heights the ray spans over this column, and the chunks
+        -- they are in.
+        local ya, yb = oy + dy * cellStart, oy + dy * cellEnd
+        if ya > yb then ya, yb = yb, ya end
+        local best, bnx, bny, bnz, bslot = nil, 0, 0, 0, 0
+        local cx, cz = i // CHUNK, k // CHUNK
+        for cy = math.floor((ya - VOXEL) / span), math.floor((yb + VOXEL) / span) do
+            local chunk = grid.chunks[key(cx, cy, cz)]
+            if chunk != nil and chunk.filled > 0 then
+                local list = Voxels.columnsOf(grid, chunk)[(i - cx * CHUNK) + (k - cz * CHUNK) * CHUNK]
+                if list != nil then
+                    for _, prism in list do
+                        local t, nx, ny, nz = rayPrism(prism, ox, oy, oz, dx, dy, dz, t1)
+                        if t != nil and (best == nil or t < best) then
+                            best, bnx, bny, bnz, bslot = t, nx, ny, nz, prism.slot
+                        end
+                    end
+                end
+            end
+        end
+        if best != nil then return best, bnx, bny, bnz, bslot end
+        if cellEnd >= t1 then return nil end
+        cellStart = cellEnd
+        if tMaxX < tMaxZ then
+            i += stepI
+            tMaxX += tDeltaX
+        else
+            k += stepK
+            tMaxZ += tDeltaZ
+        end
+    end
+    return nil
+end
+
+return table.freeze(Voxels)

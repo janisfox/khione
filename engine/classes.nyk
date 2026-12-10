@@ -810,6 +810,11 @@ Instance.defineClass({
                 return self:FindFirstChildOfClass("Camera")
             end
         },
+        Terrain = {
+            get = function(self)
+                return self:FindFirstChildOfClass("Terrain")
+            end
+        },
         -- Seconds of simulated time.
         DistributedGameTime = {
             get = function(self)
@@ -912,6 +917,8 @@ Instance.defineClass({
         -- In the Workspace, as in Roblox, which is what makes
         -- Workspace.CurrentCamera a child lookup.
         Instance.new("Camera", { Name = "Camera", Parent = workspace })
+        -- Every Workspace has one, empty until something is put in it.
+        Instance.new("Terrain", { Name = "Terrain", Parent = workspace })
     end,
 
     derived = {
@@ -964,6 +971,7 @@ require("@pkg/janis/khione/engine/joints")
 require("@pkg/janis/khione/engine/environment")
 require("@pkg/janis/khione/engine/misc")
 require("@pkg/janis/khione/engine/character")
+require("@pkg/janis/khione/engine/terrain")
 
 return table.freeze({
     MIN_EXTENT = MIN_EXTENT

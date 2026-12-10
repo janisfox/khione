@@ -1,0 +1,376 @@
+-- Terrain: the voxel landscape every Roblox Workspace has.
+--
+--   local terrain = workspace.Terrain
+--   terrain:FillBlock(CFrame.new(0, -8, 0), Vector3.new(256, 16, 256), Enum.Material.Grass)
+--   terrain:FillBall(Vector3.new(0, 0, 0), 24, Enum.Material.Rock)
+--   terrain:FillBall(Vector3.new(0, 4, 0), 10, Enum.Material.Air)     -- carves
+--   terrain:FillRegion(Region3.new(min, max), 4, Enum.Material.Water)
+--   local materials, occupancies = terrain:ReadVoxels(region, 4)
+--
+-- The voxels, the SmoothGrid format places store them in, the drawn
+-- surface and the solid physics collides with are in engine/voxels.nyk.
+-- The Terrain is a BasePart, as in Roblox, so `hit:IsA("BasePart")` holds
+-- for a ray that hits it; its own Size and CFrame mean nothing, and the
+-- renderer and physics treat it as the landscape, not as a box.
+--
+-- Imported places bring their terrain with them (SmoothGrid and
+-- MaterialColors). Not here: CopyRegion/PasteRegion, the legacy cell API,
+-- decoration (grass blades) and animated water waves.
+
+local Instance = require("@pkg/janis/khione/engine/instance")
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+local Color3 = require("@pkg/janis/khione/engine/color3")
+local Region3 = require("@pkg/janis/khione/engine/region3")
+local Voxels = require("@pkg/janis/khione/engine/voxels")
+
+local checks = Instance.checks
+local VOXEL = Voxels.VOXEL
+
+local function gridOf(self: any)
+    local grid = self._grid
+    if grid == nil then
+        grid = Voxels.new()
+        rawset(self, "_grid", grid)
+    end
+    return grid
+end
+
+local function slotOf(material: any, where: string): number
+    if type(material) != "string" then error(where .. " expects a terrain material") end
+    local slot = Voxels.slot(material)
+    if slot == nil then error(where .. ": " .. material .. " is not a terrain material") end
+    return slot
+end
+
+local function regionCheck(region: any, resolution: number, where: string)
+    if not Region3.is(region) then error(where .. " expects a Region3") end
+    if resolution != VOXEL then error(where .. ": the resolution must be 4") end
+    local lo, hi = region:Corners()
+    for _, v in { lo.X, lo.Y, lo.Z, hi.X, hi.Y, hi.Z } do
+        if v % VOXEL != 0 then error(where .. ": the region must be on the 4-stud grid (see Region3:ExpandToGrid)") end
+    end
+    return lo, hi
+end
+
+-- The voxel range i0..i1 etc. a grid-aligned region covers.
+local function cellRange(lo: any, hi: any)
+    return lo.X // VOXEL, lo.Y // VOXEL, lo.Z // VOXEL, hi.X // VOXEL - 1, hi.Y // VOXEL - 1, hi.Z // VOXEL - 1
+end
+
+-- A shape's world box, for painting: the corners of `cf` * box.
+local function orientedBounds(cf: any, hx: number, hy: number, hz: number)
+    local ex = math.abs(cf.R00) * hx + math.abs(cf.R01) * hy + math.abs(cf.R02) * hz
+    local ey = math.abs(cf.R10) * hx + math.abs(cf.R11) * hy + math.abs(cf.R12) * hz
+    local ez = math.abs(cf.R20) * hx + math.abs(cf.R21) * hy + math.abs(cf.R22) * hz
+    local margin = VOXEL
+    return { cf.X - ex - margin, cf.Y - ey - margin, cf.Z - ez - margin },
+        { cf.X + ex + margin, cf.Y + ey + margin, cf.Z + ez + margin }
+end
+
+-- A world point into `cf`'s frame.
+local function toLocal(cf: any, x: number, y: number, z: number): (number, number, number)
+    local dx, dy, dz = x - cf.X, y - cf.Y, z - cf.Z
+    return cf.R00 * dx + cf.R10 * dy + cf.R20 * dz,
+        cf.R01 * dx + cf.R11 * dy + cf.R21 * dz,
+        cf.R02 * dx + cf.R12 * dy + cf.R22 * dz
+end
+
+local function edited(self: any)
+    -- What the renderer and physics key their caches on is the grid's own
+    -- edit count; this only tells listeners.
+    Instance.fire(self, "Changed", "SmoothGrid")
+end
+
+local function colorsOf(self: any)
+    local colors = self._colors
+    if colors == nil then
+        colors = Voxels.defaultColors()
+        rawset(self, "_colors", colors)
+    end
+    return colors
+end
+
+Instance.defineClass({
+    name = "Terrain",
+    super = "BasePart",
+    properties = {
+        WaterColor = { default = Color3.fromRGB(12, 84, 91), check = checks.Color3 },
+        WaterTransparency = { default = 0.3, check = checks.range(0, 1) },
+        WaterReflectance = { default = 1, check = checks.range(0, 1) },
+        WaterWaveSize = { default = 0.15, check = checks.number },
+        WaterWaveSpeed = { default = 10, check = checks.number },
+        Decoration = { default = false, check = checks.boolean },
+        GrassLength = { default = 0.7, check = checks.number }
+    },
+
+    derived = {
+        -- The voxels in Roblox's format; setting it replaces them all.
+        SmoothGrid = {
+            get = function(self) return Voxels.encode(gridOf(self)) end,
+            set = function(self, value)
+                if type(value) != "buffer" then error("Terrain.SmoothGrid expects a buffer") end
+                local grid = gridOf(self)
+                local decoded = Voxels.decode(value)
+                Voxels.clear(grid)
+                grid.chunks = decoded.chunks
+                Voxels.begin(grid)
+                for _, chunk in grid.chunks do chunk.edited = grid.edit end
+                edited(self)
+            end
+        },
+        -- The colour of each material, in Roblox's format.
+        MaterialColors = {
+            get = function(self) return Voxels.encodeColors(colorsOf(self)) end,
+            set = function(self, value)
+                if type(value) != "buffer" then error("Terrain.MaterialColors expects a buffer") end
+                rawset(self, "_colors", Voxels.decodeColors(value))
+                rawset(self, "_colorVersion", (self._colorVersion ?? 0) + 1)
+            end
+        }
+    },
+
+    methods = {
+        FillBlock = function(self, cframe: any, size: any, material: any)
+            checks.CFrame(cframe, "Terrain:FillBlock")
+            checks.Vector3(size, "Terrain:FillBlock")
+            local slot = slotOf(material, "Terrain:FillBlock")
+            local hx, hy, hz = size.X / 2, size.Y / 2, size.Z / 2
+            local lo, hi = orientedBounds(cframe, hx, hy, hz)
+            Voxels.paint(gridOf(self), lo, hi, slot, function(x, y, z)
+                local lx, ly, lz = toLocal(cframe, x, y, z)
+                return Voxels.coverage(Voxels.boxDistance(lx, ly, lz, hx, hy, hz))
+            end)
+            edited(self)
+        end,
+
+        FillBall = function(self, center: any, radius: number, material: any)
+            checks.Vector3(center, "Terrain:FillBall")
+            checks.number(radius, "Terrain:FillBall")
+            local slot = slotOf(material, "Terrain:FillBall")
+            local r = radius + VOXEL
+            Voxels.paint(gridOf(self), { center.X - r, center.Y - r, center.Z - r },
+                { center.X + r, center.Y + r, center.Z + r }, slot, function(x, y, z)
+                    local dx, dy, dz = x - center.X, y - center.Y, z - center.Z
+                    return Voxels.coverage(radius - math.sqrt(dx * dx + dy * dy + dz * dz))
+                end)
+            edited(self)
+        end,
+
+        -- Along the CFrame's Y axis.
+        FillCylinder = function(self, cframe: any, height: number, radius: number, material: any)
+            checks.CFrame(cframe, "Terrain:FillCylinder")
+            checks.number(height, "Terrain:FillCylinder")
+            checks.number(radius, "Terrain:FillCylinder")
+            local slot = slotOf(material, "Terrain:FillCylinder")
+            local lo, hi = orientedBounds(cframe, radius, height / 2, radius)
+            Voxels.paint(gridOf(self), lo, hi, slot, function(x, y, z)
+                local lx, ly, lz = toLocal(cframe, x, y, z)
+                local radial = radius - math.sqrt(lx * lx + lz * lz)
+                local axial = height / 2 - math.abs(ly)
+                local distance
+                if radial > 0 and axial > 0 then
+                    distance = math.min(radial, axial)
+                else
+                    local a, b = math.min(radial, 0), math.min(axial, 0)
+                    distance = -math.sqrt(a * a + b * b)
+                end
+                return Voxels.coverage(distance)
+            end)
+            edited(self)
+        end,
+
+        -- A WedgePart's shape: rising from the front (-Z) to the back.
+        FillWedge = function(self, cframe: any, size: any, material: any)
+            checks.CFrame(cframe, "Terrain:FillWedge")
+            checks.Vector3(size, "Terrain:FillWedge")
+            local slot = slotOf(material, "Terrain:FillWedge")
+            local hx, hy, hz = size.X / 2, size.Y / 2, size.Z / 2
+            local slope = math.sqrt(hy * hy + hz * hz)
+            local lo, hi = orientedBounds(cframe, hx, hy, hz)
+            Voxels.paint(gridOf(self), lo, hi, slot, function(x, y, z)
+                local lx, ly, lz = toLocal(cframe, x, y, z)
+                local box = Voxels.boxDistance(lx, ly, lz, hx, hy, hz)
+                local plane = slope > 0 and (hy * lz - hz * ly) / slope or box
+                return Voxels.coverage(math.min(box, plane))
+            end)
+            edited(self)
+        end,
+
+        -- Every voxel of a grid-aligned region, full of `material`.
+        FillRegion = function(self, region: any, resolution: number, material: any)
+            local lo, hi = regionCheck(region, resolution, "Terrain:FillRegion")
+            local slot = slotOf(material, "Terrain:FillRegion")
+            local grid = gridOf(self)
+            Voxels.begin(grid)
+            local i0, j0, k0, i1, j1, k1 = cellRange(lo, hi)
+            for j = j0, j1 do
+                for k = k0, k1 do
+                    for i = i0, i1 do Voxels.set(grid, i, j, k, slot, 255) end
+                end
+            end
+            edited(self)
+        end,
+
+        ReplaceMaterial = function(self, region: any, resolution: number, source: any, target: any)
+            local lo, hi = regionCheck(region, resolution, "Terrain:ReplaceMaterial")
+            local from = slotOf(source, "Terrain:ReplaceMaterial")
+            local to = slotOf(target, "Terrain:ReplaceMaterial")
+            local grid = gridOf(self)
+            Voxels.begin(grid)
+            local i0, j0, k0, i1, j1, k1 = cellRange(lo, hi)
+            for j = j0, j1 do
+                for k = k0, k1 do
+                    for i = i0, i1 do
+                        local slot, occ = Voxels.get(grid, i, j, k)
+                        if slot == from then
+                            -- Air has no occupancy of its own: filling it
+                            -- makes it full.
+                            Voxels.set(grid, i, j, k, to, from == 0 and 255 or occ)
+                        end
+                    end
+                end
+            end
+            edited(self)
+        end,
+
+        Clear = function(self)
+            Voxels.clear(gridOf(self))
+            edited(self)
+        end,
+
+        -- Materials and occupancies of a grid-aligned region, as
+        -- [x][y][z] arrays with a Size field, as Roblox returns them.
+        ReadVoxels = function(self, region: any, resolution: number)
+            local lo, hi = regionCheck(region, resolution, "Terrain:ReadVoxels")
+            local grid = gridOf(self)
+            local i0, j0, k0, i1, j1, k1 = cellRange(lo, hi)
+            local size = Vector3.new(i1 - i0 + 1, j1 - j0 + 1, k1 - k0 + 1)
+            local materials = { Size = size }
+            local occupancies = { Size = size }
+            for i = i0, i1 do
+                local mx, ox = {}, {}
+                for j = j0, j1 do
+                    local my, oy = {}, {}
+                    for k = k0, k1 do
+                        local slot, occ = Voxels.get(grid, i, j, k)
+                        my[k - k0 + 1] = Voxels.material(slot)
+                        oy[k - k0 + 1] = occ / 255
+                    end
+                    mx[j - j0 + 1], ox[j - j0 + 1] = my, oy
+                end
+                materials[i - i0 + 1], occupancies[i - i0 + 1] = mx, ox
+            end
+            return materials, occupancies
+        end,
+
+        WriteVoxels = function(self, region: any, resolution: number, materials: any, occupancies: any)
+            local lo, hi = regionCheck(region, resolution, "Terrain:WriteVoxels")
+            local grid = gridOf(self)
+            Voxels.begin(grid)
+            local i0, j0, k0, i1, j1, k1 = cellRange(lo, hi)
+            for i = i0, i1 do
+                for j = j0, j1 do
+                    for k = k0, k1 do
+                        local a, b, c = i - i0 + 1, j - j0 + 1, k - k0 + 1
+                        local material = materials[a] and materials[a][b] and materials[a][b][c]
+                        if material == nil then error("Terrain:WriteVoxels: the materials do not cover the region") end
+                        local occupancy = 1
+                        if occupancies != nil then
+                            occupancy = occupancies[a] and occupancies[a][b] and occupancies[a][b][c] or 0
+                        end
+                        local slot = slotOf(material, "Terrain:WriteVoxels")
+                        Voxels.set(grid, i, j, k, slot, math.clamp(occupancy, 0, 1) * 255)
+                    end
+                end
+            end
+            edited(self)
+        end,
+
+        GetMaterialColor = function(self, material: any)
+            local slot = slotOf(material, "Terrain:GetMaterialColor")
+            if slot < 2 then error("Terrain:GetMaterialColor: " .. material .. " has no colour") end
+            local rgb = colorsOf(self)[material]
+            return Color3.fromRGB(rgb[1], rgb[2], rgb[3])
+        end,
+
+        SetMaterialColor = function(self, material: any, color: any)
+            local slot = slotOf(material, "Terrain:SetMaterialColor")
+            checks.Color3(color, "Terrain:SetMaterialColor")
+            if slot < 2 then error("Terrain:SetMaterialColor: " .. material .. " has no colour") end
+            colorsOf(self)[material] = {
+                math.floor(color.R * 255 + 0.5), math.floor(color.G * 255 + 0.5), math.floor(color.B * 255 + 0.5)
+            }
+            rawset(self, "_colorVersion", (self._colorVersion ?? 0) + 1)
+        end,
+
+        CellCenterToWorld = function(self, x: number, y: number, z: number)
+            return Vector3.new(x * VOXEL + 2, y * VOXEL + 2, z * VOXEL + 2)
+        end,
+
+        CellCornerToWorld = function(self, x: number, y: number, z: number)
+            return Vector3.new(x * VOXEL, y * VOXEL, z * VOXEL)
+        end,
+
+        WorldToCell = function(self, position: any)
+            checks.Vector3(position, "Terrain:WorldToCell")
+            return Vector3.new(math.floor(position.X / VOXEL), math.floor(position.Y / VOXEL),
+                math.floor(position.Z / VOXEL))
+        end,
+
+        -- The cell nearest the point that is solid, or the point's own.
+        WorldToCellPreferSolid = function(self, position: any)
+            checks.Vector3(position, "Terrain:WorldToCellPreferSolid")
+            local grid = gridOf(self)
+            local cx, cy, cz = position.X / VOXEL, position.Y / VOXEL, position.Z / VOXEL
+            local own = Vector3.new(math.floor(cx), math.floor(cy), math.floor(cz))
+            for _, i in { math.floor(cx), math.floor(cx + 0.5) - 1, math.floor(cx + 0.5) } do
+                for _, j in { math.floor(cy), math.floor(cy + 0.5) - 1, math.floor(cy + 0.5) } do
+                    for _, k in { math.floor(cz), math.floor(cz + 0.5) - 1, math.floor(cz + 0.5) } do
+                        local slot = Voxels.get(grid, i, j, k)
+                        if slot >= 2 then return Vector3.new(i, j, k) end
+                    end
+                end
+            end
+            return own
+        end,
+
+        WorldToCellPreferEmpty = function(self, position: any)
+            checks.Vector3(position, "Terrain:WorldToCellPreferEmpty")
+            local grid = gridOf(self)
+            local cx, cy, cz = position.X / VOXEL, position.Y / VOXEL, position.Z / VOXEL
+            local own = Vector3.new(math.floor(cx), math.floor(cy), math.floor(cz))
+            for _, i in { math.floor(cx), math.floor(cx + 0.5) - 1, math.floor(cx + 0.5) } do
+                for _, j in { math.floor(cy), math.floor(cy + 0.5) - 1, math.floor(cy + 0.5) } do
+                    for _, k in { math.floor(cz), math.floor(cz + 0.5) - 1, math.floor(cz + 0.5) } do
+                        local slot = Voxels.get(grid, i, j, k)
+                        if slot < 2 then return Vector3.new(i, j, k) end
+                    end
+                end
+            end
+            return own
+        end,
+
+        -- How many voxels hold something other than Air.
+        CountCells = function(self): number
+            return Voxels.count(gridOf(self))
+        end
+    }
+})
+
+local Terrain = {}
+
+function Terrain.grid(terrain: any)
+    return gridOf(terrain)
+end
+
+-- A material's colour as 0..1 RGB.
+function Terrain.color(terrain: any, slot: number): (number, number, number)
+    if slot == 1 then
+        local c = terrain._props.WaterColor
+        return c.R, c.G, c.B
+    end
+    local rgb = colorsOf(terrain)[Voxels.material(slot)] ?? { 128, 128, 128 }
+    return rgb[1] / 255, rgb[2] / 255, rgb[3] / 255
+end
+
+return table.freeze(Terrain)

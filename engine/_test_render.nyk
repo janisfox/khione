@@ -560,6 +560,29 @@ check("a disabled BloomEffect does nothing", renderer.stats.glows == 0)
 bloom:Destroy()
 glowing:Destroy()
 
+print("Terrain")
+renderer.terrainBudget = math.huge
+local terrain = workspace.Terrain or khione.Instance.new("Terrain", { Parent = workspace })
+camera.CFrame = CFrame.lookAt(Vector3.new(0, 30, 0.01), Vector3.new(0, 0, 0))
+terrain:FillBlock(CFrame.new(0, -8, 0), Vector3.new(64, 16, 64), "Grass")
+draw()
+local tr, tg, tb = centre()
+check("Terrain is drawn from its voxels", renderer.stats.terrain >= 1 and tg > tr and tg > tb,
+    describe(tr, tg, tb, 255) .. ", " .. tostring(renderer.stats.terrain) .. " draws")
+check("and not as a box", renderer.stats.parts == 0, tostring(renderer.stats.parts))
+terrain:SetMaterialColor("Grass", Color3.fromRGB(200, 30, 30))
+draw()
+local cr2, cg2 = centre()
+check("in its MaterialColors", cr2 > cg2, describe(cr2, cg2, 0, 255))
+terrain:FillBlock(CFrame.new(0, 2, 0), Vector3.new(64, 4, 64), "Water")
+draw()
+local wr, wg, wb = centre()
+check("water is see-through", renderer.stats.terrain >= 2 and wr > 20 and wb > wr * 0.3,
+    describe(wr, wg, wb, 255))
+terrain:Clear()
+draw()
+check("a cleared Terrain draws nothing", renderer.stats.terrain == 0)
+
 renderer:close()
 window:close()
 

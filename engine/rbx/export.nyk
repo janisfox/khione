@@ -195,6 +195,14 @@ local function writeItem(out: {string}, instance: any, refs: {any}, depth: numbe
             seconds // 3600, (seconds // 60) % 60, seconds % 60))
     end
 
+    -- Terrain's voxels and colours, in Roblox's own formats.
+    if instance.ClassName == "Terrain" then
+        for _, name in { "SmoothGrid", "MaterialColors" } do
+            table.insert(out, string.format("%s\t\t<BinaryString name=\"%s\">%s</BinaryString>", indent, name,
+                buffer.tobase64(instance[name])))
+        end
+    end
+
     -- Attributes (but for the one recording the original class) and tags.
     local attributes = {}
     local any = false

@@ -239,7 +239,17 @@ for _, file in { "baseplate.rbxl", "baseplate.rbxlx", "baseplate-zstd.rbxl" } do
     check(file .. ": Lighting's TimeOfDay", near(world.Lighting.ClockTime, 14.5) and world.Lighting.Brightness == 3)
     check(file .. ": Lighting's children", world.Lighting:FindFirstChildOfClass("Sky") != nil
         and world.Lighting:FindFirstChildOfClass("Atmosphere") != nil)
-    check(file .. ": nothing unexpected became a Folder", (placeReport.unknownClasses.Terrain ?? 0) == 1)
+    check(file .. ": the Terrain did not become a Folder", placeReport.unknownClasses.Terrain == nil)
+    local terrain = world.Workspace.Terrain
+    check(file .. ": the place's Terrain is the Workspace's", terrain != nil and terrain:CountCells() == 0)
+    check(file .. ": its MaterialColors", terrain:GetMaterialColor("Grass") == Color3.fromRGB(111, 126, 62)
+        and terrain:GetMaterialColor("Pavement") == Color3.fromRGB(143, 144, 135),
+        tostring(terrain:GetMaterialColor("Grass")))
+    local terrains = 0
+    for _, child in world.Workspace:GetChildren() do
+        if child:IsA("Terrain") then terrains += 1 end
+    end
+    check(file .. ": and there is one", terrains == 1)
 end
 
 do
@@ -266,7 +276,8 @@ do
         and world.CustomStuffService:FindFirstChild("Kept") != nil)
 
     world:LoadPlace(DIR .. "place.rbxlx", { clear = true })
-    check("clear replaces the Workspace", #world.Workspace:GetChildren() == 2, tostring(#world.Workspace:GetChildren()))
+    -- The camera, the Terrain and the place's one part.
+    check("clear replaces the Workspace", #world.Workspace:GetChildren() == 3, tostring(#world.Workspace:GetChildren()))
 end
 
 print("Saving")

@@ -1,0 +1,284 @@
+--!importall
+-- Checks for Terrain (engine/terrain.nyk) and its voxels
+-- (engine/voxels.nyk). Run with:
+--     neyuki run engine/_test_terrain.nyk
+--
+-- The SmoothGrid byte sequences are the ones a codec that round-trips
+-- real places checks itself against.
+local khione = require("@pkg/janis/khione")
+local Voxels = require("@pkg/janis/khione/engine/voxels")
+local Rbx = require("@pkg/janis/khione/engine/rbx/import")
+
+local Instance = khione.Instance
+local Vector3 = khione.Vector3
+local CFrame = khione.CFrame
+local Color3 = khione.Color3
+local Region3 = khione.Region3
+local Enum = khione.Enum
+
+local failures = 0
+local checks = 0
+
+function check(name: string, ok: boolean, detail: string?)
+    checks += 1
+    if ok then
+        print("  ok   " .. name)
+    else
+        failures += 1
+        print("  FAIL " .. name .. (detail != nil and ("  -> " .. detail) or ""))
+    end
+end
+
+local function bytes(list: {number}): buffer
+    local out = buffer.create(#list)
+    for i, v in list do buffer.writeu8(out, i - 1, v) end
+    return out
+end
+
+local function hex(data: buffer, from: number, count: number): string
+    local parts = {}
+    for i = from, math.min(from + count, buffer.len(data)) - 1 do
+        table.insert(parts, string.format("%02x", buffer.readu8(data, i)))
+    end
+    return table.concat(parts, " ")
+end
+
+-- A chunk's body: one voxel's record, then Air to the end.
+local function airRuns(list: {number}, voxels: number)
+    while voxels > 0 do
+        local run = math.min(voxels, 256)
+        table.insert(list, 0x80)
+        table.insert(list, run - 1)
+        voxels -= run
+    end
+end
+
+local function raises(f: () -> ()): boolean
+    return not pcall(f)
+end
+
+print("SmoothGrid")
+do
+    local empty = Voxels.encode(Voxels.new())
+    check("an empty grid is 01 05", buffer.len(empty) == 2 and hex(empty, 0, 2) == "01 05", hex(empty, 0, 2))
+
+    local grid = Voxels.new()
+    Voxels.set(grid, -64, -32, 0, 8, 255)
+    local data = Voxels.encode(grid)
+    check("a chunk's position is interleaved big-endian", hex(data, 2, 12) == "ff ff 00 ff ff 00 ff ff 00 fe ff 00",
+        hex(data, 2, 12))
+    check("one Rock voxel is a bare 08", buffer.readu8(data, 14) == 0x08)
+    check("Air runs as 80 ff ... 80 fe", buffer.len(data) == 2 + 12 + 1 + 127 * 2 + 2
+        and hex(data, 15, 2) == "80 ff" and hex(data, buffer.len(data) - 2, 2) == "80 fe", tostring(buffer.len(data)))
+    local back = Voxels.decode(data)
+    local slot, occ = Voxels.get(back, -64, -32, 0)
+    check("and decodes to the same voxel", slot == 8 and occ == 255 and Voxels.count(back) == 1)
+
+    local two = Voxels.new()
+    Voxels.set(two, 0, 0, 0, 2, 255)
+    Voxels.set(two, 0, 32, 0, 2, 255)
+    local twoData = Voxels.encode(two)
+    -- The first chunk: header, the voxel and its Air.
+    local second = 2 + 12 + 1 + 127 * 2 + 2
+    check("the next chunk is a step from the last", hex(twoData, second, 12) == "00 00 00 00 00 00 00 00 00 00 01 00",
+        hex(twoData, second, 12))
+
+    local partial = Voxels.new()
+    Voxels.set(partial, 0, 0, 0, 6, 100)
+    Voxels.set(partial, 1, 0, 0, 6, 100)
+    check("an occupancy and a run: c6 64 01", hex(Voxels.encode(partial), 14, 3) == "c6 64 01",
+        hex(Voxels.encode(partial), 14, 3))
+
+    local list = { 1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xc8, 90, 0, 200 }
+    airRuns(list, 32767)
+    local liquid = bytes(list)
+    local decoded = Voxels.decode(liquid)
+    local s2, o2 = Voxels.get(decoded, 0, 0, 0)
+    check("a voxel sharing water", s2 == 8 and o2 == 90)
+    local again = Voxels.encode(decoded)
+    check("re-encodes byte for byte", buffer.len(again) == buffer.len(liquid)
+        and hex(again, 0, 40) == hex(liquid, 0, 40), hex(again, 0, 20))
+
+    check("an empty blob is refused", raises(function() Voxels.decode(bytes({})) end))
+    check("version 2 is refused", raises(function() Voxels.decode(bytes({ 2, 5 })) end))
+    check("chunks of 16 are refused", raises(function() Voxels.decode(bytes({ 1, 4 })) end))
+    check("a cut-off chunk is refused", raises(function() Voxels.decode(bytes({ 1, 5, 0, 0 })) end))
+    local over = { 1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    airRuns(over, 32767)
+    table.insert(over, 0x80)
+    table.insert(over, 1)
+    check("a run past the chunk is refused", raises(function() Voxels.decode(bytes(over)) end))
+    local far = { 1, 5, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 }
+    airRuns(far, 32768)
+    check("a chunk out of range is refused", raises(function() Voxels.decode(bytes(far)) end))
+    local twice = { 1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    airRuns(twice, 32768)
+    for _ = 1, 12 do table.insert(twice, 0) end
+    airRuns(twice, 32768)
+    check("the same chunk twice is refused", raises(function() Voxels.decode(bytes(twice)) end))
+    check("an unknown material is refused", raises(function()
+        local l = { 1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 40 }
+        airRuns(l, 32767)
+        Voxels.decode(bytes(l))
+    end))
+end
+
+print("Filling")
+local game = Instance.new("DataModel")
+local workspace = game.Workspace
+local terrain = workspace.Terrain
+check("every Workspace has a Terrain", terrain != nil and terrain:IsA("BasePart") and terrain.Parent == workspace)
+
+terrain:FillBlock(CFrame.new(2, 2, 2), Vector3.new(4, 4, 4), "Grass")
+local one = Region3.new(Vector3.new(0, 0, 0), Vector3.new(4, 4, 4))
+local materials, occupancies = terrain:ReadVoxels(one, 4)
+check("a voxel-sized block fills one voxel", terrain:CountCells() == 1 and materials[1][1][1] == "Grass"
+    and occupancies[1][1][1] == 1, tostring(terrain:CountCells()))
+check("ReadVoxels says its size", materials.Size == Vector3.new(1, 1, 1) and occupancies.Size == Vector3.new(1, 1, 1))
+terrain:Clear()
+check("Clear empties it", terrain:CountCells() == 0)
+
+terrain:FillBlock(CFrame.new(8, 4, 8), Vector3.new(16, 8, 16), Enum.Material.Rock)
+check("a grid-aligned block fills its voxels", terrain:CountCells() == 4 * 2 * 4, tostring(terrain:CountCells()))
+terrain:ReplaceMaterial(Region3.new(Vector3.new(0, 0, 0), Vector3.new(8, 8, 16)), 4, "Rock", "Slate")
+local m2 = terrain:ReadVoxels(Region3.new(Vector3.new(0, 0, 0), Vector3.new(16, 4, 4)), 4)
+check("ReplaceMaterial changes only its region", m2[1][1][1] == "Slate" and m2[2][1][1] == "Slate"
+    and m2[3][1][1] == "Rock", m2[1][1][1] .. " " .. m2[3][1][1])
+terrain:Clear()
+
+terrain:FillBall(Vector3.new(0, 0, 0), 10, "Sand")
+local _, occ = terrain:ReadVoxels(Region3.new(Vector3.new(-16, -4, -4), Vector3.new(16, 0, 0)), 4)
+local centre, edge = occ[4][1][1], occ[7][1][1]
+check("a ball is full at its middle", centre == 1, tostring(centre))
+check("and partly full at its edge", edge > 0 and edge < 1, tostring(edge))
+local before = terrain:CountCells()
+terrain:FillBall(Vector3.new(0, 0, 0), 6, "Air")
+check("filling with Air carves", terrain:CountCells() < before
+    and select(2, terrain:ReadVoxels(Region3.new(Vector3.new(0, 0, 0), Vector3.new(4, 4, 4)), 4))[1][1][1] == 0)
+terrain:Clear()
+
+terrain:FillCylinder(CFrame.new(0, 8, 0), 16, 6, "Ice")
+local cylinder = terrain:CountCells()
+check("FillCylinder fills", cylinder > 20, tostring(cylinder))
+terrain:Clear()
+terrain:FillWedge(CFrame.new(0, 8, 0), Vector3.new(16, 16, 16), "Mud")
+local mw = terrain:ReadVoxels(Region3.new(Vector3.new(-8, 8, -8), Vector3.new(8, 12, 8)), 4)
+check("FillWedge rises to the back", mw[1][1][4] == "Mud" and mw[1][1][1] == "Air")
+terrain:Clear()
+
+local region = Region3.new(Vector3.new(0, 0, 0), Vector3.new(8, 4, 8))
+terrain:WriteVoxels(region, 4,
+    { { { "Snow", "Salt" } }, { { "Air", "Basalt" } } },
+    { { { 1, 0.5 } }, { { 0, 0.25 } } })
+local rm, ro = terrain:ReadVoxels(region, 4)
+check("WriteVoxels then ReadVoxels", rm[1][1][1] == "Snow" and rm[1][1][2] == "Salt" and rm[2][1][1] == "Air"
+    and rm[2][1][2] == "Basalt" and math.abs(ro[1][1][2] - 0.5) < 0.01 and math.abs(ro[2][1][2] - 0.25) < 0.01)
+check("an off-grid region is refused", raises(function()
+    terrain:ReadVoxels(Region3.new(Vector3.new(1, 0, 0), Vector3.new(8, 4, 8)), 4)
+end))
+check("and ExpandToGrid fixes it", Region3.new(Vector3.new(1, -1, 0), Vector3.new(7, 4, 9)):ExpandToGrid(4).Size
+    == Vector3.new(8, 8, 12))
+check("a part material is not a terrain material", raises(function()
+    terrain:FillBlock(CFrame.new(), Vector3.new(4, 4, 4), "Neon")
+end))
+terrain:Clear()
+
+check("cells and the world", terrain:CellCenterToWorld(0, 0, 0) == Vector3.new(2, 2, 2)
+    and terrain:CellCornerToWorld(1, -1, 2) == Vector3.new(4, -4, 8)
+    and terrain:WorldToCell(Vector3.new(5, -0.5, 12)) == Vector3.new(1, -1, 3))
+terrain:SetMaterialColor("Grass", Color3.fromRGB(10, 200, 30))
+check("material colours", terrain:GetMaterialColor("Grass") == Color3.fromRGB(10, 200, 30)
+    and terrain:GetMaterialColor("Rock") == Color3.fromRGB(102, 108, 111))
+local colors = terrain.MaterialColors
+check("MaterialColors is Roblox's 69 bytes", buffer.len(colors) == 69 and buffer.readu8(colors, 6) == 10
+    and buffer.readu8(colors, 7) == 200)
+
+print("Collision")
+terrain:FillBlock(CFrame.new(0, -8, 0), Vector3.new(128, 16, 128), "Grass")
+local hit = workspace:Raycast(Vector3.new(10, 50, 10), Vector3.new(0, -100, 0))
+check("a ray hits the ground", hit != nil and hit.Instance == terrain and math.abs(hit.Position.Y) < 0.01,
+    hit and tostring(hit.Position) or "nil")
+check("with its material and normal", hit != nil and hit.Material == "Grass" and hit.Normal:FuzzyEq(Vector3.yAxis, 1e-3))
+local params = khione.RaycastParams.new()
+params.FilterDescendantsInstances = { terrain }
+check("excluding the Terrain misses it", workspace:Raycast(Vector3.new(10, 50, 10), Vector3.new(0, -100, 0), params) == nil)
+local side = workspace:Raycast(Vector3.new(100, -4, 0), Vector3.new(-100, 0, 0))
+check("from the side", side != nil and math.abs(side.Position.X - 64) < 0.01 and side.Normal:FuzzyEq(Vector3.xAxis, 1e-3),
+    side and tostring(side.Position) or "nil")
+check("a ray that stops short misses", workspace:Raycast(Vector3.new(10, 50, 10), Vector3.new(0, -40, 0)) == nil)
+
+local crate = Instance.new("Part", {
+    Size = Vector3.new(2, 2, 2), Anchored = false, CFrame = CFrame.new(10, 12, 10), Parent = workspace
+})
+local touched = false
+crate.Touched:Connect(function(other) if other == terrain then touched = true end end)
+for _ = 1, 120 do workspace:StepPhysics(1 / 60) end
+check("a part falls onto the ground and rests", math.abs(crate.Position.Y - 1) < 0.05, tostring(crate.Position))
+check("and touches the Terrain", touched)
+
+-- A hill: a ball rolls down it.
+terrain:FillBall(Vector3.new(-30, -6, -30), 22, "Rock")
+local top = workspace:Raycast(Vector3.new(-30, 60, -30), Vector3.new(0, -100, 0))
+check("a hill's top", top != nil and top.Position.Y > 10 and top.Material == "Rock", top and tostring(top.Position) or "nil")
+local slope = workspace:Raycast(Vector3.new(-18, 60, -30), Vector3.new(0, -100, 0))
+check("its side slopes", slope != nil and slope.Normal.X > 0.3 and slope.Normal.Y > 0.3,
+    slope and tostring(slope.Normal) or "nil")
+local ball = Instance.new("Part", {
+    Shape = "Ball", Size = Vector3.new(2, 2, 2), Anchored = false, CFrame = CFrame.new(-22, 20, -30), Parent = workspace
+})
+for _ = 1, 240 do workspace:StepPhysics(1 / 60) end
+check("a ball rolls down the hill", ball.Position.X > -4 and ball.Position.Y < 3, tostring(ball.Position))
+
+terrain.CanCollide = false
+terrain.CanTouch = false
+crate.CFrame = CFrame.new(10, 3, 10)
+crate.AssemblyLinearVelocity = Vector3.zero
+for _ = 1, 30 do workspace:StepPhysics(1 / 60) end
+check("CanCollide false lets parts through", crate.Position.Y < -1, tostring(crate.Position))
+terrain.CanCollide = true
+terrain.CanTouch = true
+
+print("Places")
+do
+    local voxelsBefore = terrain:CountCells()
+    local xml = Rbx.savePlace(game)
+    check("a place saves its terrain", string.find(xml, "<BinaryString name=\"SmoothGrid\">", 1, true) != nil)
+    local other = Instance.new("DataModel")
+    other:LoadPlace(xml)
+    local copy = other.Workspace.Terrain
+    check("and loads it back", copy:CountCells() == voxelsBefore, tostring(copy:CountCells()) .. " / " .. voxelsBefore)
+    check("with its colours", copy:GetMaterialColor("Grass") == Color3.fromRGB(10, 200, 30))
+    local h = other.Workspace:Raycast(Vector3.new(10, 50, 10), Vector3.new(0, -100, 0))
+    check("and its ground", h != nil and h.Instance == copy and math.abs(h.Position.Y) < 0.01,
+        h and (tostring(h.Instance) .. " " .. tostring(h.Position)) or "nil")
+    local count = 0
+    for _, child in other.Workspace:GetChildren() do
+        if child:IsA("Terrain") then count += 1 end
+    end
+    check("into the one Terrain", count == 1)
+    terrain.SmoothGrid = copy.SmoothGrid
+    check("SmoothGrid can be set", terrain:CountCells() == voxelsBefore)
+end
+
+print("Surface")
+do
+    local grid = Voxels.new()
+    for i = 0, 3 do
+        for k = 0, 3 do Voxels.set(grid, i, 0, k, 2, 255) end
+    end
+    local meshes = Voxels.mesh(grid, Voxels.chunk(grid, 0, 0, 0))
+    local quads = 0
+    for _, mesh in meshes do quads += mesh.count // 6 end
+    -- A 4x4x1 slab: 16 on top, 16 under, 4 x 4 round the sides.
+    check("a slab has a quad per face", #meshes == 1 and meshes[1].slot == 2 and quads == 48, tostring(quads))
+    -- Faces on a chunk border whose neighbour is empty still show.
+    local edge = Voxels.new()
+    Voxels.set(edge, 32, 0, 0, 2, 255)
+    local q2 = 0
+    for _, mesh in Voxels.mesh(edge, Voxels.chunk(edge, 1, 0, 0)) do q2 += mesh.count // 6 end
+    check("a voxel on a chunk's border has all six faces", q2 == 6, tostring(q2))
+end
+
+print("")
+print(string.format("%d checks, %d failures", checks, failures))
+if failures > 0 then error("terrain tests failed") end

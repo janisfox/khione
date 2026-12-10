@@ -330,6 +330,38 @@ function Shapes.localHull(part: any): {any}?
     return hull
 end
 
+-- A hull for a convex solid that is not a part: `verts` as { x, y, z }
+-- about its own centre, `faces` as loops of indices into them (either
+-- winding). Terrain's colliders are made this way.
+function Shapes.customHull(verts: {any}, faces: {any}): {any}
+    local template = prepare({ verts = verts, faces = faces })
+    local n = #verts
+    local x, y, z = {}, {}, {}
+    local radius = 0
+    for i = 1, n do
+        x[i], y[i], z[i] = verts[i][1], verts[i][2], verts[i][3]
+        radius = math.max(radius, x[i] * x[i] + y[i] * y[i] + z[i] * z[i])
+    end
+    local nx, ny, nz, d = {}, {}, {}, {}
+    for f = 1, #template.faces do
+        local loop = template.faces[f]
+        local a, b, c = loop[1], loop[2], loop[3]
+        local cx, cy, cz = cross(x[b] - x[a], y[b] - y[a], z[b] - z[a], x[c] - x[a], y[c] - y[a], z[c] - z[a])
+        local len = math.sqrt(cx * cx + cy * cy + cz * cz)
+        nx[f], ny[f], nz[f] = cx / len, cy / len, cz / len
+        d[f] = nx[f] * x[a] + ny[f] * y[a] + nz[f] * z[a]
+    end
+    return {
+        kind = "Hull", ball = false, n = n,
+        x = x, y = y, z = z,
+        faces = template.faces,
+        nx = nx, ny = ny, nz = nz, d = d,
+        axes = template.axes, edges = template.edges,
+        dirEdge = template.dirEdge, edgeDir = template.edgeDir,
+        radius = math.sqrt(radius)
+    }
+end
+
 -- The radius of a sphere about the part's centre that holds all of it.
 function Shapes.boundingRadius(part: any): number
     local size = part._props.Size

@@ -89,6 +89,7 @@ khione.Materials = Materials
 khione.Physics = Physics
 khione.Enum = require("@pkg/janis/khione/engine/enum").Enum
 khione.Ray = require("@pkg/janis/khione/engine/misc").Ray
+khione.Region3 = require("@pkg/janis/khione/engine/region3")
 -- Roblox files: khione.Rbx.loadModel(path, parent), game:LoadPlace(path).
 khione.Rbx = require("@pkg/janis/khione/engine/rbx/import")
 local Sequences = require("@pkg/janis/khione/engine/sequence")
@@ -375,7 +376,13 @@ function khione.new(options: Options?): {any}?
     -- would block, leaving no chance to add anything to the Workspace.
     if options.loop ?? true then
         game._loop = task.spawn(function()
+            -- A script that builds, steps and closes its world by hand
+            -- (a test, a screenshot tool) closes the window before this
+            -- task first runs: then there is nothing to run.
+            if not window:isOpen() then return end
             ui.run(function(events: {any}, dt: number)
+                -- Closed by the script between two frames.
+                if not window:isOpen() then return end
                 return step(game, events, dt)
             end, { fps = options.fps ?? 60 })
         end)

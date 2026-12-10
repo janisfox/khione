@@ -60,6 +60,7 @@ local Content = require("@pkg/janis/khione/engine/content")
 local Meshes = require("@pkg/janis/khione/engine/meshes")
 local Instance = require("@pkg/janis/khione/engine/instance")
 local Physics = require("@pkg/janis/khione/engine/physics")
+local Voxels = require("@pkg/janis/khione/engine/voxels")
 
 -- Loaded on first use: the GUI modules are only needed once a SurfaceGui
 -- turns up, and they need @janis/frost.
@@ -247,6 +248,13 @@ function Renderer.new(window: {any})
         -- renderer: a scene that needed three batches will need them again
         -- next frame.
         batchBuffers = {},
+        -- Terrain: each chunk's GPU meshes, and one uniform buffer per
+        -- terrain draw. Meshing stops for the frame once this many seconds
+        -- have gone on it, so a big place appears over a few frames rather
+        -- than in one long one; tests set it to math.huge.
+        terrainChunks = setmetatable({}, { __mode = "k" }),
+        terrainBuffers = {},
+        terrainBudget = 0.03,
 
         -- Reused every frame, so a steady scene allocates little here.
         sceneBytes = buffer.create(SCENE_BYTES),
@@ -406,6 +414,7 @@ function methods.collect(self, root: {any}, planes: {number}, eye: any, inViewpo
     local culled = 0
     local ex, ey, ez = eye.X, eye.Y, eye.Z
 
+    self.terrain = nil
     local function walk(node)
         local children = node._children
         for i = 1, #children do
@@ -413,7 +422,10 @@ function methods.collect(self, root: {any}, planes: {number}, eye: any, inViewpo
             local props = child._props
             local ancestry = child._class.ancestry
 
-            if ancestry.BasePart then
+            if child._class.name == "Terrain" then
+                -- Drawn from its voxels by stageTerrain, not as a box.
+                if node == root and not inViewport and self.terrain == nil then self.terrain = child end
+            elseif ancestry.BasePart then
                 local transparency = props.Transparency
                 local cf = props.CFrame
                 local size = props.Size
@@ -1167,6 +1179,119 @@ function methods.stageViewport(self, index: number, viewport: any, width: number
     return { scene = scene, batches = batches }
 end
 
+-- The terrain's draws: one per material per chunk, each with its own
+-- uniform buffer holding a single instance at the origin. Returns the
+-- opaque draws and the water's.
+local IDENTITY_ROWS = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 }
+local DEFAULT_TERRAIN_COLORS = Voxels.defaultColors()
+
+-- A terrain material's colour, 0..1: Terrain:SetMaterialColor's, or
+-- Roblox's default; the Terrain's WaterColor for water.
+local function terrainColor(terrain: any, slot: number): (number, number, number)
+    if slot == 1 then
+        local c = terrain._props.WaterColor
+        return c.R, c.G, c.B
+    end
+    local name = Voxels.material(slot)
+    local colors = terrain._colors
+    local rgb = colors != nil and colors[name] or DEFAULT_TERRAIN_COLORS[name] or { 128, 128, 128 }
+    return rgb[1] / 255, rgb[2] / 255, rgb[3] / 255
+end
+
+function methods.terrainBuffer(self, index: number)
+    local existing = self.terrainBuffers[index]
+    if existing != nil then return existing end
+    local created = self.device:buffer(MAX_INSTANCES * INSTANCE_STRIDE, "uniform")
+    self.terrainBuffers[index] = created
+    return created
+end
+
+local function freeTerrainMeshes(entry: any)
+    for _, mesh in entry.meshes do
+        mesh.vertices:close()
+        mesh.indices:close()
+    end
+    entry.meshes = {}
+end
+
+function methods.stageTerrain(self, planes: {number}): ({any}, {any})
+    local terrain = self.terrain
+    local opaqueDraws, waterDraws = {}, {}
+    self.stats.terrain = 0
+    if terrain == nil or terrain._grid == nil or not terrain._props.Visible then return opaqueDraws, waterDraws end
+    local grid = terrain._grid
+    local started = os.clock()
+    local budget = self.terrainBudget
+    local cache = self.terrainChunks
+    local bytes = buffer.create(INSTANCE_STRIDE)
+    local count = 0
+    local water = terrain._props
+    local waterAlpha = 1 - water.WaterTransparency
+
+    for _, chunk in grid.chunks do
+        if chunk.filled > 0 then
+            local entry = cache[chunk]
+            local stamp = Voxels.stamp(grid, chunk)
+            if (entry == nil or entry.stamp != stamp) and (entry == nil or os.clock() - started < budget) then
+                if entry == nil then
+                    entry = { meshes = {} }
+                    cache[chunk] = entry
+                end
+                freeTerrainMeshes(entry)
+                for _, data in Voxels.mesh(grid, chunk) do
+                    if data.count > 0 then
+                        table.insert(entry.meshes, {
+                            slot = data.slot,
+                            vertices = self.device:buffer(data.vertices, "vertex"),
+                            indices = self.device:buffer(data.indices, "index"),
+                            count = data.count,
+                            format = "u32",
+                            centre = data.centre,
+                            radius = data.radius
+                        })
+                    end
+                end
+                entry.stamp = stamp
+            end
+            for _, mesh in entry.meshes do
+                local c = mesh.centre
+                if sphereVisible(planes, c[1], c[2], c[3], mesh.radius) then
+                    local slot = mesh.slot
+                    local name = Voxels.material(slot)
+                    local material = Materials.get(name)
+                    local r, g, b = terrainColor(terrain, slot)
+                    for i = 1, 16 do buffer.writef32(bytes, (i - 1) * 4, IDENTITY_ROWS[i]) end
+                    buffer.writef32(bytes, 64, r)
+                    buffer.writef32(bytes, 68, g)
+                    buffer.writef32(bytes, 72, b)
+                    buffer.writef32(bytes, 76, slot == 1 and waterAlpha or 1)
+                    buffer.writef32(bytes, 80, 1)
+                    buffer.writef32(bytes, 84, 1)
+                    buffer.writef32(bytes, 88, 1)
+                    buffer.writef32(bytes, 92, material.Shine)
+                    buffer.writef32(bytes, 96, -1)
+                    buffer.writef32(bytes, 100, material.Pattern)
+                    buffer.writef32(bytes, 104, slot == 1 and water.WaterReflectance * 0.25 or 0)
+                    buffer.writef32(bytes, 108, 0)
+                    count += 1
+                    local target = self:terrainBuffer(count)
+                    target:write(bytes, 0)
+                    local draw = { buffer = target, count = 1, mesh = mesh }
+                    if slot == 1 and waterAlpha < 1 then
+                        draw.pipeline = self.blendPipeline
+                        table.insert(waterDraws, draw)
+                    else
+                        draw.pipeline = self.opaquePipeline
+                        table.insert(opaqueDraws, draw)
+                    end
+                end
+            end
+        end
+    end
+    self.stats.terrain = count
+    return opaqueDraws, waterDraws
+end
+
 -- Turns what `collect` found into batches: per-part data written into
 -- uniform buffers, one instanced draw each. Opaque parts first, then the
 -- transparent ones far to near.
@@ -1292,6 +1417,11 @@ function methods.render(self, workspace: {any}, lighting: {any}, camera: {any}, 
     -- the command buffer either way, so doing them first is honest about
     -- what happens, and it holds the window's next image for less time.
     local batches = self:stageCollected(eye, casterIndexOf)
+    -- Terrain's opaque surfaces with the opaque parts, its water after
+    -- the transparent ones.
+    local terrainOpaque, terrainWater = self:stageTerrain(planes)
+    for i = #terrainOpaque, 1, -1 do table.insert(batches, 1, terrainOpaque[i]) end
+    for _, draw in terrainWater do table.insert(batches, draw) end
     local decalDraws = self:stageDecals(planes, casterIndexOf)
     stats.decals = #decalDraws
     local glowCount = self:stageGlow(workspace, lighting, camera, viewProjection, lights)
@@ -1410,6 +1540,9 @@ end
 function methods.close(self)
     for _, batch in self.batchBuffers do batch:close() end
     self.batchBuffers = {}
+    for _, b in self.terrainBuffers do b:close() end
+    self.terrainBuffers = {}
+    for _, entry in self.terrainChunks do freeTerrainMeshes(entry) end
     self.sceneBuffer:close()
     for _, scene in self.viewportScenes ?? {} do scene:close() end
     self.lightBuffer:close()
