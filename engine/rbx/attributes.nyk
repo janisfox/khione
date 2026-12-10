@@ -1,0 +1,143 @@
+-- Roblox's serialised attributes (the AttributesSerialize property): a
+-- count, then for each attribute its name, a type byte and the value, all
+-- little-endian. Decoded into Khione values.
+
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+local Vector2 = require("@pkg/janis/khione/engine/vector2")
+local Color3 = require("@pkg/janis/khione/engine/color3")
+local CFrame = require("@pkg/janis/khione/engine/cframe")
+local UDims = require("@pkg/janis/khione/engine/udim")
+local BrickColor = require("@pkg/janis/khione/engine/brickcolor")
+local Sequences = require("@pkg/janis/khione/engine/sequence")
+
+local Attributes = {}
+
+local AXES = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { -1, 0, 0 }, { 0, -1, 0 }, { 0, 0, -1 } }
+
+-- Decodes AttributesSerialize bytes (a buffer) into { name = value }. Values of a
+-- type Khione has no equivalent for stop the decoding there, since their
+-- length is unknown; what came before is kept.
+function Attributes.decode(data: any): {[string]: any}
+    local out = {}
+    local b: buffer = type(data) == "string" and buffer.fromstring(data) or data
+    local size = buffer.len(b)
+    if size == 0 then return out end
+    local pos = 0
+
+    local function need(n: number)
+        if pos + n > size then error("attributes are truncated") end
+    end
+    local function u8(): number need(1); local v = buffer.readu8(b, pos); pos += 1; return v end
+    local function u32(): number need(4); local v = buffer.readu32(b, pos); pos += 4; return v end
+    local function i32(): number need(4); local v = buffer.readi32(b, pos); pos += 4; return v end
+    local function f32(): number need(4); local v = buffer.readf32(b, pos); pos += 4; return v end
+    local function f64(): number need(8); local v = buffer.readf64(b, pos); pos += 8; return v end
+    local function str(): string
+        local n = u32()
+        need(n)
+        local v = buffer.readstring(b, pos, n)
+        pos += n
+        return v
+    end
+    local function vector3() return Vector3.new(f32(), f32(), f32()) end
+
+    local count = u32()
+    for _ = 1, count do
+        local name = str()
+        local kind = u8()
+        local value
+        if kind == 0x02 then
+            value = str()
+        elseif kind == 0x03 then
+            value = u8() != 0
+        elseif kind == 0x05 then
+            value = f32()
+        elseif kind == 0x06 then
+            value = f64()
+        elseif kind == 0x09 then
+            local scale = f32()
+            value = UDims.UDim.new(scale, i32())
+        elseif kind == 0x0A then
+            local xs = f32()
+            local xo = i32()
+            local ys = f32()
+            value = UDims.UDim2.new(xs, xo, ys, i32())
+        elseif kind == 0x0E then
+            local number = u32()
+            local ok, color = pcall(BrickColor.new, number)
+            value = ok and color or nil
+        elseif kind == 0x0F then
+            value = Color3.new(f32(), f32(), f32())
+        elseif kind == 0x10 then
+            value = Vector2.new(f32(), f32())
+        elseif kind == 0x11 then
+            value = vector3()
+        elseif kind == 0x14 then
+            local position = vector3()
+            local id = u8()
+            if id == 0 then
+                local r = {}
+                for i = 1, 9 do r[i] = f32() end
+                value = CFrame.new(position.X, position.Y, position.Z,
+                    r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9])
+            else
+                local index = id - 1
+                local r0, r1 = AXES[index // 6 + 1], AXES[index % 6 + 1]
+                if r0 == nil or r1 == nil then
+                    value = CFrame.new(position)
+                else
+                    local r2 = {
+                        r0[2] * r1[3] - r0[3] * r1[2],
+                        r0[3] * r1[1] - r0[1] * r1[3],
+                        r0[1] * r1[2] - r0[2] * r1[1]
+                    }
+                    value = CFrame.new(position.X, position.Y, position.Z,
+                        r0[1], r0[2], r0[3], r1[1], r1[2], r1[3], r2[1], r2[2], r2[3])
+                end
+            end
+        elseif kind == 0x15 then
+            str() -- the enum's name
+            value = u32()
+        elseif kind == 0x17 then
+            local n = u32()
+            local points = {}
+            for _ = 1, n do
+                local envelope = f32()
+                local time = f32()
+                table.insert(points, Sequences.NumberSequenceKeypoint.new(time, f32(), envelope))
+            end
+            local ok, sequence = pcall(Sequences.NumberSequence.new, points)
+            value = ok and sequence or nil
+        elseif kind == 0x19 then
+            local n = u32()
+            local points = {}
+            for _ = 1, n do
+                f32() -- envelope
+                local time = f32()
+                local color = Color3.new(math.clamp(f32(), 0, 1), math.clamp(f32(), 0, 1), math.clamp(f32(), 0, 1))
+                table.insert(points, Sequences.ColorSequenceKeypoint.new(time, color))
+            end
+            local ok, sequence = pcall(Sequences.ColorSequence.new, points)
+            value = ok and sequence or nil
+        elseif kind == 0x1B then
+            local min = f32()
+            value = Sequences.NumberRange.new(min, math.max(min, f32()))
+        elseif kind == 0x1C then
+            -- A Rect, kept as its two corners.
+            value = { Min = Vector2.new(f32(), f32()), Max = Vector2.new(f32(), f32()) }
+        elseif kind == 0x21 then
+            -- A Font: weight, style, family, cached face.
+            local weight = buffer.readu16(b, pos)
+            pos += 2
+            u8()
+            value = str()
+            str()
+        else
+            break
+        end
+        if value != nil then out[name] = value end
+    end
+    return out
+end
+
+return table.freeze(Attributes)

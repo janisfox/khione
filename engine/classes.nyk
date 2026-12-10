@@ -941,6 +941,20 @@ Instance.defineClass({
         FindService = function(self, className: string)
             checks.string(className, "FindService")
             return self:FindFirstChildOfClass(className)
+        end,
+
+        -- Loads a Roblox place (.rbxl or .rbxlx) into this DataModel; see
+        -- engine/rbx/import.nyk. Returns a report of what did not come
+        -- across. `options.clear` empties the Workspace and Lighting first.
+        LoadPlace = function(self, path: any, options: {any}?)
+            return require("@pkg/janis/khione/engine/rbx/import").loadPlace(self, path, options)
+        end,
+
+        -- The instances in a Roblox model file (.rbxm or .rbxmx), unparented,
+        -- as Roblox's game:GetObjects.
+        GetObjects = function(self, path: any): {any}
+            local roots = require("@pkg/janis/khione/engine/rbx/import").loadModel(path)
+            return roots
         end
     }
 })

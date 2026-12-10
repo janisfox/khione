@@ -1,0 +1,535 @@
+-- Roblox files into Khione instances.
+--
+--     local parts, report = Rbx.loadModel("tower.rbxm", workspace)
+--     local report = Rbx.loadPlace(game, "level.rbxl")
+--
+-- Both formats (binary .rbxl/.rbxm and XML .rbxlx/.rbxmx, LZ4 or zstd
+-- compressed) decode into one neutral tree (engine/rbx/binary.nyk,
+-- engine/rbx/xml.nyk), which is then turned into instances here:
+--
+--   * Classes Khione has are made as themselves. Any other becomes a
+--     Folder of the same name, with a "RobloxClass" attribute, so nothing
+--     under it is lost and scripts can still find it by name.
+--   * Properties are set by name, through the normal setters, so they are
+--     checked like any other assignment. The names Roblox serialises under
+--     an old spelling ("size", "shape", "Color3uint8") are renamed, enum
+--     numbers become Khione's enum strings, and a property Khione lacks is
+--     skipped and counted in the report.
+--   * References (Part0, Adornee, PrimaryPart, ObjectValue.Value) are set
+--     last, once every instance exists, and joints after the parts they
+--     join have been placed.
+--   * Attributes and CollectionService tags come across.
+--
+-- Scripts keep their Source but do not run: Khione scripts are Neyuki
+-- modules, not Luau source evaluated at runtime.
+
+local fs = require("@neyuki/fs")
+
+local Instance = require("@pkg/janis/khione/engine/instance")
+local Vector3 = require("@pkg/janis/khione/engine/vector3")
+local Vector2 = require("@pkg/janis/khione/engine/vector2")
+local Color3 = require("@pkg/janis/khione/engine/color3")
+local CFrame = require("@pkg/janis/khione/engine/cframe")
+local UDims = require("@pkg/janis/khione/engine/udim")
+local BrickColor = require("@pkg/janis/khione/engine/brickcolor")
+local PhysicalProperties = require("@pkg/janis/khione/engine/physicalproperties")
+local Materials = require("@pkg/janis/khione/engine/materials")
+local Sequences = require("@pkg/janis/khione/engine/sequence")
+local Binary = require("@pkg/janis/khione/engine/rbx/binary")
+local Xml = require("@pkg/janis/khione/engine/rbx/xml")
+local Attributes = require("@pkg/janis/khione/engine/rbx/attributes")
+
+local UDim = UDims.UDim
+local UDim2 = UDims.UDim2
+
+local Rbx = {}
+
+-- ENUMS -------------------------------------------------------------------
+
+-- Roblox enum items by number, for the enums Khione's properties take.
+local function enum(names: {string}, first: number?): {[number]: string}
+    local out = {}
+    for i, name in names do out[(first ?? 0) + i - 1] = name end
+    return out
+end
+
+local NORMAL_ID = enum({ "Right", "Top", "Back", "Left", "Bottom", "Front" })
+local AUTOMATIC = enum({ "None", "X", "Y", "XY" })
+
+local TOKENS = {
+    Shape = enum({ "Ball", "Block", "Cylinder", "Wedge", "CornerWedge" }),
+    MeshType = enum({ "Head", "Torso", "Wedge", "Sphere", "Cylinder", "FileMesh", "Brick", "Prism",
+        "Pyramid", "ParallelRamp", "RightAngleRamp", "CornerWedge" }),
+    Face = NORMAL_ID,
+    TextXAlignment = { [0] = "Left", [1] = "Right", [2] = "Center" },
+    TextYAlignment = { [0] = "Top", [1] = "Center", [2] = "Bottom" },
+    FillDirection = enum({ "Horizontal", "Vertical" }),
+    HorizontalAlignment = { [0] = "Center", [1] = "Left", [2] = "Right" },
+    VerticalAlignment = { [0] = "Center", [1] = "Top", [2] = "Bottom" },
+    SortOrder = { [0] = "Name", [1] = "LayoutOrder", [2] = "LayoutOrder" },
+    ScaleType = { [0] = "Stretch", [1] = "Stretch", [2] = "Stretch", [3] = "Fit", [4] = "Crop" },
+    SizeConstraint = enum({ "RelativeXY", "RelativeXX", "RelativeYY" }),
+    AutomaticSize = AUTOMATIC,
+    AutomaticCanvasSize = AUTOMATIC,
+    TextTruncate = { [0] = "None", [1] = "AtEnd", [2] = "AtEnd" },
+    ScrollingDirection = { [1] = "X", [2] = "Y", [4] = "XY" },
+    ZIndexBehavior = enum({ "Global", "Sibling" }),
+    ApplyStrokeMode = enum({ "Contextual", "Border" }),
+    AspectType = enum({ "FitWithinMaxSize", "ScaleWithParentSize" }),
+    DominantAxis = enum({ "Width", "Height" }),
+    StartCorner = enum({ "TopLeft", "TopRight", "BottomLeft", "BottomRight" }),
+    ResampleMode = enum({ "Default", "Pixelated" }),
+    ActuatorType = enum({ "None", "Motor", "Servo" }),
+    AngularActuatorType = enum({ "None", "Motor", "Servo" }),
+    Style = enum({ "AlternatingSupports", "BridgeStyleSupports", "NoSupports" }),
+    CameraType = enum({ "Fixed", "Attach", "Watch", "Track", "Follow", "Custom", "Scriptable", "Orbital" }),
+    RunContext = enum({ "Legacy", "Server", "Client", "Plugin" }),
+    LineJoinMode = enum({ "Round", "Bevel", "Miter" }),
+    EasingStyle = enum({ "Linear", "Sine", "Back", "Quad", "Quart", "Quint", "Bounce", "Elastic",
+        "Exponential", "Circular", "Cubic" }),
+    EasingDirection = enum({ "In", "Out", "InOut" }),
+    RelativeTo = enum({ "Attachment0", "Attachment1", "World" }),
+    VelocityConstraintMode = enum({ "Line", "Plane", "Vector" }),
+    Mode = enum({ "OneAttachment", "TwoAttachment" }),
+    ActuatorRelativeTo = enum({ "Attachment0", "Attachment1", "World" })
+}
+
+-- Names Roblox writes to files that differ from the property's name.
+local ALIASES = {
+    size = "Size",
+    shape = "Shape",
+    Color3uint8 = "Color",
+    Velocity = "AssemblyLinearVelocity",
+    RotVelocity = "AssemblyAngularVelocity",
+    WorldPivotData = "WorldPivot",
+    CoordinateFrame = "CFrame",
+    CustomPhysicalProperties = "CustomPhysicalProperties",
+    ResamplerMode = "ResampleMode",
+    MaxActivationDistance = "MaxActivationDistance",
+    Font = false,              -- the Font enum; FontFace carries the same font
+    formFactorRaw = false,
+    FormFactor = false,
+    CollisionGroupId = false,  -- CollisionGroup, a string, is written too
+    MaterialVariantSerialized = false,
+    SourceAssetId = false,
+    HistoryId = false,
+    UniqueId = false,
+    Capabilities = false,
+    DefinesCapabilities = false,
+    ScriptGuid = false,
+    NeedsPivotMigration = false,
+    ModelMeshData = false,
+    ModelStreamingMode = false,
+    LevelOfDetail = false,
+    PhysicsGrid = false,
+    PhysicalConfigData = false,
+    ChildData = false,
+    MeshData = false,
+    CurrentCamera = false,     -- the place's camera becomes the game's
+    DistributedGameTime = false,
+    PivotOffset = false
+}
+
+-- Per-face settings from before Roblox had welds; Khione has no surfaces.
+local function legacy(name: string): boolean
+    return string.find(name, "Surface$") != nil or string.find(name, "SurfaceInput$") != nil
+        or string.find(name, "Param[AB]$") != nil
+end
+
+-- Roblox's defaults where Khione's differ, for files that leave them out
+-- (Studio writes every property; hand-written and tool-made files may not).
+local ROBLOX_DEFAULTS = {
+    { class = "BasePart", name = "Anchored", value = false }
+}
+
+-- The properties set first, since others are measured against them.
+local FIRST = { Shape = 1, Size = 2, MeshType = 3 }
+
+-- Classes that are services in a place: Workspace and Lighting are merged
+-- into the game's; the rest come from GetService.
+local SERVICE = {
+    Workspace = true, Lighting = true, ReplicatedStorage = true, ReplicatedFirst = true,
+    ServerStorage = true, ServerScriptService = true, StarterGui = true, StarterPack = true,
+    StarterPlayer = true, Players = true, Teams = true, SoundService = true, Chat = true,
+    TweenService = true, Debris = true, PhysicsService = true, CollectionService = true,
+    TextService = true, HttpService = true, ContextActionService = true, GuiService = true
+}
+
+-- VALUES ------------------------------------------------------------------
+
+local SKIP = {} -- a sentinel: this value is not set
+
+local function cframe(v: any): any
+    local r = v.r
+    return CFrame.new(v.x, v.y, v.z, r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9])
+end
+
+-- "rbxasset://fonts/families/GothamSSm.json" -> "GothamSSm".
+local function fontFamily(url: string): string
+    local name = string.match(url, "([^/]+)%.json$")
+    return name ?? url
+end
+
+-- A neutral value as the Khione value for property `name`, or SKIP.
+local function convert(prop: any, name: string): any
+    local kind, v = prop.type, prop.value
+    if kind == "bytes" or kind == "SharedString" or kind == "Bytecode" then
+        return SKIP
+    elseif kind == "int" and (name == "BrickColor" or name == "TeamColor") then
+        -- Older XML writes BrickColors as plain numbers.
+        local ok, color = pcall(BrickColor.new, v)
+        return ok and color or SKIP
+    elseif kind == "string" or kind == "bool" or kind == "int" or kind == "float" or kind == "double"
+        or kind == "int64" or kind == "Content" then
+        if type(v) == "number" and v != v then return SKIP end -- NaN
+        return v
+    elseif kind == "token" then
+        if name == "Material" then return Materials.fromId(v) ?? SKIP end
+        local names = TOKENS[name]
+        if names == nil then return SKIP end
+        return names[v] ?? SKIP
+    elseif kind == "Vector3" or kind == "Vector3int16" then
+        return Vector3.new(v.x, v.y, v.z)
+    elseif kind == "Vector2" then
+        return Vector2.new(v.x, v.y)
+    elseif kind == "Color3" then
+        return Color3.new(math.clamp(v.r, 0, 1), math.clamp(v.g, 0, 1), math.clamp(v.b, 0, 1))
+    elseif kind == "Color3uint8" then
+        return Color3.fromRGB(v.r, v.g, v.b)
+    elseif kind == "CFrame" then
+        return cframe(v)
+    elseif kind == "OptionalCFrame" then
+        if v == false then return SKIP end
+        return cframe(v)
+    elseif kind == "UDim" then
+        return UDim.new(v.s, v.o)
+    elseif kind == "UDim2" then
+        return UDim2.new(v.xs, v.xo, v.ys, v.yo)
+    elseif kind == "BrickColor" then
+        local ok, color = pcall(BrickColor.new, v)
+        return ok and color or SKIP
+    elseif kind == "NumberSequence" then
+        if #v < 2 then return SKIP end
+        local points = {}
+        for _, k in v do
+            table.insert(points, Sequences.NumberSequenceKeypoint.new(k.t, k.v, k.e))
+        end
+        local ok, sequence = pcall(Sequences.NumberSequence.new, points)
+        return ok and sequence or SKIP
+    elseif kind == "ColorSequence" then
+        if #v < 2 then return SKIP end
+        local points = {}
+        for _, k in v do
+            table.insert(points, Sequences.ColorSequenceKeypoint.new(k.t,
+                Color3.new(math.clamp(k.r, 0, 1), math.clamp(k.g, 0, 1), math.clamp(k.b, 0, 1))))
+        end
+        local ok, sequence = pcall(Sequences.ColorSequence.new, points)
+        return ok and sequence or SKIP
+    elseif kind == "NumberRange" then
+        return Sequences.NumberRange.new(v.min, math.max(v.min, v.max))
+    elseif kind == "PhysicalProperties" then
+        if not v.custom then return nil end
+        local ok, value = pcall(PhysicalProperties.new, v.density, v.friction, v.elasticity,
+            v.frictionWeight, v.elasticityWeight)
+        return ok and value or SKIP
+    elseif kind == "Font" then
+        return fontFamily(v.family)
+    end
+    return SKIP
+end
+
+-- "14:30:00" -> 14.5.
+local function clockTime(text: string): number?
+    local h, m, s = string.match(text, "^%s*(%-?%d+):(%d+):?(%d*)")
+    if h == nil then return nil end
+    return tonumber(h) + tonumber(m) / 60 + (tonumber(s) ?? 0) / 3600
+end
+
+-- BUILDING ----------------------------------------------------------------
+
+local function newReport(): {any}
+    return {
+        created = 0,
+        -- class name -> how many became Folders
+        unknownClasses = {},
+        -- "Class.Property" -> how many were not set
+        skippedProperties = {},
+        warnings = {}
+    }
+end
+
+local function skipped(report: any, className: string, name: string)
+    local key = className .. "." .. name
+    report.skippedProperties[key] = (report.skippedProperties[key] ?? 0) + 1
+end
+
+-- Sets an item's properties on `instance`. References are queued in
+-- `refs` for later.
+local function applyProperties(instance: any, item: any, report: any, refs: {any})
+    local props = item.props
+    local className = item.class
+    -- A class Khione lacks became a Folder: its properties are not a
+    -- Folder's, so only its attributes and tags are kept.
+    if instance._class.name == "Folder" and className != "Folder" then
+        props = { AttributesSerialize = props.AttributesSerialize, Tags = props.Tags }
+    end
+    local ordered = {}
+    for name, prop in props do
+        local target = ALIASES[name]
+        if target == nil then target = name end
+        if target != false and not legacy(name) then
+            table.insert(ordered, { name = name, target = target, prop = prop })
+        end
+    end
+    table.sort(ordered, function(a, b)
+        local fa, fb = FIRST[a.target] ?? 99, FIRST[b.target] ?? 99
+        if fa != fb then return fa < fb end
+        return a.target < b.target
+    end)
+
+    for _, default in ROBLOX_DEFAULTS do
+        if props[default.name] == nil and instance:IsA(default.class) then
+            pcall(function() instance[default.name] = default.value end)
+        end
+    end
+
+    for _, entry in ordered do
+        local name, target, prop = entry.name, entry.target, entry.prop
+        if target == "Name" then
+            -- Already set when the instance was made.
+        elseif target == "AttributesSerialize" then
+            if type(prop.value) == "buffer" and buffer.len(prop.value) > 0 then
+                local ok, attributes = pcall(Attributes.decode, prop.value)
+                if ok then
+                    for key, value in attributes do
+                        pcall(function() instance:SetAttribute(key, value) end)
+                    end
+                else
+                    table.insert(report.warnings, className .. " attributes: " .. tostring(attributes))
+                end
+            end
+        elseif target == "Tags" then
+            -- Tags separated by zero bytes.
+            local bytes = prop.value
+            if type(bytes) == "buffer" then
+                local start = 0
+                local size = buffer.len(bytes)
+                for i = 0, size do
+                    if i == size or buffer.readu8(bytes, i) == 0 then
+                        if i > start then instance:AddTag(buffer.readstring(bytes, start, i - start)) end
+                        start = i + 1
+                    end
+                end
+            end
+        elseif target == "TimeOfDay" then
+            local hours = clockTime(prop.value)
+            if hours != nil then pcall(function() instance.ClockTime = hours % 24 end) end
+        elseif target == "BrickColor" and props.Color3uint8 != nil then
+            -- Color carries the same colour exactly.
+        elseif prop.type == "Ref" then
+            table.insert(refs, { instance = instance, name = target, item = prop.value, className = className })
+        else
+            local value = convert(prop, target)
+            if value == SKIP then
+                skipped(report, className, target)
+            else
+                local ok = pcall(function() instance[target] = value end)
+                if not ok then skipped(report, className, target) end
+            end
+        end
+    end
+end
+
+-- Makes the instance for one item, without its children or parent.
+local function create(item: any, report: any): any
+    local className = item.class
+    local instance = nil
+    if Instance.isClass(className) and not SERVICE[className] and className != "DataModel"
+        and className != "Game" and className != "PlayerGui" then
+        local ok, made = pcall(Instance.new, className)
+        if ok then instance = made end
+    end
+    if instance == nil then
+        instance = Instance.new("Folder")
+        instance:SetAttribute("RobloxClass", className)
+        report.unknownClasses[className] = (report.unknownClasses[className] ?? 0) + 1
+    end
+    local name = item.props.Name
+    if name != nil and type(name.value) == "string" then
+        instance.Name = name.value
+    end
+    report.created += 1
+    return instance
+end
+
+-- Builds the subtree under `item` into `parent`. Instances are made and
+-- given their properties top down, then parented bottom up, so a parent's
+-- ChildAdded sees a finished child.
+local function build(item: any, parent: any?, report: any, refs: {any}, made: {any}): any
+    local instance = create(item, report)
+    made[item] = instance
+    applyProperties(instance, item, report, refs)
+    for _, child in item.children do
+        build(child, instance, report, refs, made)
+    end
+    if parent != nil then instance.Parent = parent end
+    return instance
+end
+
+local function resolveRefs(refs: {any}, made: {any}, report: any)
+    -- Joints last: a weld measures where its parts are when it is made.
+    table.sort(refs, function(a, b)
+        local ja = a.instance._class.ancestry.JointInstance or a.instance._class.ancestry.WeldConstraint
+        local jb = b.instance._class.ancestry.JointInstance or b.instance._class.ancestry.WeldConstraint
+        if ja != jb then return not ja end
+        return false
+    end)
+    for _, ref in refs do
+        local target = ref.item != nil and made[ref.item] or nil
+        if ref.item != nil and target == nil then
+            skipped(report, ref.className, ref.name)
+        elseif target != nil or ref.name != "Parent" then
+            local ok = pcall(function() ref.instance[ref.name] = target end)
+            if not ok and target != nil then skipped(report, ref.className, ref.name) end
+        end
+    end
+end
+
+-- DECODING ----------------------------------------------------------------
+
+-- The neutral tree of a file's bytes (a string or buffer) of either format.
+function Rbx.decode(data: any): {any}
+    if Binary.is(data) then return Binary.decode(data) end
+    local text = type(data) == "string" and data or buffer.tostring(data)
+    if Xml.is(text) then return Xml.decode(text) end
+    error("not a Roblox file: expected a binary (<roblox!) or XML (<roblox) model or place")
+end
+
+-- Reads a file, or passes bytes through.
+local function source(pathOrData: any): any
+    if type(pathOrData) == "buffer" then return pathOrData end
+    if type(pathOrData) != "string" then error("expected a path or the file's contents") end
+    if string.sub(pathOrData, 1, 7) == "<roblox" then return pathOrData end
+    return fs.readBuffer(pathOrData)
+end
+
+function Rbx.readFile(path: string): {any}
+    return Rbx.decode(source(path))
+end
+
+-- The instances of a tree's roots, parented to `parent` if given.
+function Rbx.instances(tree: any, parent: any?): ({any}, {any})
+    local report = newReport()
+    for _, w in tree.warnings do table.insert(report.warnings, w) end
+    local refs, made = {}, {}
+    local roots = {}
+    for _, item in tree.roots do
+        table.insert(roots, build(item, parent, report, refs, made))
+    end
+    resolveRefs(refs, made, report)
+    return roots, report
+end
+
+-- Loads a model file (or bytes) and returns its top-level instances,
+-- parented to `parent` when given, and a report.
+function Rbx.loadModel(pathOrData: any, parent: any?): ({any}, {any})
+    return Rbx.instances(Rbx.decode(source(pathOrData)), parent)
+end
+
+-- Loads a place into a DataModel: the Workspace's and Lighting's
+-- properties and children into the game's own, the other services through
+-- GetService, and the StarterGui's ScreenGuis also into the PlayerGui, as
+-- a player who just joined would have them. With `options.clear`, the
+-- Workspace (but for its Camera) and Lighting are emptied first.
+function Rbx.loadPlace(game: any, pathOrData: any, options: {any}?): {any}
+    local tree = Rbx.decode(source(pathOrData))
+    local report = newReport()
+    for _, w in tree.warnings do table.insert(report.warnings, w) end
+    local refs, made = {}, {}
+    local workspace = game:FindFirstChildOfClass("Workspace")
+    local lighting = game:FindFirstChildOfClass("Lighting")
+
+    if options != nil and options.clear then
+        for _, child in workspace:GetChildren() do
+            if not child:IsA("Camera") then child:Destroy() end
+        end
+        for _, child in lighting:GetChildren() do child:Destroy() end
+    end
+
+    local starterGui = nil
+    for _, item in tree.roots do
+        local className = item.class
+        local service = nil
+        if className == "Workspace" then
+            service = workspace
+        elseif className == "Lighting" then
+            service = lighting
+        elseif SERVICE[className] then
+            local ok, found = pcall(function() return game:GetService(className) end)
+            if ok then service = found end
+        end
+
+        if service != nil then
+            made[item] = service
+            local props = table.clone(item.props)
+            props.Name = nil
+            applyProperties(service, { class = className, props = props }, report, refs)
+            for _, child in item.children do
+                if className == "Workspace" and child.class == "Camera" and workspace.CurrentCamera != nil then
+                    -- The place's camera is the game's camera.
+                    local camera = workspace.CurrentCamera
+                    made[child] = camera
+                    local props2 = table.clone(child.props)
+                    props2.Name = nil
+                    applyProperties(camera, { class = "Camera", props = props2 }, report, refs)
+                else
+                    build(child, service, report, refs, made)
+                end
+            end
+            if className == "StarterGui" then starterGui = service end
+        elseif #item.children > 0 then
+            -- A service Khione does not have, kept as a Folder under the
+            -- game only if there is something in it. (XML files do not say
+            -- which items are services, so an empty one is never kept.)
+            build(item, game, report, refs, made)
+        end
+    end
+
+    resolveRefs(refs, made, report)
+
+    -- What a player sees on joining: a copy of each ScreenGui.
+    if starterGui != nil then
+        local playerGui = game:FindFirstChildOfClass("PlayerGui")
+        if playerGui != nil then
+            for _, child in starterGui:GetChildren() do
+                if child:IsA("LayerCollector") or child:IsA("ScreenGui") then
+                    local ok, copy = pcall(function() return child:Clone() end)
+                    if ok and copy != nil then copy.Parent = playerGui end
+                end
+            end
+        end
+    end
+
+    return report
+end
+
+-- A report as readable lines, for printing.
+function Rbx.describe(report: any): string
+    local lines = { string.format("%d instances", report.created) }
+    local classes = {}
+    for name, count in report.unknownClasses do table.insert(classes, string.format("%s x%d", name, count)) end
+    table.sort(classes)
+    if #classes > 0 then
+        table.insert(lines, "made as Folders: " .. table.concat(classes, ", "))
+    end
+    local props = {}
+    for name, count in report.skippedProperties do table.insert(props, name) end
+    table.sort(props)
+    if #props > 0 then
+        table.insert(lines, string.format("%d properties not set: %s", #props, table.concat(props, ", ")))
+    end
+    for _, w in report.warnings do table.insert(lines, "warning: " .. w) end
+    return table.concat(lines, "\n")
+end
+
+return table.freeze(Rbx)

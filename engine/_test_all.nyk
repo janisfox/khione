@@ -18,7 +18,8 @@ local SUITES = {
     { name = "instances", file = "engine/_test_instance.nyk" },
     { name = "renderer", file = "engine/_test_render.nyk" },
     { name = "gui", file = "engine/_test_gui.nyk" },
-    { name = "physics", file = "engine/_test_physics.nyk" }
+    { name = "physics", file = "engine/_test_physics.nyk" },
+    { name = "import", file = "engine/_test_rbx.nyk" }
 }
 
 local verbose = false

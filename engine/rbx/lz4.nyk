@@ -1,0 +1,91 @@
+-- LZ4 block decompression, as Roblox's binary format uses it: each chunk is
+-- one raw LZ4 block (no frame header) whose decompressed size the chunk
+-- header gives.
+--
+-- A block is a run of sequences. Each starts with a token byte: the high
+-- nibble is how many literal bytes follow (15 means more length bytes
+-- follow, each added until one is not 255), the low nibble the match
+-- length less 4 (extended the same way after the offset). The match copies
+-- from `offset` bytes back in the output, which may overlap what it is
+-- writing: that is how runs are encoded.
+
+local readu8 = buffer.readu8
+local readu16 = buffer.readu16
+local copy = buffer.copy
+
+local Lz4 = {}
+
+-- Decompresses `length` bytes of `source` from `offset` (0-based) into a
+-- new buffer of `size` bytes.
+function Lz4.decompress(source: buffer, offset: number, length: number, size: number): buffer
+    local out = buffer.create(size)
+    local ip = offset
+    local stop = offset + length
+    local op = 0
+
+    while ip < stop do
+        local token = readu8(source, ip)
+        ip += 1
+
+        local literals = token >> 4
+        if literals == 15 then
+            while true do
+                local more = readu8(source, ip)
+                ip += 1
+                literals += more
+                if more != 255 then break end
+            end
+        end
+        if literals > 0 then
+            if op + literals > size or ip + literals > stop then
+                error("corrupt LZ4 block: literals run past the end")
+            end
+            copy(out, op, source, ip, literals)
+            ip += literals
+            op += literals
+        end
+
+        -- The last sequence is literals only.
+        if ip >= stop then break end
+
+        local back = readu16(source, ip)
+        ip += 2
+        if back == 0 or back > op then error("corrupt LZ4 block: bad match offset") end
+
+        local match = token & 15
+        if match == 15 then
+            while true do
+                local more = readu8(source, ip)
+                ip += 1
+                match += more
+                if more != 255 then break end
+            end
+        end
+        match += 4
+        if op + match > size then error("corrupt LZ4 block: match runs past the end") end
+
+        local from = op - back
+        if back >= match then
+            copy(out, op, out, from, match)
+            op += match
+        else
+            -- Overlapping: the pattern of `back` bytes repeats. Copying it in
+            -- pieces no longer than `back` keeps every read behind the write.
+            local left = match
+            while left > 0 do
+                local n = math.min(back, left)
+                copy(out, op, out, from, n)
+                op += n
+                from += n
+                left -= n
+            end
+        end
+    end
+
+    if op != size then
+        error(string.format("corrupt LZ4 block: %d bytes out, %d expected", op, size))
+    end
+    return out
+end
+
+return table.freeze(Lz4)

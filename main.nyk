@@ -88,6 +88,8 @@ khione.Materials = Materials
 khione.Physics = Physics
 khione.Enum = require("@pkg/janis/khione/engine/enum").Enum
 khione.Ray = require("@pkg/janis/khione/engine/misc").Ray
+-- Roblox files: khione.Rbx.loadModel(path, parent), game:LoadPlace(path).
+khione.Rbx = require("@pkg/janis/khione/engine/rbx/import")
 local Sequences = require("@pkg/janis/khione/engine/sequence")
 khione.ColorSequence = Sequences.ColorSequence
 khione.ColorSequenceKeypoint = Sequences.ColorSequenceKeypoint

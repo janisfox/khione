@@ -43,12 +43,35 @@ function CFrame.is(value: any): boolean
     return meta != nil and meta.__kind == "CFrame"
 end
 
--- Accepts nothing (identity), three numbers, or a Vector3.
-function CFrame.new(x: any?, y: any?, z: any?)
+-- Accepts nothing (identity), three numbers, or a Vector3; as in Roblox,
+-- also a position and a quaternion (x, y, z, qX, qY, qZ, qW), or a
+-- position and the nine rotation entries row by row.
+function CFrame.new(x: any?, y: any?, z: any?, ...)
+    local count = select("#", ...)
+    if count == 9 then
+        local r00, r01, r02, r10, r11, r12, r20, r21, r22 = ...
+        return new(x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22)
+    elseif count == 4 then
+        local qx, qy, qz, qw = ...
+        local length = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+        if length > 0 then
+            qx, qy, qz, qw = qx / length, qy / length, qz / length, qw / length
+        else
+            qx, qy, qz, qw = 0, 0, 0, 1
+        end
+        return new(x, y, z,
+            1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qw * qz), 2 * (qx * qz + qw * qy),
+            2 * (qx * qy + qw * qz), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qw * qx),
+            2 * (qx * qz - qw * qy), 2 * (qy * qz + qw * qx), 1 - 2 * (qx * qx + qy * qy))
+    elseif count != 0 then
+        error("CFrame.new takes 0, 3, 7 or 12 numbers, or a Vector3")
+    end
     if x == nil then
         return new(0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1)
     end
     if Vector3.is(x) then
+        -- CFrame.new(position, lookAt), deprecated in Roblox but common.
+        if Vector3.is(y) then return CFrame.lookAt(x, y) end
         return new(x.X, x.Y, x.Z, 1, 0, 0, 0, 1, 0, 0, 0, 1)
     end
     return new(x, y ?? 0, z ?? 0, 1, 0, 0, 0, 1, 0, 0, 0, 1)

@@ -1,0 +1,327 @@
+-- Roblox's XML model and place format (.rbxmx, .rbxlx), decoded into the
+-- neutral tree engine/rbx/tree.nyk describes, through a small XML parser
+-- that knows only what these files use: elements, attributes, text,
+-- entities, CDATA, comments and declarations.
+
+local Xml = {}
+
+local ENTITIES = { lt = "<", gt = ">", amp = "&", quot = "\"", apos = "'" }
+
+local function unescape(text: string): string
+    if not string.find(text, "&", 1, true) then return text end
+    return (string.gsub(text, "&(#?x?)(%w+);", function(prefix, body)
+        if prefix == "#x" then
+            local code = tonumber(body, 16)
+            return code != nil and utf8.char(code) or nil
+        elseif prefix == "#" then
+            local code = tonumber(body)
+            return code != nil and utf8.char(code) or nil
+        end
+        return ENTITIES[body]
+    end))
+end
+
+-- Parses an XML document into { tag, attrs, children, text } nodes and
+-- returns the root element.
+function Xml.parse(source: string): {any}
+    local pos = 1
+    local length = #source
+    local root = { tag = "#document", attrs = {}, children = {}, text = {} }
+    local stack = { root }
+
+    local function current() return stack[#stack] end
+
+    while pos <= length do
+        local lt = string.find(source, "<", pos, true)
+        if lt == nil then
+            table.insert(current().text, unescape(string.sub(source, pos)))
+            break
+        end
+        if lt > pos then
+            table.insert(current().text, unescape(string.sub(source, pos, lt - 1)))
+        end
+
+        if string.sub(source, lt, lt + 8) == "<![CDATA[" then
+            local stop = string.find(source, "]]>", lt + 9, true)
+            if stop == nil then error("XML: unterminated CDATA") end
+            table.insert(current().text, string.sub(source, lt + 9, stop - 1))
+            pos = stop + 3
+        elseif string.sub(source, lt, lt + 3) == "<!--" then
+            local stop = string.find(source, "-->", lt + 4, true)
+            if stop == nil then error("XML: unterminated comment") end
+            pos = stop + 3
+        elseif string.sub(source, lt, lt + 1) == "<?" or string.sub(source, lt, lt + 1) == "<!" then
+            local stop = string.find(source, ">", lt, true)
+            if stop == nil then error("XML: unterminated declaration") end
+            pos = stop + 1
+        elseif string.sub(source, lt, lt + 1) == "</" then
+            local stop = string.find(source, ">", lt, true)
+            if stop == nil then error("XML: unterminated end tag") end
+            local tag = string.trim(string.sub(source, lt + 2, stop - 1))
+            local node = table.remove(stack)
+            if node == nil or node.tag != tag then
+                error("XML: </" .. tag .. "> does not close <" .. (node and node.tag or "?") .. ">")
+            end
+            pos = stop + 1
+        else
+            -- A start tag: the name, then attributes, then > or />.
+            local nameStart, nameStop = string.find(source, "^[%w_:%.%-]+", lt + 1)
+            if nameStart == nil then error("XML: bad tag at byte " .. lt) end
+            local node = { tag = string.sub(source, nameStart, nameStop), attrs = {}, children = {}, text = {} }
+            pos = nameStop + 1
+            while true do
+                local s, e = string.find(source, "^%s*", pos)
+                pos = e + 1
+                local c = string.sub(source, pos, pos)
+                if c == ">" then
+                    pos += 1
+                    table.insert(current().children, node)
+                    table.insert(stack, node)
+                    break
+                elseif c == "/" then
+                    pos += 2
+                    table.insert(current().children, node)
+                    break
+                elseif c == "" then
+                    error("XML: unterminated start tag")
+                end
+                local as, ae, key, quote = string.find(source, "^([%w_:%.%-]+)%s*=%s*([\"'])", pos)
+                if as == nil then error("XML: bad attribute in <" .. node.tag .. ">") end
+                local close = string.find(source, quote, ae + 1, true)
+                if close == nil then error("XML: unterminated attribute") end
+                node.attrs[key] = unescape(string.sub(source, ae + 1, close - 1))
+                pos = close + 1
+            end
+        end
+    end
+
+    if #stack != 1 then error("XML: <" .. stack[#stack].tag .. "> is never closed") end
+    for _, child in root.children do return child end
+    error("XML: no root element")
+end
+
+local function textOf(node: any): string
+    return table.concat(node.text)
+end
+
+local function child(node: any, tag: string): any?
+    for _, c in node.children do
+        if c.tag == tag then return c end
+    end
+    return nil
+end
+
+local function number(node: any?): number
+    if node == nil then return 0 end
+    local text = string.trim(textOf(node))
+    local lower = string.lower(text)
+    if lower == "inf" or lower == "+inf" or lower == "infinity" then return math.huge end
+    if lower == "-inf" or lower == "-infinity" then return -math.huge end
+    if lower == "nan" or lower == "-nan" then return 0 / 0 end
+    return tonumber(text) ?? 0
+end
+
+local function numbers(text: string): {number}
+    local out = {}
+    for word in string.gmatch(text, "%S+") do table.insert(out, tonumber(word) ?? 0) end
+    return out
+end
+
+local CFRAME_KEYS = { "R00", "R01", "R02", "R10", "R11", "R12", "R20", "R21", "R22" }
+
+local function cframe(node: any): {any}
+    local r = {}
+    for i, key in CFRAME_KEYS do r[i] = number(child(node, key)) end
+    return { x = number(child(node, "X")), y = number(child(node, "Y")), z = number(child(node, "Z")), r = r }
+end
+
+-- Base64 to bytes, as a buffer: the bytes need not be valid UTF-8, which
+-- a Neyuki string must be.
+local function decodeBase64(text: string): buffer
+    local clean = string.gsub(text, "%s", "")
+    if clean == "" then return buffer.create(0) end
+    local ok, b = pcall(buffer.frombase64, clean)
+    if not ok then return buffer.create(0) end
+    return b
+end
+
+-- One property element as { type, value }, or nil for one not read.
+local function property(node: any, shared: {any}): (string?, any)
+    local tag = node.tag
+    if tag == "string" or tag == "ProtectedString" then
+        return "string", textOf(node)
+    elseif tag == "bool" then
+        return "bool", string.trim(textOf(node)) == "true"
+    elseif tag == "int" or tag == "int64" then
+        return tag, math.floor(number(node))
+    elseif tag == "float" or tag == "double" then
+        return tag, number(node)
+    elseif tag == "token" then
+        return "token", math.floor(number(node))
+    elseif tag == "BrickColor" then
+        return "BrickColor", math.floor(number(node))
+    elseif tag == "Vector3" then
+        return "Vector3", { x = number(child(node, "X")), y = number(child(node, "Y")), z = number(child(node, "Z")) }
+    elseif tag == "Vector2" then
+        return "Vector2", { x = number(child(node, "X")), y = number(child(node, "Y")) }
+    elseif tag == "Vector3int16" then
+        return "Vector3int16", { x = number(child(node, "X")), y = number(child(node, "Y")), z = number(child(node, "Z")) }
+    elseif tag == "Color3" then
+        if child(node, "R") != nil then
+            return "Color3", { r = number(child(node, "R")), g = number(child(node, "G")), b = number(child(node, "B")) }
+        end
+        -- Older files pack it as 0xAARRGGBB.
+        local packed = math.floor(number(node))
+        return "Color3", { r = ((packed >> 16) & 255) / 255, g = ((packed >> 8) & 255) / 255, b = (packed & 255) / 255 }
+    elseif tag == "Color3uint8" then
+        local packed = math.floor(number(node))
+        return "Color3uint8", { r = (packed >> 16) & 255, g = (packed >> 8) & 255, b = packed & 255 }
+    elseif tag == "CoordinateFrame" then
+        return "CFrame", cframe(node)
+    elseif tag == "OptionalCoordinateFrame" then
+        local inner = child(node, "CFrame")
+        return "OptionalCFrame", inner != nil and cframe(inner) or false
+    elseif tag == "UDim" then
+        return "UDim", { s = number(child(node, "S")), o = number(child(node, "O")) }
+    elseif tag == "UDim2" then
+        return "UDim2", {
+            xs = number(child(node, "XS")), xo = number(child(node, "XO")),
+            ys = number(child(node, "YS")), yo = number(child(node, "YO"))
+        }
+    elseif tag == "Rect2D" then
+        local min, max = child(node, "min"), child(node, "max")
+        return "Rect", {
+            x0 = min and number(child(min, "X")) or 0, y0 = min and number(child(min, "Y")) or 0,
+            x1 = max and number(child(max, "X")) or 0, y1 = max and number(child(max, "Y")) or 0
+        }
+    elseif tag == "Ref" then
+        local text = string.trim(textOf(node))
+        if text == "null" or text == "" then return "Ref", nil end
+        return "Ref", text
+    elseif tag == "Content" then
+        local url = child(node, "url")
+        if url != nil then return "Content", string.trim(textOf(url)) end
+        return "Content", string.trim(textOf(node))
+    elseif tag == "BinaryString" then
+        return "bytes", decodeBase64(textOf(node))
+    elseif tag == "SharedString" then
+        return "SharedString", shared[string.trim(textOf(node))] ?? buffer.create(0)
+    elseif tag == "NumberSequence" then
+        local values = numbers(textOf(node))
+        local points = {}
+        for i = 1, #values - 2, 3 do
+            table.insert(points, { t = values[i], v = values[i + 1], e = values[i + 2] })
+        end
+        return "NumberSequence", points
+    elseif tag == "ColorSequence" then
+        local values = numbers(textOf(node))
+        local points = {}
+        for i = 1, #values - 4, 5 do
+            table.insert(points, { t = values[i], r = values[i + 1], g = values[i + 2], b = values[i + 3] })
+        end
+        return "ColorSequence", points
+    elseif tag == "NumberRange" then
+        local values = numbers(textOf(node))
+        return "NumberRange", { min = values[1] ?? 0, max = values[2] ?? values[1] ?? 0 }
+    elseif tag == "PhysicalProperties" then
+        local custom = child(node, "CustomPhysics")
+        if custom == nil or string.trim(textOf(custom)) != "true" then
+            return "PhysicalProperties", { custom = false }
+        end
+        return "PhysicalProperties", {
+            custom = true,
+            density = number(child(node, "Density")),
+            friction = number(child(node, "Friction")),
+            elasticity = number(child(node, "Elasticity")),
+            frictionWeight = number(child(node, "FrictionWeight")),
+            elasticityWeight = number(child(node, "ElasticityWeight"))
+        }
+    elseif tag == "Font" then
+        local family = child(node, "Family")
+        local url = family and child(family, "url")
+        local weight = child(node, "Weight")
+        local style = child(node, "Style")
+        return "Font", {
+            family = url and string.trim(textOf(url)) or "",
+            weight = weight and math.floor(number(weight)) or 400,
+            style = style and string.trim(textOf(style)) or "Normal"
+        }
+    elseif tag == "Faces" or tag == "Axes" then
+        local inner = child(node, string.lower(tag))
+        return tag, math.floor(number(inner ?? node))
+    elseif tag == "Ray" then
+        local origin, direction = child(node, "origin"), child(node, "direction")
+        return "Ray", {
+            ox = origin and number(child(origin, "X")) or 0, oy = origin and number(child(origin, "Y")) or 0,
+            oz = origin and number(child(origin, "Z")) or 0,
+            dx = direction and number(child(direction, "X")) or 0, dy = direction and number(child(direction, "Y")) or 0,
+            dz = direction and number(child(direction, "Z")) or 0
+        }
+    end
+    return nil, nil
+end
+
+-- Whether `data` looks like an XML Roblox file.
+function Xml.is(data: string): boolean
+    local head = string.sub(data, 1, 512)
+    return string.find(head, "<roblox", 1, true) != nil and string.sub(data, 1, 8) != "<roblox!"
+end
+
+-- Decodes an XML file into a tree: { roots, meta, warnings }.
+function Xml.decode(source: string): {any}
+    local document = Xml.parse(source)
+    if document.tag != "roblox" then error("not a Roblox XML file: the root is <" .. document.tag .. ">") end
+
+    -- Shared strings first: properties name them by hash.
+    local shared = {}
+    local meta = {}
+    for _, node in document.children do
+        if node.tag == "SharedStrings" then
+            for _, entry in node.children do
+                if entry.tag == "SharedString" and entry.attrs.md5 != nil then
+                    shared[entry.attrs.md5] = decodeBase64(textOf(entry))
+                end
+            end
+        elseif node.tag == "Meta" and node.attrs.name != nil then
+            meta[node.attrs.name] = textOf(node)
+        end
+    end
+
+    local byRef = {}
+    local refProps = {}
+
+    local function item(node: any): {any}
+        local it = { class = node.attrs.class ?? "Folder", ref = node.attrs.referent, props = {}, children = {} }
+        if it.ref != nil then byRef[it.ref] = it end
+        for _, c in node.children do
+            if c.tag == "Properties" then
+                for _, p in c.children do
+                    local name = p.attrs.name
+                    if name != nil then
+                        local kind, value = property(p, shared)
+                        if kind != nil then
+                            local prop = { type = kind, value = value }
+                            it.props[name] = prop
+                            if kind == "Ref" then table.insert(refProps, prop) end
+                        end
+                    end
+                end
+            elseif c.tag == "Item" then
+                table.insert(it.children, item(c))
+            end
+        end
+        return it
+    end
+
+    local roots = {}
+    for _, node in document.children do
+        if node.tag == "Item" then table.insert(roots, item(node)) end
+    end
+    for _, prop in refProps do
+        prop.value = prop.value != nil and byRef[prop.value] or nil
+    end
+
+    return { roots = roots, meta = meta, warnings = {}, format = "xml" }
+end
+
+return table.freeze(Xml)

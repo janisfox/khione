@@ -1,0 +1,518 @@
+-- Roblox's binary model and place format (.rbxm, .rbxl), decoded into the
+-- neutral tree engine/rbx/tree.nyk describes.
+--
+-- The file is a 32-byte header and then chunks, each a four-letter name,
+-- its compressed and uncompressed lengths and four reserved bytes, then
+-- its body: LZ4 (or zstd, from its magic number) when the compressed
+-- length is not zero.
+--
+--   META   key/value strings about the file
+--   SSTR   shared strings, referenced by index
+--   INST   one class: its id, name and the referents of its instances
+--   PROP   one property of one class, a value for each of its instances
+--   PRNT   the parent of every instance, -1 for a root
+--   END    the end
+--
+-- Values of a property are stored column by column and, for numbers,
+-- "interleaved": the first byte of every value, then the second byte of
+-- every value, and so on, big-endian, which compresses far better. Signed
+-- integers are zigzag encoded and floats have the sign bit rotated to the
+-- bottom, for the same reason.
+
+local Lz4 = require("@pkg/janis/khione/engine/rbx/lz4")
+local Zstd = require("@pkg/janis/khione/engine/rbx/zstd")
+
+local readu8 = buffer.readu8
+local readu16 = buffer.readu16
+local readu32 = buffer.readu32
+local readi16 = buffer.readi16
+local readf32 = buffer.readf32
+local readf64 = buffer.readf64
+local readstring = buffer.readstring
+
+local Binary = {}
+
+local MAGIC = "<roblox!"
+-- The bytes after the magic, which a text-mode transfer would damage.
+local SIGNATURE = { 0x89, 0xFF, 0x0D, 0x0A, 0x1A, 0x0A }
+
+-- A scratch word for turning bits into a float.
+local scratch = buffer.create(4)
+
+local function bitsToFloat(bits: number): number
+    buffer.writeu32(scratch, 0, bits)
+    return readf32(scratch, 0)
+end
+
+local function zigzag(u: number): number
+    if u & 1 == 1 then return -(u >> 1) - 1 end
+    return u >> 1
+end
+
+-- A reader over one decompressed chunk.
+local function reader(data: buffer)
+    local r = { data = data, pos = 0, size = buffer.len(data) }
+
+    function r.need(n: number)
+        if r.pos + n > r.size then error("truncated chunk") end
+    end
+
+    function r.u8(): number
+        r.need(1)
+        local v = readu8(data, r.pos)
+        r.pos += 1
+        return v
+    end
+
+    function r.u16(): number
+        r.need(2)
+        local v = readu16(data, r.pos)
+        r.pos += 2
+        return v
+    end
+
+    function r.u32(): number
+        r.need(4)
+        local v = readu32(data, r.pos)
+        r.pos += 4
+        return v
+    end
+
+    function r.f32(): number
+        r.need(4)
+        local v = readf32(data, r.pos)
+        r.pos += 4
+        return v
+    end
+
+    function r.f64(): number
+        r.need(8)
+        local v = readf64(data, r.pos)
+        r.pos += 8
+        return v
+    end
+
+    function r.bytes(n: number): string
+        r.need(n)
+        local v = readstring(data, r.pos, n)
+        r.pos += n
+        return v
+    end
+
+    function r.string(): string
+        return r.bytes(r.u32())
+    end
+
+    -- Bytes that need not be text: a Neyuki string must be valid UTF-8,
+    -- so these stay a buffer.
+    function r.blob(): buffer
+        local n = r.u32()
+        r.need(n)
+        local v = buffer.create(n)
+        buffer.copy(v, 0, data, r.pos, n)
+        r.pos += n
+        return v
+    end
+
+    -- `count` unsigned big-endian words of `width` bytes, interleaved.
+    function r.interleaved(count: number, width: number): {number}
+        r.need(count * width)
+        local out = table.create(count, 0)
+        local base = r.pos
+        for i = 0, count - 1 do
+            local v = 0
+            for b = 0, width - 1 do
+                v = (v << 8) | readu8(data, base + b * count + i)
+            end
+            out[i + 1] = v
+        end
+        r.pos += count * width
+        return out
+    end
+
+    function r.ints(count: number): {number}
+        local out = r.interleaved(count, 4)
+        for i = 1, count do out[i] = zigzag(out[i]) end
+        return out
+    end
+
+    function r.int64s(count: number): {number}
+        local out = r.interleaved(count, 8)
+        for i = 1, count do out[i] = zigzag(out[i]) end
+        return out
+    end
+
+    function r.floats(count: number): {number}
+        local out = r.interleaved(count, 4)
+        for i = 1, count do
+            local u = out[i]
+            out[i] = bitsToFloat(((u >> 1) | ((u & 1) << 31)) & 0xFFFFFFFF)
+        end
+        return out
+    end
+
+    -- Referents: zigzag deltas from the previous one.
+    function r.referents(count: number): {number}
+        local out = r.ints(count)
+        local last = 0
+        for i = 1, count do
+            last += out[i]
+            out[i] = last
+        end
+        return out
+    end
+
+    return r
+end
+
+-- The rotation a CFrame id stands for: rows r0, r1 and their cross product,
+-- each an axis from +X, +Y, +Z, -X, -Y, -Z.
+local AXES = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { -1, 0, 0 }, { 0, -1, 0 }, { 0, 0, -1 } }
+
+local function rotationFromId(id: number): {number}?
+    local index = id - 1
+    local a, b = index // 6, index % 6
+    if a < 0 or a > 5 then return nil end
+    local r0, r1 = AXES[a + 1], AXES[b + 1]
+    local r2 = {
+        r0[2] * r1[3] - r0[3] * r1[2],
+        r0[3] * r1[1] - r0[1] * r1[3],
+        r0[1] * r1[2] - r0[2] * r1[1]
+    }
+    return { r0[1], r0[2], r0[3], r1[1], r1[2], r1[3], r2[1], r2[2], r2[3] }
+end
+
+local function readCFrames(r: any, n: number): {any}
+    local rotations = table.create(n)
+    for i = 1, n do
+        local id = r.u8()
+        if id == 0 then
+            local m = {}
+            for k = 1, 9 do m[k] = r.f32() end
+            rotations[i] = m
+        else
+            rotations[i] = rotationFromId(id) ?? { 1, 0, 0, 0, 1, 0, 0, 0, 1 }
+        end
+    end
+    local xs, ys, zs = r.floats(n), r.floats(n), r.floats(n)
+    local out = table.create(n)
+    for i = 1, n do
+        out[i] = { x = xs[i], y = ys[i], z = zs[i], r = rotations[i] }
+    end
+    return out
+end
+
+-- The values of one PROP chunk, one per instance of the class, as
+-- { type, value } pairs. Unknown types return nil: each PROP chunk stands
+-- alone, so skipping one loses only that property.
+-- Properties whose strings are bytes rather than text.
+local BLOBS = { AttributesSerialize = true, Tags = true, SmoothGrid = true, PhysicsGrid = true,
+    MaterialColors = true, ChildData = true, MeshData = true, PhysicalConfigData = true }
+
+local function readValues(r: any, typeId: number, n: number, shared: {any}, name: string): (string?, {any}?)
+    local out = table.create(n)
+
+    if typeId == 0x01 then
+        if BLOBS[name] then
+            for i = 1, n do out[i] = r.blob() end
+            return "bytes", out
+        end
+        for i = 1, n do out[i] = r.string() end
+        return "string", out
+    elseif typeId == 0x02 then
+        for i = 1, n do out[i] = r.u8() != 0 end
+        return "bool", out
+    elseif typeId == 0x03 then
+        return "int", r.ints(n)
+    elseif typeId == 0x04 then
+        return "float", r.floats(n)
+    elseif typeId == 0x05 then
+        for i = 1, n do out[i] = r.f64() end
+        return "double", out
+    elseif typeId == 0x06 then
+        local scales, offsets = r.floats(n), r.ints(n)
+        for i = 1, n do out[i] = { s = scales[i], o = offsets[i] } end
+        return "UDim", out
+    elseif typeId == 0x07 then
+        local xs, ys = r.floats(n), r.floats(n)
+        local xo, yo = r.ints(n), r.ints(n)
+        for i = 1, n do out[i] = { xs = xs[i], xo = xo[i], ys = ys[i], yo = yo[i] } end
+        return "UDim2", out
+    elseif typeId == 0x08 then
+        for i = 1, n do
+            out[i] = { ox = r.f32(), oy = r.f32(), oz = r.f32(), dx = r.f32(), dy = r.f32(), dz = r.f32() }
+        end
+        return "Ray", out
+    elseif typeId == 0x09 then
+        for i = 1, n do out[i] = r.u8() end
+        return "Faces", out
+    elseif typeId == 0x0A then
+        for i = 1, n do out[i] = r.u8() end
+        return "Axes", out
+    elseif typeId == 0x0B then
+        return "BrickColor", r.interleaved(n, 4)
+    elseif typeId == 0x0C then
+        local rs, gs, bs = r.floats(n), r.floats(n), r.floats(n)
+        for i = 1, n do out[i] = { r = rs[i], g = gs[i], b = bs[i] } end
+        return "Color3", out
+    elseif typeId == 0x0D then
+        local xs, ys = r.floats(n), r.floats(n)
+        for i = 1, n do out[i] = { x = xs[i], y = ys[i] } end
+        return "Vector2", out
+    elseif typeId == 0x0E then
+        local xs, ys, zs = r.floats(n), r.floats(n), r.floats(n)
+        for i = 1, n do out[i] = { x = xs[i], y = ys[i], z = zs[i] } end
+        return "Vector3", out
+    elseif typeId == 0x10 then
+        return "CFrame", readCFrames(r, n)
+    elseif typeId == 0x12 then
+        return "token", r.interleaved(n, 4)
+    elseif typeId == 0x13 then
+        return "Ref", r.referents(n)
+    elseif typeId == 0x14 then
+        for i = 1, n do
+            r.need(6)
+            local x = readi16(r.data, r.pos)
+            local y = readi16(r.data, r.pos + 2)
+            local z = readi16(r.data, r.pos + 4)
+            r.pos += 6
+            out[i] = { x = x, y = y, z = z }
+        end
+        return "Vector3int16", out
+    elseif typeId == 0x15 then
+        for i = 1, n do
+            local count = r.u32()
+            local points = table.create(count)
+            for k = 1, count do points[k] = { t = r.f32(), v = r.f32(), e = r.f32() } end
+            out[i] = points
+        end
+        return "NumberSequence", out
+    elseif typeId == 0x16 then
+        for i = 1, n do
+            local count = r.u32()
+            local points = table.create(count)
+            for k = 1, count do
+                points[k] = { t = r.f32(), r = r.f32(), g = r.f32(), b = r.f32() }
+                r.f32() -- envelope, unused
+            end
+            out[i] = points
+        end
+        return "ColorSequence", out
+    elseif typeId == 0x17 then
+        for i = 1, n do out[i] = { min = r.f32(), max = r.f32() } end
+        return "NumberRange", out
+    elseif typeId == 0x18 then
+        local x0, y0, x1, y1 = r.floats(n), r.floats(n), r.floats(n), r.floats(n)
+        for i = 1, n do out[i] = { x0 = x0[i], y0 = y0[i], x1 = x1[i], y1 = y1[i] } end
+        return "Rect", out
+    elseif typeId == 0x19 then
+        for i = 1, n do
+            local flag = r.u8()
+            if flag & 1 == 1 then
+                local value = {
+                    custom = true,
+                    density = r.f32(), friction = r.f32(), elasticity = r.f32(),
+                    frictionWeight = r.f32(), elasticityWeight = r.f32()
+                }
+                -- Newer files add the acoustic absorption.
+                if flag >= 2 then value.acousticAbsorption = r.f32() end
+                out[i] = value
+            else
+                out[i] = { custom = false }
+            end
+        end
+        return "PhysicalProperties", out
+    elseif typeId == 0x1A then
+        r.need(n * 3)
+        local base = r.pos
+        for i = 0, n - 1 do
+            out[i + 1] = {
+                r = readu8(r.data, base + i),
+                g = readu8(r.data, base + n + i),
+                b = readu8(r.data, base + 2 * n + i)
+            }
+        end
+        r.pos += n * 3
+        return "Color3uint8", out
+    elseif typeId == 0x1B then
+        return "int64", r.int64s(n)
+    elseif typeId == 0x1C then
+        local indices = r.interleaved(n, 4)
+        for i = 1, n do out[i] = shared[indices[i] + 1] ?? buffer.create(0) end
+        return "SharedString", out
+    elseif typeId == 0x1D then
+        for i = 1, n do out[i] = r.blob() end
+        return "Bytecode", out
+    elseif typeId == 0x1E then
+        -- A CFrame column, then a bool column saying which are set.
+        local inner = r.u8()
+        if inner != 0x10 then return nil, nil end
+        local frames = readCFrames(r, n)
+        local flags = r.u8()
+        if flags != 0x02 then return nil, nil end
+        for i = 1, n do
+            local present = r.u8() != 0
+            out[i] = present and frames[i] or false
+        end
+        return "OptionalCFrame", out
+    elseif typeId == 0x1F then
+        r.need(n * 16)
+        r.pos += n * 16
+        return "UniqueId", table.create(n, false)
+    elseif typeId == 0x20 then
+        for i = 1, n do
+            local family = r.string()
+            local weight = r.u16()
+            local style = r.u8()
+            local cached = r.string()
+            out[i] = { family = family, weight = weight, style = style == 1 and "Italic" or "Normal", cached = cached }
+        end
+        return "Font", out
+    elseif typeId == 0x21 then
+        r.int64s(n)
+        return "SecurityCapabilities", table.create(n, false)
+    end
+    return nil, nil
+end
+
+local function decompress(file: buffer, offset: number, compressed: number, size: number): buffer
+    if compressed == 0 then
+        return buffer.slice(file, offset, size)
+    end
+    -- zstd frames start with 28 B5 2F FD.
+    if compressed >= 4 and readu32(file, offset) == 0xFD2FB528 then
+        return Zstd.decompress(file, offset, compressed, size)
+    end
+    return Lz4.decompress(file, offset, compressed, size)
+end
+
+-- Whether `data` (a string or buffer) is a binary Roblox file.
+function Binary.is(data: any): boolean
+    if type(data) == "string" then return string.sub(data, 1, 8) == MAGIC end
+    return buffer.len(data) >= 8 and readstring(data, 0, 8) == MAGIC
+end
+
+-- Decodes a binary file (string or buffer) into a tree: { roots, items,
+-- meta, warnings }, as engine/rbx/tree.nyk describes.
+function Binary.decode(data: any): {any}
+    local file: buffer = type(data) == "string" and buffer.fromstring(data) or data
+    local size = buffer.len(file)
+    if size < 32 or readstring(file, 0, 8) != MAGIC then
+        error("not a binary Roblox file")
+    end
+    for i = 1, 6 do
+        if readu8(file, 7 + i) != SIGNATURE[i] then
+            error("binary Roblox file has a damaged signature (was it saved as text?)")
+        end
+    end
+    local version = readu16(file, 14)
+    if version != 0 then error("unsupported binary Roblox file version " .. version) end
+
+    local classes = {}       -- class id -> { name, referents, service }
+    local items = {}         -- referent -> item
+    local order = {}         -- referents in file order
+    local shared = {}
+    local meta = {}
+    local warnings = {}
+    local parents = nil
+
+    local pos = 32
+    while pos + 16 <= size do
+        local name = readstring(file, pos, 4)
+        local compressed = readu32(file, pos + 4)
+        local length = readu32(file, pos + 8)
+        pos += 16
+        local stored = compressed != 0 and compressed or length
+        if pos + stored > size then error("truncated " .. name .. " chunk") end
+        if name == "END\0" then break end
+
+        local data = decompress(file, pos, compressed, length)
+        pos += stored
+        local r = reader(data)
+
+        if name == "META" then
+            local count = r.u32()
+            for _ = 1, count do
+                local key = r.string()
+                meta[key] = r.string()
+            end
+
+        elseif name == "SSTR" then
+            r.u32() -- version
+            local count = r.u32()
+            for i = 1, count do
+                r.bytes(16) -- md5, unused
+                shared[i] = r.blob()
+            end
+
+        elseif name == "INST" then
+            local id = r.u32()
+            local className = r.string()
+            local service = r.u8() == 1
+            local count = r.u32()
+            local referents = r.referents(count)
+            classes[id] = { name = className, referents = referents, service = service }
+            for _, ref in referents do
+                local item = { class = className, ref = ref, service = service, props = {}, children = {} }
+                items[ref] = item
+                table.insert(order, ref)
+            end
+
+        elseif name == "PROP" then
+            local id = r.u32()
+            local propName = r.string()
+            local typeId = r.u8()
+            local class = classes[id]
+            if class != nil then
+                local n = #class.referents
+                local ok, kind, values = pcall(readValues, r, typeId, n, shared, propName)
+                if not ok then
+                    table.insert(warnings, string.format("%s.%s: %s", class.name, propName, tostring(kind)))
+                elseif kind != nil then
+                    for i = 1, n do
+                        items[class.referents[i]].props[propName] = { type = kind, value = values[i] }
+                    end
+                end
+            end
+
+        elseif name == "PRNT" then
+            r.u8() -- version
+            local count = r.u32()
+            local children = r.referents(count)
+            local parentRefs = r.referents(count)
+            parents = { children = children, parents = parentRefs }
+        end
+    end
+
+    -- Refs become items now every item exists.
+    for _, item in items do
+        for _, prop in item.props do
+            if prop.type == "Ref" then
+                prop.value = prop.value != -1 and items[prop.value] or nil
+            end
+        end
+    end
+
+    local roots = {}
+    if parents != nil then
+        local isChild = {}
+        for i = 1, #parents.children do
+            local child = items[parents.children[i]]
+            local parent = items[parents.parents[i]]
+            if child != nil and parent != nil then
+                table.insert(parent.children, child)
+                isChild[child] = true
+            end
+        end
+        for i = 1, #parents.children do
+            local child = items[parents.children[i]]
+            if child != nil and not isChild[child] then table.insert(roots, child) end
+        end
+    else
+        for _, ref in order do table.insert(roots, items[ref]) end
+    end
+
+    return { roots = roots, meta = meta, warnings = warnings, format = "binary" }
+end
+
+return table.freeze(Binary)

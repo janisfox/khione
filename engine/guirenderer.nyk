@@ -70,6 +70,12 @@ function methods.image(self, source: any): any
     local cached = self.images[source]
     if cached == false then return nil end
     if cached != nil then return cached end
+    -- Roblox asset ids from an imported place: there is nowhere to fetch
+    -- them from, which is not worth a message per image.
+    if string.find(source, "^rbxasset") or string.find(source, "^https?://") then
+        self.images[source] = false
+        return nil
+    end
     local ok, image = pcall(ui.loadImage, source)
     if not ok then
         print("khione: could not load image \"" .. source .. "\": " .. tostring(image))

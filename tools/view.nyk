@@ -1,0 +1,120 @@
+--!importall
+-- Opens a Roblox place or model in a Khione window:
+--
+--     neyuki run tools/view.nyk level.rbxl
+--     neyuki run tools/view.nyk car.rbxm
+--     neyuki run tools/view.nyk level.rbxlx --shot view.png.base64
+--
+-- A place brings its own camera, lighting and GUI; a model is dropped on a
+-- floor under a sky. Drag to orbit, scroll or W/S to zoom, A/D to turn,
+-- Escape to quit. What did not come across is
+-- printed when it loads.
+
+local khione = require("@pkg/janis/khione/main")
+
+local Instance = khione.Instance
+local Vector3 = khione.Vector3
+local CFrame = khione.CFrame
+local Color3 = khione.Color3
+
+local arguments = os.args()
+local path = nil
+local shotPath = nil
+local i = 1
+while i <= #arguments do
+    if arguments[i] == "--shot" then
+        shotPath = arguments[i + 1] ?? "view.png.base64"
+        i += 1
+    elseif path == nil then
+        path = arguments[i]
+    end
+    i += 1
+end
+if path == nil then
+    print("usage: neyuki run tools/view.nyk <file.rbxl|.rbxlx|.rbxm|.rbxmx> [--shot out.png.base64]")
+    os.exit(1)
+end
+
+local game = khione.new({ title = "Khione - " .. path, visible = shotPath == nil, loop = shotPath == nil })
+local workspace = game.Workspace
+local camera = workspace.CurrentCamera
+local startCamera = camera.CFrame
+
+local isPlace = string.find(path, "%.rbxlx?$") != nil
+local report
+if isPlace then
+    report = game:LoadPlace(path)
+else
+    local roots
+    roots, report = khione.Rbx.loadModel(path, workspace)
+    Instance.new("Part", {
+        Name = "Floor", Size = Vector3.new(512, 2, 512), CFrame = CFrame.new(0, -1, 0),
+        Color = Color3.fromRGB(90, 110, 90), Material = "Grass", Parent = workspace
+    })
+    Instance.new("Sky", { Parent = game.Lighting })
+end
+print(khione.Rbx.describe(report))
+
+-- Orbit what was loaded: the middle of its parts, from where the place's
+-- camera was if it had one.
+local low, high = nil, nil
+for _, part in workspace:GetDescendants() do
+    if part:IsA("BasePart") and part.Size.Magnitude < 500 then
+        local p = part.Position
+        low = low == nil and p or low:Min(p)
+        high = high == nil and p or high:Max(p)
+    end
+end
+local target = low != nil and (low + high) / 2 or Vector3.zero
+local extent = low != nil and (high - low).Magnitude or 20
+local orbit = { yaw = 0.7, pitch = 0.45, distance = math.clamp(extent * 1.2, 12, 600) }
+if isPlace and camera.CFrame != startCamera then
+    local eye = camera.CFrame.Position
+    local offset = eye - target
+    orbit.distance = math.max(offset.Magnitude, 4)
+    orbit.yaw = math.atan2(offset.X, offset.Z)
+    orbit.pitch = math.asin(math.clamp(offset.Y / orbit.distance, -1, 1))
+end
+
+local input = game.UserInputService
+local dragging = false
+
+input.InputBegan:Connect(function(event, processed)
+    if event.UserInputType == "Keyboard" then
+        if event.KeyCode == "escape" then game:Close() end
+    elseif event.UserInputType == "MouseButton1" and not processed then
+        dragging = true
+    end
+end)
+input.InputEnded:Connect(function(event)
+    if event.UserInputType == "MouseButton1" then dragging = false end
+end)
+input.InputChanged:Connect(function(event, processed)
+    if event.UserInputType == "MouseMovement" and dragging then
+        orbit.yaw -= event.Delta.X * 0.005
+        orbit.pitch = math.clamp(orbit.pitch - event.Delta.Y * 0.005, -1.4, 1.4)
+    elseif event.UserInputType == "MouseWheel" and not processed then
+        orbit.distance = math.clamp(orbit.distance * (1 - event.Delta.Y * 0.1), 2, 2000)
+    end
+end)
+
+game.RunService.PreRender:Connect(function(dt: number)
+    local turn, zoom = 0, 0
+    if input:IsKeyDown("a") then turn += 1 end
+    if input:IsKeyDown("d") then turn -= 1 end
+    if input:IsKeyDown("w") then zoom += 1 end
+    if input:IsKeyDown("s") then zoom -= 1 end
+    orbit.yaw += turn * dt * 1.2
+    orbit.distance = math.clamp(orbit.distance * (1 - zoom * dt), 2, 2000)
+    local flat = math.cos(orbit.pitch) * orbit.distance
+    local eye = target + Vector3.new(math.sin(orbit.yaw) * flat, math.sin(orbit.pitch) * orbit.distance,
+        math.cos(orbit.yaw) * flat)
+    camera.CFrame = CFrame.lookAt(eye, target)
+end)
+
+if shotPath != nil then
+    for _ = 1, 30 do game:Step(1 / 60) end
+    game:Screenshot(shotPath)
+    game:Close()
+    print("saved " .. shotPath)
+end

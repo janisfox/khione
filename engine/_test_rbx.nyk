@@ -1,0 +1,274 @@
+--!importall
+-- Roblox file import checks. Run from the repository root with:
+--     neyuki run engine/_test_rbx.nyk
+--
+-- The fixtures are in fixtures/rbx: files saved by Roblox Studio (from the
+-- Rojo project's MIT-licensed test files), the same place with its chunks
+-- recompressed with zstd and stored raw (tools/recompress_rbx.py), and two
+-- XML files written by hand to reach the corners: references, joints, a
+-- billboard, scripts, tags, entities and classes Khione does not have.
+
+local fs = require("@neyuki/fs")
+
+local khione = require("@pkg/janis/khione/main")
+local Rbx = khione.Rbx
+local Binary = require("@pkg/janis/khione/engine/rbx/binary")
+local Xml = require("@pkg/janis/khione/engine/rbx/xml")
+local Lz4 = require("@pkg/janis/khione/engine/rbx/lz4")
+local Zstd = require("@pkg/janis/khione/engine/rbx/zstd")
+local Attributes = require("@pkg/janis/khione/engine/rbx/attributes")
+local Gui = require("@pkg/janis/khione/engine/gui")
+local Physics = require("@pkg/janis/khione/engine/physics")
+
+local Instance = khione.Instance
+local Vector3 = khione.Vector3
+local Color3 = khione.Color3
+local CFrame = khione.CFrame
+
+local failures = 0
+local checks = 0
+
+function check(name: string, ok: boolean, detail: string?)
+    checks += 1
+    if ok then
+        print("  ok   " .. name)
+    else
+        failures += 1
+        print("  FAIL " .. name .. (detail != nil and ("  -> " .. detail) or ""))
+    end
+end
+
+function near(a: number, b: number, e: number?): boolean
+    return math.abs(a - b) <= (e ?? 1e-4)
+end
+
+function sameColor(a: any, b: any): boolean
+    return near(a.R, b.R, 1e-4) and near(a.G, b.G, 1e-4) and near(a.B, b.B, 1e-4)
+end
+
+function raises(fn: () -> ()): boolean
+    local ok = pcall(fn)
+    return not ok
+end
+
+local DIR = "fixtures/rbx/"
+
+print("LZ4")
+do
+    -- Hand-made blocks: literals only, then a match that overlaps itself
+    -- (offset 1, a run), then one with a length extension.
+    local literal = buffer.fromhex("50" .. "68656c6c6f") -- 5 literals "hello"
+    check("a literals-only block", buffer.tostring(Lz4.decompress(literal, 0, 6, 5)) == "hello")
+    -- "a" then a match of 4+4=8 at offset 1 -> "aaaaaaaaa", then 1 literal "b"
+    local run = buffer.fromhex("14" .. "61" .. "0100" .. "10" .. "62")
+    check("an overlapping match repeats", buffer.tostring(Lz4.decompress(run, 0, buffer.len(run), 10)) == "aaaaaaaaab")
+    check("a size mismatch raises", raises(function() Lz4.decompress(literal, 0, 6, 9) end))
+    local bad = buffer.fromhex("10" .. "61" .. "0500")
+    check("an offset before the start raises", raises(function() Lz4.decompress(bad, 0, 4, 10) end))
+end
+
+print("zstd")
+do
+    -- "hello hello hello hello world", compressed by the reference library.
+    local frame = buffer.fromhex("28b52ffd201d8d00005868656c6c6f20776f726c640100f14a11")
+    local ok, out = pcall(Zstd.decompress, frame, 0, buffer.len(frame), 29)
+    check("a compressed zstd frame", ok and buffer.tostring(out) == "hello hello hello hello world",
+        ok and buffer.tostring(out) or tostring(out))
+    -- A raw block and an RLE block.
+    local raw = buffer.fromhex("28b52ffd0058" .. "290000" .. "6b68696f6e")
+    ok, out = pcall(Zstd.decompress, raw, 0, buffer.len(raw), 5)
+    check("a raw zstd block", ok and buffer.tostring(out) == "khion", ok and buffer.tostring(out) or tostring(out))
+    local rle = buffer.fromhex("28b52ffd0058" .. "330000" .. "7a")
+    ok, out = pcall(Zstd.decompress, rle, 0, buffer.len(rle), 6)
+    check("an RLE zstd block", ok and buffer.tostring(out) == "zzzzzz", ok and buffer.tostring(out) or tostring(out))
+    -- Huffman literals and FSE-coded sequences, at the highest level.
+    local fox = buffer.fromhex("28b52ffd600e00dd010022c30b11903d0650fa43e90fa5cfd7ddd5e3f9af1c0755900304cbf516ed26d54f73e16974763dc3f387e11c6744597993420200b12e50ba61a9ca")
+    local sentence = "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy cat. "
+    ok, out = pcall(Zstd.decompress, fox, 0, buffer.len(fox), 270)
+    check("Huffman literals and FSE sequences", ok and buffer.tostring(out) == string.rep(sentence, 3),
+        ok and "wrong bytes" or tostring(out))
+    check("not a zstd frame raises", raises(function() Zstd.decompress(buffer.fromhex("00000000"), 0, 4, 1) end))
+end
+
+print("Binary format")
+local lz4Tree = Binary.decode(fs.readBuffer(DIR .. "baseplate.rbxl"))
+check("Studio's binary place decodes", #lz4Tree.roots == 46, tostring(#lz4Tree.roots))
+check("with no warnings", #lz4Tree.warnings == 0, table.concat(lz4Tree.warnings, "; "))
+local workspaceItem = nil
+for _, item in lz4Tree.roots do
+    if item.class == "Workspace" then workspaceItem = item end
+end
+check("the Workspace is a root", workspaceItem != nil)
+local baseItem = nil
+for _, item in workspaceItem.children do
+    if item.props.Name.value == "Baseplate" then baseItem = item end
+end
+check("the Baseplate is its child", baseItem != nil and baseItem.class == "Part")
+check("a Vector3 property", baseItem.props.size.type == "Vector3" and baseItem.props.size.value.x == 2048)
+check("a CFrame property", baseItem.props.CFrame.value.y == -8)
+check("a Color3uint8 property", baseItem.props.Color3uint8.value.r == 91)
+check("a token property", baseItem.props.Material.value == 256)
+check("services are marked", workspaceItem.service == true)
+
+local zstdTree = Binary.decode(fs.readBuffer(DIR .. "baseplate-zstd.rbxl"))
+check("the same place with zstd chunks decodes", #zstdTree.roots == 46 and #zstdTree.warnings == 0)
+local rawTree = Binary.decode(fs.readBuffer(DIR .. "gui.rbxm"))
+local uncompressedTree = Binary.decode(fs.readBuffer(DIR .. "gui-uncompressed.rbxm"))
+check("uncompressed chunks decode", #uncompressedTree.roots == #rawTree.roots and #rawTree.roots == 1)
+check("binary.is", Binary.is(fs.readBuffer(DIR .. "gui.rbxm")) and not Binary.is("<roblox version=\"4\">"))
+check("text is not a binary file", raises(function() Binary.decode("<roblox version=\"4\"></roblox>") end))
+local damaged = buffer.fromstring("<roblox!" .. string.rep("x", 40))
+check("a damaged signature is reported", raises(function() Binary.decode(damaged) end))
+
+print("XML format")
+do
+    local doc = Xml.parse("<?xml version=\"1.0\"?><!-- c --><a x='1' y=\"&lt;2&gt;\"><b>t&amp;u&#65;&#x42;</b><c/><![CDATA[<raw>]]></a>")
+    check("elements and attributes", doc.tag == "a" and doc.attrs.x == "1" and doc.attrs.y == "<2>")
+    check("entities and character references", table.concat(doc.children[1].text) == "t&uAB")
+    check("self-closing elements", doc.children[2].tag == "c")
+    check("CDATA is kept as written", table.concat(doc.text) == "<raw>")
+    check("a mismatched end tag raises", raises(function() Xml.parse("<a><b></a>") end))
+    check("an unclosed element raises", raises(function() Xml.parse("<a><b></b>") end))
+end
+local xmlTree = Xml.decode(fs.read(DIR .. "baseplate.rbxlx"))
+check("Studio's XML place decodes", #xmlTree.roots == 45, tostring(#xmlTree.roots))
+local carTree = Xml.decode(fs.read(DIR .. "car.rbxmx"))
+check("a hand-written model decodes", #carTree.roots == 1 and carTree.roots[1].class == "Model")
+check("refs point at items", carTree.roots[1].props.PrimaryPart.value == carTree.roots[1].children[1])
+check("Rbx.decode tells the formats apart",
+    Rbx.decode(fs.readBuffer(DIR .. "car.rbxmx")).format == "xml"
+    and Rbx.decode(fs.readBuffer(DIR .. "gui.rbxm")).format == "binary")
+check("anything else raises", raises(function() Rbx.decode("hello") end))
+
+print("Attributes")
+for _, file in { "attributes.rbxm", "attributes.rbxmx" } do
+    local roots = Rbx.loadModel(DIR .. file)
+    local folder = roots[1]
+    local a = folder:GetAttributes()
+    check(file .. ": strings, booleans and numbers",
+        a.String == "Hello, world!" and a.Boolean == true and a.Number == 12345)
+    check(file .. ": NaN and infinity", a.NaN != a.NaN and a.Infinity == math.huge)
+    check(file .. ": vectors", a.Vector3 == Vector3.new(1, 2, 3) and a.Vector2 == khione.Vector2.new(10, 50))
+    check(file .. ": colours", sameColor(a.Color3, Color3.new(0.635294, 0, 1)) and tostring(a.BrickColor) == "Really red")
+    check(file .. ": UDims", a.UDim == khione.UDim.new(0.5, 100) and a.UDim2.X == khione.UDim.new(0.5, 10)
+        and near(a.UDim2.Y.Scale, 0.7) and a.UDim2.Y.Offset == 30,
+        tostring(a.UDim2))
+    check(file .. ": sequences and ranges", #a.ColorSequence.Keypoints == 3 and #a.NumberSequence.Keypoints == 3
+        and a.NumberRange.Min == 5 and a.NumberRange.Max == 10)
+    check(file .. ": a ColorSequence's colours",
+        sameColor(a.ColorSequence.Keypoints[2].Value, Color3.new(0, 1, 0)) and near(a.ColorSequence.Keypoints[2].Time, 0.5))
+end
+check("empty attributes decode to nothing", next(Attributes.decode(buffer.create(0))) == nil)
+
+print("Models")
+local roots, report = Rbx.loadModel(DIR .. "car.rbxmx")
+local car = roots[1]
+check("loadModel returns the roots, unparented", #roots == 1 and car.Parent == nil and car.ClassName == "Model")
+local body = car:FindFirstChild("Body")
+check("parts come across", body != nil and body:IsA("Part"))
+check("size and shape are renamed", body.Size == Vector3.new(8, 2, 4) and body.Shape == "Block")
+check("a rotated CFrame", body.CFrame.Position == Vector3.new(0, 3, 0) and body.CFrame.LookVector:FuzzyEq(Vector3.new(-1, 0, 0), 1e-6),
+    tostring(body.CFrame.LookVector))
+check("Color3uint8 wins over BrickColor", body.Color == Color3.fromRGB(255, 0, 0), tostring(body.Color))
+check("Material from its number", body.Material == "Wood")
+check("Anchored and Transparency", body.Anchored == false and near(body.Transparency, 0.25))
+check("CustomPhysicalProperties", body.CustomPhysicalProperties != nil and near(body.CustomPhysicalProperties.Density, 2))
+local wheel = car:FindFirstChild("Wheel")
+check("a cylinder", wheel.Shape == "Cylinder" and wheel.Material == "Ice")
+check("PrimaryPart resolves", car.PrimaryPart == body)
+check("WorldPivot from WorldPivotData", car.WorldPivot.Position == Vector3.new(0, 3, 0))
+check("tags", car:HasTag("Vehicle") and car:HasTag("Red"))
+local light = body:FindFirstChild("Headlight")
+check("a light with its colour", light != nil and light:IsA("PointLight") and light.Range == 24
+    and light.Color == Color3.new(1, 0.5, 0))
+local hinge = car:FindFirstChild("Motor")
+check("constraints keep their attachments", hinge.Attachment0 == body:FindFirstChild("Axle")
+    and hinge.Attachment1 == wheel:FindFirstChild("Hub"))
+check("an enum from its number", hinge.ActuatorType == "Motor")
+local weld = car:FindFirstChildOfClass("WeldConstraint")
+check("a WeldConstraint joins its parts", weld.Part0 == body and weld.Part1 == car:FindFirstChild("Spoiler"))
+local billboard = car:FindFirstChild("Tag")
+check("a BillboardGui with its Adornee", billboard:IsA("BillboardGui") and billboard.Adornee == body
+    and billboard.StudsOffset == Vector3.new(0, 3, 0))
+local label = billboard:FindFirstChild("Label")
+check("text with entities", label.Text == "Fast & <loud>", label.Text)
+check("TextXAlignment from its number", label.TextXAlignment == "Left")
+check("FontFace as the family's name", label.FontFace == "GothamSSm", tostring(label.FontFace))
+local script = car:FindFirstChild("Drive")
+check("a script keeps its Source", script:IsA("Script") and string.find(script.Source, "print(\"a]]b\")", 1, true) != nil)
+check("and is Disabled", script.Disabled == true)
+check("an ObjectValue's reference", car:FindFirstChild("Driver").Value == body)
+local gizmo = car:FindFirstChild("Gizmo")
+check("an unknown class becomes a Folder", gizmo:IsA("Folder") and gizmo:GetAttribute("RobloxClass") == "Flux Capacitor")
+check("and keeps its children", gizmo:FindFirstChild("Inside") != nil)
+check("a part the file leaves Anchored out of is unanchored, as in Roblox", gizmo:FindFirstChild("Inside").Anchored == false)
+check("the report names it", report.unknownClasses["Flux Capacitor"] == 1)
+check("surface properties are not reported", report.skippedProperties["Part.FrontSurface"] == nil)
+check("Rbx.describe summarises", string.find(Rbx.describe(report), "Flux Capacitor", 1, true) != nil)
+
+-- In a world: the weld holds the spoiler on as the car falls.
+do
+    local world = Instance.new("DataModel")
+    local copy = world:GetObjects(DIR .. "car.rbxmx")[1]
+    copy.Parent = world.Workspace
+    local floor = Instance.new("Part", { Size = Vector3.new(100, 2, 100), CFrame = CFrame.new(0, -1, 0), Parent = world.Workspace })
+    local spoiler = copy:FindFirstChild("Spoiler")
+    local carBody = copy:FindFirstChild("Body")
+    local offset = carBody.CFrame:ToObjectSpace(spoiler.CFrame)
+    for _ = 1, 120 do Physics.step(world.Workspace, 1 / 60) end
+    local after = carBody.CFrame:ToObjectSpace(spoiler.CFrame)
+    check("an imported car falls", carBody.Position.Y < 2.9, tostring(carBody.Position))
+    check("its weld holds", after.Position:FuzzyEq(offset.Position, 0.05), tostring(after.Position) .. " vs " .. tostring(offset.Position))
+    check("game:GetObjects loads a model", copy.Name == "Car")
+end
+
+print("Places")
+for _, file in { "baseplate.rbxl", "baseplate.rbxlx", "baseplate-zstd.rbxl" } do
+    local world = Instance.new("DataModel")
+    local camera = world.Workspace.CurrentCamera
+    local placeReport = world:LoadPlace(DIR .. file)
+    local base = world.Workspace:FindFirstChild("Baseplate")
+    check(file .. ": the Baseplate", base != nil and base.Size == Vector3.new(2048, 16, 2048)
+        and base.Position == Vector3.new(0, -8, 0) and base.Anchored)
+    check(file .. ": its colour and material", base.Color == Color3.fromRGB(91, 91, 91) and base.Material == "Plastic",
+        tostring(base.Color))
+    check(file .. ": the SpawnLocation", world.Workspace:FindFirstChildOfClass("SpawnLocation") != nil)
+    check(file .. ": the camera is the game's, moved", world.Workspace.CurrentCamera == camera
+        and #world.Workspace:GetChildren() >= 4 and camera.CFrame.Position:FuzzyEq(Vector3.new(-19.9342, 14.0916, -19.0646), 1e-3),
+        tostring(camera.CFrame.Position))
+    check(file .. ": Lighting's TimeOfDay", near(world.Lighting.ClockTime, 14.5) and world.Lighting.Brightness == 3)
+    check(file .. ": Lighting's children", world.Lighting:FindFirstChildOfClass("Sky") != nil
+        and world.Lighting:FindFirstChildOfClass("Atmosphere") != nil)
+    check(file .. ": nothing unexpected became a Folder", (placeReport.unknownClasses.Terrain ?? 0) == 1)
+end
+
+do
+    local world = Instance.new("DataModel")
+    local placeReport = world:LoadPlace(DIR .. "place.rbxlx")
+    check("Workspace properties merge", world.Workspace.Gravity == 50)
+    check("TimeOfDay 06:30", near(world.Lighting.ClockTime, 6.5))
+    check("the place's camera", world.Workspace.CurrentCamera.FieldOfView == 60
+        and world.Workspace.CurrentCamera.CFrame.Position == Vector3.new(0, 10, 30))
+    local starter = world:FindFirstChildOfClass("StarterGui")
+    check("StarterGui keeps its ScreenGuis", starter != nil and starter:FindFirstChild("Hud") != nil)
+    local hud = world.PlayerGui:FindFirstChild("Hud")
+    check("and the PlayerGui gets a copy", hud != nil and hud != starter:FindFirstChild("Hud"))
+    local play = hud:FindFirstChild("Panel"):FindFirstChild("Play")
+    check("GUI objects come across", play:IsA("TextButton") and play.Text == "Play")
+    Gui.layout(world.PlayerGui, 800, 600)
+    check("and lay out", play.AbsoluteSize == khione.Vector2.new(80, 100), tostring(play.AbsoluteSize))
+    local layout = hud:FindFirstChild("Panel"):FindFirstChildOfClass("UIListLayout")
+    check("a UIListLayout's enums", layout.FillDirection == "Horizontal" and layout.SortOrder == "LayoutOrder")
+    check("ReplicatedStorage gets its ModuleScript",
+        world:GetService("ReplicatedStorage"):FindFirstChild("Config").Source == "return { lives = 3 }")
+    check("an empty unknown service is dropped", world:FindFirstChild("MarketplaceService") == nil)
+    check("one with children is kept as a Folder", world:FindFirstChild("CustomStuffService") != nil
+        and world.CustomStuffService:FindFirstChild("Kept") != nil)
+
+    world:LoadPlace(DIR .. "place.rbxlx", { clear = true })
+    check("clear replaces the Workspace", #world.Workspace:GetChildren() == 2, tostring(#world.Workspace:GetChildren()))
+end
+
+print("")
+print(string.format("%d checks, %d failures", checks, failures))
+if failures > 0 then os.exit(1) end

@@ -1,0 +1,75 @@
+<roblox version="4">
+	<Item class="Workspace" referent="W">
+		<Properties>
+			<string name="Name">Workspace</string>
+			<float name="Gravity">50</float>
+			<Ref name="CurrentCamera">C</Ref>
+		</Properties>
+		<Item class="Camera" referent="C">
+			<Properties>
+				<string name="Name">Camera</string>
+				<CoordinateFrame name="CFrame"><X>0</X><Y>10</Y><Z>30</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+				<float name="FieldOfView">60</float>
+			</Properties>
+		</Item>
+		<Item class="Part" referent="P">
+			<Properties>
+				<string name="Name">Floor</string>
+				<bool name="Anchored">true</bool>
+				<Vector3 name="size"><X>64</X><Y>2</Y><Z>64</Z></Vector3>
+				<CoordinateFrame name="CFrame"><X>0</X><Y>-1</Y><Z>0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+			</Properties>
+		</Item>
+	</Item>
+	<Item class="Lighting" referent="L">
+		<Properties>
+			<string name="Name">Lighting</string>
+			<string name="TimeOfDay">06:30:00</string>
+			<float name="Brightness">2</float>
+		</Properties>
+		<Item class="Sky" referent="S"><Properties><string name="Name">Sky</string></Properties></Item>
+	</Item>
+	<Item class="StarterGui" referent="G">
+		<Properties><string name="Name">StarterGui</string></Properties>
+		<Item class="ScreenGui" referent="SG">
+			<Properties><string name="Name">Hud</string></Properties>
+			<Item class="Frame" referent="F">
+				<Properties>
+					<string name="Name">Panel</string>
+					<UDim2 name="Size"><XS>0</XS><XO>200</XO><YS>0</YS><YO>100</YO></UDim2>
+					<Color3 name="BackgroundColor3"><R>0</R><G>0</G><B>1</B></Color3>
+				</Properties>
+				<Item class="UIListLayout" referent="LL">
+					<Properties>
+						<token name="FillDirection">0</token>
+						<token name="SortOrder">2</token>
+						<UDim name="Padding"><S>0</S><O>4</O></UDim>
+					</Properties>
+				</Item>
+				<Item class="TextButton" referent="B">
+					<Properties>
+						<string name="Name">Play</string>
+						<string name="Text">Play</string>
+						<UDim2 name="Size"><XS>0</XS><XO>80</XO><YS>1</YS><YO>0</YO></UDim2>
+					</Properties>
+				</Item>
+			</Item>
+		</Item>
+	</Item>
+	<Item class="ReplicatedStorage" referent="R">
+		<Properties><string name="Name">ReplicatedStorage</string></Properties>
+		<Item class="ModuleScript" referent="M">
+			<Properties>
+				<string name="Name">Config</string>
+				<ProtectedString name="Source"><![CDATA[return { lives = 3 }]]></ProtectedString>
+			</Properties>
+		</Item>
+	</Item>
+	<Item class="MarketplaceService" referent="X1">
+		<Properties><string name="Name">MarketplaceService</string></Properties>
+	</Item>
+	<Item class="CustomStuffService" referent="X2">
+		<Properties><string name="Name">CustomStuffService</string></Properties>
+		<Item class="Folder" referent="X3"><Properties><string name="Name">Kept</string></Properties></Item>
+	</Item>
+</roblox>
