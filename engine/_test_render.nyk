@@ -343,6 +343,12 @@ draw()
 r, g, b, a = centre()
 local cr, cg = pixelAt(project(-3.95, 3.95, 4))
 check("a Head mesh is round at the rim", r > 250 and cr < 5, describe(r, g, b, a) .. " / " .. tostring(cr))
+-- A Roblox Head is 2x1x1 but round: the mesh is as wide as it is deep.
+headPart.Size = Vector3.new(16, 8, 8)
+draw()
+r, g, b, a = centre()
+local wr = pixelAt(project(-6, 0, 4))
+check("a wide Head part draws a round head", r > 250 and wr < 5, describe(r, g, b, a) .. " / " .. tostring(wr))
 headPart:Destroy()
 
 local wedge = Instance.new("WedgePart", {

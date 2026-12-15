@@ -411,6 +411,7 @@ local function stepHumanoid(humanoid: any, workspace: any, dt: number)
 
     -- Dead: count down to the respawn, and do nothing else.
     if props.Health <= 0 then
+        Physics.setDriven(model, false)
         if not humanoid._broken then
             rawset(humanoid, "_broken", true)
             setState(humanoid, "Dead")
@@ -451,15 +452,19 @@ local function stepHumanoid(humanoid: any, workspace: any, dt: number)
     end
 
     if props.PlatformStand then
+        Physics.setDriven(model, false)
         setState(humanoid, "PlatformStanding")
         return
     end
     if props.Sit then
+        -- Welded to its seat, which keeps its own friction.
+        Physics.setDriven(model, false)
         setState(humanoid, "Seated")
         return
     elseif state == "Seated" then
         setState(humanoid, "GettingUp")
     end
+    Physics.setDriven(model, true)
 
     -- The floor: a ray straight down, ignoring the character and anything
     -- it could walk through.
@@ -763,37 +768,83 @@ local function orbitOf(camera: any): {any}
     return orbit
 end
 
+-- Shows the window's mouse as asked: `locked` grabs it to the window when
+-- the window can grab it (setCursorGrab), so a long drag keeps turning
+-- instead of leaving the window; `hidden` hides the pointer. Only changes
+-- what changed, so a script's own setCursor calls are left alone.
+local mouseStates = setmetatable({}, { __mode = "k" })
+local function showMouse(game: any, locked: boolean, hidden: boolean)
+    local state = mouseStates[game]
+    if state == nil then
+        state = { locked = false, hidden = false }
+        mouseStates[game] = state
+    end
+    local window = game._window
+    if window == nil or not window:isOpen() then return end
+    if state.locked != locked then
+        state.locked = locked
+        local grab = window.setCursorGrab
+        if grab != nil then pcall(grab, window, locked) end
+    end
+    if state.hidden != hidden then
+        state.hidden = hidden
+        pcall(window.setCursor, window, hidden and "hidden" or "default")
+    end
+end
+
 -- One frame of the default controls: WASD and the arrows walk the local
 -- character relative to the camera, Space jumps, right-drag turns the
--- camera and the wheel zooms it. Events the GUI consumed are left alone.
+-- camera (holding the mouse while it does) and the wheel zooms it. With
+-- UserInputService.MouseBehavior "LockCenter" the mouse turns the camera
+-- with no button held. Events the GUI consumed are left alone.
 function Character.input(game: any, events: {any}, consumed: {any}, input: any)
     local player, humanoid = localCharacter(game)
     local workspace = game:FindFirstChildOfClass("Workspace")
     local camera = workspace != nil and workspace.CurrentCamera or nil
+    local inputProps = input._props
+    local behavior = inputProps.MouseBehavior
+    local turning = false
 
     if camera != nil and camera._props.CameraType == "Custom" and camera._props.CameraSubject != nil then
         local orbit = orbitOf(camera)
+        local sensitivity = 0.008 * inputProps.MouseDeltaSensitivity
         for _, event in events do
+            local kind = event.kind
+            -- Raw motion ("mousemotion", dx/dy) when the window reports
+            -- it, which keeps coming while the mouse is grabbed; otherwise
+            -- the change in position, tracked on every move so a turn
+            -- that starts without a click does not jump.
+            local dx, dy = nil, nil
+            if kind == "mousemotion" then
+                orbit.raw = true
+                dx, dy = event.dx ?? 0, event.dy ?? 0
+            elseif kind == "mousemove" then
+                if not orbit.raw then
+                    dx, dy = event.x - (orbit.lastX ?? event.x), event.y - (orbit.lastY ?? event.y)
+                end
+                orbit.lastX, orbit.lastY = event.x, event.y
+            elseif kind == "mousedown" or kind == "mouseup" then
+                orbit.lastX, orbit.lastY = event.x, event.y
+            end
             if not consumed[event] then
-                local kind = event.kind
                 if kind == "mousedown" and event.button == "right" then
                     orbit.turning = true
-                    orbit.lastX, orbit.lastY = event.x, event.y
                 elseif kind == "mouseup" and event.button == "right" then
                     orbit.turning = false
-                elseif kind == "mousemove" and orbit.turning then
-                    local dx, dy = event.x - (orbit.lastX ?? event.x), event.y - (orbit.lastY ?? event.y)
-                    orbit.lastX, orbit.lastY = event.x, event.y
-                    orbit.yaw -= dx * 0.008
-                    orbit.pitch = math.clamp(orbit.pitch - dy * 0.008, -1.4, 1.4)
+                elseif dx != nil and (orbit.turning or behavior == "LockCenter") then
+                    orbit.yaw -= dx * sensitivity
+                    orbit.pitch = math.clamp(orbit.pitch - dy * sensitivity, -1.4, 1.4)
                 elseif kind == "scroll" then
                     local step = event.unit == "pixels" and event.dy / 40 or event.dy
                     orbit.zoom = orbit.zoom * (1 - step * 0.12)
                 end
             end
-            if event.kind == "blur" then orbit.turning = false end
+            if kind == "blur" then orbit.turning = false end
         end
+        turning = orbit.turning
     end
+    local locked = turning or behavior != "Default"
+    showMouse(game, locked, locked or not inputProps.MouseIconEnabled)
 
     if humanoid == nil or player._props.DevComputerMovementMode == "Scriptable" then return end
     if humanoid._moving then return end

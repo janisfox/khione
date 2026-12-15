@@ -5,6 +5,7 @@
 
 local Instance = require("@pkg/janis/khione/engine/instance")
 local Vector3 = require("@pkg/janis/khione/engine/vector3")
+local Vector2 = require("@pkg/janis/khione/engine/vector2")
 
 local checks = Instance.checks
 local normalizeKey = require("@pkg/janis/khione/engine/enum").normalizeKey
@@ -152,6 +153,17 @@ Instance.defineClass({
     super = "Instance",
     signals = { "InputBegan", "InputEnded", "InputChanged" },
 
+    properties = {
+        -- "Default" leaves the mouse free; "LockCenter" and
+        -- "LockCurrentPosition" hold it to the window, hidden, where the
+        -- window can grab it, and the follow camera turns with the mouse
+        -- under "LockCenter" without a button held, as in shift lock.
+        MouseBehavior = { default = "Default", check = checks.enum({ "Default", "LockCenter", "LockCurrentPosition" }) },
+        MouseIconEnabled = { default = true, check = checks.boolean },
+        -- Scales GetMouseDelta and how fast the follow camera turns.
+        MouseDeltaSensitivity = { default = 1, check = checks.number }
+    },
+
     derived = {
         MouseLocation = {
             get = function(self) return self._mouse ?? Vector3.zero end
@@ -174,6 +186,15 @@ Instance.defineClass({
 
         GetFocusedTextBox = function(self): any?
             return require("@pkg/janis/khione/engine/gui").focusedTextBox()
+        end,
+
+        -- How far the mouse moved over the last frame, in pixels, times
+        -- MouseDeltaSensitivity. Raw motion when the window reports it,
+        -- so it keeps counting while the mouse is locked.
+        GetMouseDelta = function(self): any
+            local delta = self._delta ?? Vector2.zero
+            local k = self._props.MouseDeltaSensitivity
+            return Vector2.new(delta.X * k, delta.Y * k)
         end,
 
         GetKeysDown = function(self): {any}
@@ -201,6 +222,31 @@ Instance.defineClass({
             if buttons == nil then
                 buttons = {}
                 self._buttons = buttons
+            end
+
+            -- This frame's motion, for GetMouseDelta: raw "mousemotion"
+            -- when there is any, else the change in mouse position.
+            local rawX, rawY, raw = 0, 0, false
+            local moveX, moveY = 0, 0
+            local last = self._mouse
+            for i = 1, #events do
+                local event = events[i]
+                if event.kind == "mousemotion" then
+                    raw = true
+                    rawX += event.dx ?? 0
+                    rawY += event.dy ?? 0
+                elseif event.kind == "mousemove" then
+                    if last != nil then
+                        moveX += event.x - last.X
+                        moveY += event.y - last.Y
+                    end
+                    last = Vector3.new(event.x, event.y, 0)
+                end
+            end
+            if raw then
+                self._delta = Vector2.new(rawX, rawY)
+            else
+                self._delta = Vector2.new(moveX, moveY)
             end
 
             for i = 1, #events do

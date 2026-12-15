@@ -438,6 +438,12 @@ local function drawShape(part: any, mesh: any?): (string, number, number, number
         return kind, sx, sy, sz, ox - cx * sx, oy - cy * sy, oz - cz * sz
     end
     local hx, hy, hz = Shapes.halfExtents(kind == "Head" and "Block" or kind, size)
+    if kind == "Head" then
+        -- Roblox's head is round from above: as wide as it is deep, the
+        -- part's narrower side, however wide the part (a 2x1x1 Head).
+        local r = math.min(hx, hz)
+        hx, hz = r, r
+    end
     if mesh != nil then
         local scale = mesh._props.Scale
         return kind, hx * 2 * scale.X, hy * 2 * scale.Y, hz * 2 * scale.Z, ox, oy, oz

@@ -41,7 +41,7 @@ neyuki run example.nyk                          # the demo scene and HUD
 neyuki run example.nyk --shot shot.png.base64   # one frame, no window
 neyuki run tools/view.nyk level.rbxl            # look around a Roblox place
 neyuki run tools/view.nyk level.rbxl --play     # ... or walk around it
-neyuki run engine/_test_all.nyk                 # 1047 checks
+neyuki run engine/_test_all.nyk                 # 1060 checks
 ```
 
 To work on the package itself, link it and frost into its own
@@ -193,7 +193,10 @@ player.Character.Humanoid.WalkSpeed = 24
 Khione has one player. `LoadCharacter` makes an R6 rig (or a copy of
 `StarterPlayer.StarterCharacter`), and from then on WASD or the arrow keys
 walk it relative to the camera, Space jumps, and the camera follows:
-right-drag turns it, the wheel zooms, and it pulls in front of walls. Set
+right-drag turns it (hiding the mouse while it does), the wheel zooms, and it
+pulls in front of walls. `UserInputService.MouseBehavior = "LockCenter"`
+turns it with the mouse alone, shift-lock style; `MouseIconEnabled`,
+`MouseDeltaSensitivity` and `GetMouseDelta()` work as in Roblox. Set
 `player.DevComputerMovementMode = "Scriptable"` to drive it yourself, or the
 camera's `CameraType` to `"Scriptable"` to place the camera yourself.
 

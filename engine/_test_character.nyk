@@ -11,6 +11,7 @@ local Physics = require("engine/physics")
 local Character = require("@pkg/janis/khione/engine/character")
 local Vector3 = require("engine/vector3")
 local CFrame = require("engine/cframe")
+local Enum = require("engine/enum").Enum
 
 local failures = 0
 local checks = 0
@@ -198,10 +199,45 @@ do
     end
     check("JumpHeight without UseJumpPower", near(peak - 3, 3, 0.6), string.format("%.2f", peak - 3))
 
+    humanoid:SetStateEnabled("Jumping", true)
+    humanoid.UseJumpPower = true
+end
+
+print("Jumping against a wall")
+do
+    local game, ws = scene()
+    Instance.new("Part", {
+        Name = "Wall", Anchored = true, Size = Vector3.new(2, 40, 40), CFrame = CFrame.new(2.6, 20, 0), Parent = ws
+    })
+    local model = game:GetService("Players").LocalPlayer:LoadCharacter()
+    local humanoid = model.Humanoid
+    local root = model.HumanoidRootPart
+    -- Walk into the wall, then jump while still pushing against it.
+    humanoid:Move(Vector3.new(1, 0, 0))
+    run(ws, 1)
+    humanoid.Jump = true
+    local peak, airborne = 0, 0
+    for _ = 1, 120 do
+        ws:StepPhysics(1 / 60)
+        peak = math.max(peak, root.Position.Y)
+        if root.Position.Y > 3.3 then airborne += 1 end
+    end
+    check("pushing into a wall does not shorten the jump", near(peak - 3, 6.37, 0.8), string.format("%.2f", peak - 3))
+    -- A free jump lasts 2 * 50 / 196.2 = 0.51 s, about 31 frames.
+    check("nor hold the character up on the wall", airborne < 40, tostring(airborne) .. " frames up")
+    check("lands back at hover height", near(root.Position.Y, 3, 0.15), fmt(root.Position))
+end
+
+do
+    local game, ws = scene()
+    local model = game:GetService("Players").LocalPlayer:LoadCharacter()
+    local humanoid = model.Humanoid
+    local root = model.HumanoidRootPart
+    run(ws, 1)
     humanoid:SetStateEnabled("Jumping", false)
     check("GetStateEnabled", humanoid:GetStateEnabled("Jumping") == false and humanoid:GetStateEnabled("Running"))
     humanoid.Jump = true
-    peak = 0
+    local peak = 0
     for _ = 1, 60 do
         ws:StepPhysics(1 / 60)
         peak = math.max(peak, root.Position.Y)
@@ -412,6 +448,54 @@ do
     frame({ { kind = "mousemove", x = 300, y = 100 } })
     frame({ { kind = "mouseup", button = "right", x = 300, y = 100 } })
     check("right-drag turns the camera", before:Dot(camera.CFrame.LookVector) < 0.5, fmt(camera.CFrame.LookVector))
+
+    -- The mouse is held while it turns: grabbed where the window can,
+    -- and hidden; and let go after.
+    local calls = {}
+    game._window = {
+        isOpen = function() return true end,
+        setCursor = function(_, name) table.insert(calls, "cursor " .. name) end,
+        setCursorGrab = function(_, on) table.insert(calls, "grab " .. tostring(on)) end
+    }
+    frame({ { kind = "mousedown", button = "right", x = 100, y = 100 } })
+    check("right-drag grabs and hides the mouse", table.concat(calls, ", ") == "grab true, cursor hidden",
+        table.concat(calls, ", "))
+    calls = {}
+    frame({ { kind = "mousemove", x = 120, y = 100 } })
+    check("and does not ask again while held", #calls == 0, table.concat(calls, ", "))
+    frame({ { kind = "mouseup", button = "right", x = 120, y = 100 } })
+    check("releasing lets it go", table.concat(calls, ", ") == "grab false, cursor default",
+        table.concat(calls, ", "))
+
+    -- Raw motion keeps turning while the mouse is grabbed.
+    before = camera.CFrame.LookVector
+    frame({ { kind = "mousedown", button = "right", x = 120, y = 100 } })
+    frame({ { kind = "mousemotion", dx = 200, dy = 0 } })
+    frame({ { kind = "mouseup", button = "right", x = 120, y = 100 } })
+    check("raw mouse motion turns the camera", before:Dot(camera.CFrame.LookVector) < 0.5, fmt(camera.CFrame.LookVector))
+    input:Step({ { kind = "mousemotion", dx = 7, dy = -3 } }, {})
+    check("GetMouseDelta is the frame's motion", input:GetMouseDelta().X == 7 and input:GetMouseDelta().Y == -3)
+    input.MouseDeltaSensitivity = 2
+    check("times MouseDeltaSensitivity", input:GetMouseDelta().X == 14)
+    input.MouseDeltaSensitivity = 1
+
+    -- LockCenter: the mouse is held and turns the camera with no button.
+    calls = {}
+    input.MouseBehavior = Enum.MouseBehavior.LockCenter
+    before = camera.CFrame.LookVector
+    frame({ { kind = "mousemotion", dx = 200, dy = 0 } })
+    check("MouseBehavior LockCenter holds the mouse", table.concat(calls, ", ") == "grab true, cursor hidden",
+        table.concat(calls, ", "))
+    check("and turns the camera without a button", before:Dot(camera.CFrame.LookVector) < 0.5)
+    calls = {}
+    input.MouseBehavior = "Default"
+    input.MouseIconEnabled = false
+    frame({})
+    check("MouseIconEnabled false only hides it", table.concat(calls, ", ") == "grab false",
+        table.concat(calls, ", "))
+    input.MouseIconEnabled = true
+    frame({})
+    game._window = nil
 
     local far = (camera.CFrame.Position - root.Position).Magnitude
     frame({ { kind = "scroll", dx = 0, dy = 3, unit = "lines", x = 0, y = 0 } })

@@ -1849,6 +1849,23 @@ local function integrate(body: any, h: number)
     refreshBody(body)
 end
 
+-- Models a Humanoid is driving (see Physics.setDriven). Their velocity is
+-- set every frame, so friction on them only does harm: a character
+-- walking into a wall in mid-air would hang on it.
+local drivenModels = setmetatable({}, { __mode = "k" })
+
+function Physics.setDriven(model: any, driven: boolean)
+    drivenModels[model] = driven or nil
+end
+
+local function isDriven(rec: any): boolean
+    local parent = rec.part._parent
+    if parent == nil then return false end
+    if drivenModels[parent] then return true end
+    local grand = parent._parent
+    return grand != nil and drivenModels[grand] == true
+end
+
 local function combine(a: number, wa: number, b: number, wb: number): number
     local w = wa + wb
     if w <= 0 then return (a + b) / 2 end
@@ -1868,7 +1885,11 @@ local function updateManifold(manifolds, key, a, b, nx, ny, nz, points, aActive,
         manifolds[key] = manifold
     end
     manifold.nx, manifold.ny, manifold.nz = nx, ny, nz
-    manifold.friction = combine(a.friction, a.frictionWeight, b.friction, b.frictionWeight)
+    if isDriven(a) or isDriven(b) then
+        manifold.friction = 0
+    else
+        manifold.friction = combine(a.friction, a.frictionWeight, b.friction, b.frictionWeight)
+    end
     manifold.elasticity = combine(a.elasticity, a.elasticityWeight, b.elasticity, b.elasticityWeight)
     local old = manifold.contacts
     local fresh = {}
