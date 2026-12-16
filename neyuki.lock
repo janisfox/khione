@@ -3,8 +3,8 @@
 
 [[package]]
 name = "@janis/frost"
-version = "0.1.0"
-checksum = "353a1acc4544ced29978ded382379e9ad4e86b78200304c87fa6e8544876d287"
+version = "0.2.0"
+checksum = "490d2f7852e3fcd3f48cb1017858f021fd91c8d1510cc23fbd65091fc409dff9"
 dependencies = ["@nyk/gpu", "@nyk/ui"]
 
 [[package]]
